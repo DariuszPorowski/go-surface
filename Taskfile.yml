@@ -1,0 +1,55 @@
+---
+version: "3"
+env:
+  GOTOOLCHAIN: local
+tasks:
+  test:
+    desc: Run all tests (the Action tests need Node.js 24)
+    cmds:
+      - go test -mod=readonly -timeout=10m ./...
+      - task: action:test
+  action:test:
+    desc: Run the GitHub Action tests (need Node.js 24, Git and Go)
+    cmds:
+      - node --test "tests/action/*.test.mjs"
+  build:
+    desc: Build gsfc for this machine into dist/ with GoReleaser
+    cmds:
+      - goreleaser build --snapshot --single-target --clean --output dist/gsfc{{exeExt}}
+  fmt:check:
+    desc: Check that tracked Go files are gofmt-formatted
+    cmds:
+      - test -z "$(gofmt -l $(git ls-files '*.go'))"
+  check:
+    desc: Run formatting, vet, lint, workflow, vulnerability and module checks
+    cmds:
+      - task: fmt:check
+      - go vet -mod=readonly ./...
+      - golangci-lint config verify
+      - golangci-lint run ./...
+      - govulncheck -test ./...
+      - go mod verify
+  snapshot:
+    desc: Build release archives into dist/release without publishing
+    cmds:
+      - goreleaser check
+      - goreleaser release --snapshot --skip=docker,publish,sbom --clean
+  release:check:
+    desc: Test the Action installation from snapshot archives (run snapshot first)
+    env:
+      GO_SURFACE_RELEASE_DIR: "{{.TASKFILE_DIR}}/dist/release"
+    cmds:
+      - node --test tests/action/snapshot.test.mjs
+  image:
+    desc: Build the snapshot archives and the container image for each platform (needs Docker)
+    cmds:
+      - goreleaser check
+      - goreleaser release --snapshot --skip=publish,sbom --clean
+  fuzz:
+    desc: Fuzz the compatibility rules for 30 seconds
+    cmds:
+      - go test -mod=readonly ./internal/compat -run='^$' -fuzz='^FuzzAPIInvariants$' -fuzztime=30s -parallel=2
+  bench:
+    desc: Run the benchmarks
+    cmds:
+      - go test -mod=readonly ./internal/compat ./tests/e2e -run='^$' -bench=Benchmark -benchmem -benchtime=100ms

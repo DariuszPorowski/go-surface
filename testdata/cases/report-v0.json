@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 0,
+  "tool": {"version":"dev","revision":"unknown","engine":"go-surface-compat","policy":"go-public-source-v0"},
+  "status":"complete",
+  "apiChange":"none",
+  "inputs": {
+    "old":{"kind":"directory","requested":{"root":"old"},"anchorId":null,"id":"old-fingerprint"},
+    "new":{"kind":"directory","requested":{"root":"new"},"anchorId":null,"id":"new-fingerprint"}
+  },
+  "scope":{"kind":"module","fileMode":null,"selectors":{"modules":["."],"packages":[],"files":[]}},
+  "policy":{"failOn":"breaking","compareImports":false,"offline":false},
+  "contexts":[{"id":"host","goVersion":"go1.27.0","goos":"windows","goarch":"amd64","cgo":false,"tags":[]}],
+  "coverage":{"requested":1,"analyzed":1,"unavailable":0,"completeForSelection":true,"wholeModules":true},
+  "modules":[{"key":".","oldPath":null,"newPath":null,"status":"complete","apiChange":"none","minimumApiBump":"none","versionAdvice":{"basis":"api-only-stable-v1-plus","baselineVersion":null,"scope":"whole-module","caveats":["api-only-not-behavioral-or-numerical","baseline-version-unverified"]}}],
+  "changes":[],
+  "diagnostics":[],
+  "summary":{"breaking":0,"compatible":0,"informational":0,"unknown":0},
+  "dependencySummary":{"breaking":0,"compatible":0,"informational":0,"unknown":0}
+}

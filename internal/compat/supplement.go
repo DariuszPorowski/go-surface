@@ -1,0 +1,470 @@
+package compat
+
+import (
+	"go/types"
+	"maps"
+	"slices"
+	"strconv"
+)
+
+// supplement adds classifications that golang.org/x/exp/apidiff does not
+// report: type-parameter arity and constraint changes of exported generic
+// functions, aliases and types; permitted-type-set changes of exported
+// constraint interfaces; and implementations lost only through pointer method
+// sets, together with implementation relationships of generic types, generic
+// interfaces and aliases (see relation), for the types whose values clients
+// can hold. Clients cannot name an unexported type, so they cannot
+// instantiate or constrain with it.
+// When a generic declaration's report is explained entirely by its type
+// parameters, the upstream whole-declaration change is replaced by the precise
+// parameter events, or by none when the constraints permit the same types.
+func (c comparison) supplement(reported []Event, selected, held map[string]bool) []Event {
+	names := slices.Sorted(maps.Keys(selected))
+	replaced := map[string]bool{}
+	var added []Event
+	for _, name := range names {
+		oldObject, newObject := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
+		if oldObject == nil || newObject == nil || !oldObject.Exported() {
+			continue
+		}
+		switch oldObject := oldObject.(type) {
+		case *types.Func:
+			if newObject, ok := newObject.(*types.Func); ok {
+				oldParams, newParams := oldObject.Signature().TypeParams(), newObject.Signature().TypeParams()
+				events, _ := c.parameters(name, oldParams, newParams)
+				if oldParams.Len()+newParams.Len() > 0 && c.same(oldObject.Signature(), newObject.Signature()) {
+					replaced[name] = true
+				}
+				added = append(added, events...)
+			}
+		case *types.TypeName:
+			newObject, ok := newObject.(*types.TypeName)
+			if !ok {
+				continue
+			}
+			oldParams, newParams := typeParameters(oldObject.Type()), typeParameters(newObject.Type())
+			events, arity := c.parameters(name, oldParams, newParams)
+			if oldParams.Len()+newParams.Len() > 0 && (arity || c.sameDefinition(oldObject.Type(), newObject.Type())) {
+				replaced[name] = true
+			}
+			added = append(added, events...)
+			added = append(added, c.constraintChange(name, oldObject, newObject)...)
+		}
+	}
+	implementers := slices.Sorted(maps.Keys(held))
+	added = append(added, c.pointerImplementations(implementers)...)
+	added = append(added, c.genericImplementations(implementers, reported)...)
+	var events []Event
+	for _, event := range reported {
+		if replaced[event.Symbol] && event.Member == "" && event.RuleID == "type.changed" {
+			continue
+		}
+		events = append(events, event)
+	}
+	return append(events, added...)
+}
+
+func typeParameters(t types.Type) *types.TypeParamList {
+	switch t := t.(type) {
+	case *types.Named:
+		return t.TypeParams()
+	case *types.Alias:
+		return t.TypeParams()
+	default:
+		return nil
+	}
+}
+
+// parameters compares type-parameter lists positionally. A narrowed
+// constraint rejects some previously valid type arguments; a widened one
+// accepts more of them, but can change how a function infers other arguments.
+func (c comparison) parameters(name string, old, new *types.TypeParamList) ([]Event, bool) {
+	if old.Len() == 0 && new.Len() == 0 {
+		return nil, false
+	}
+	oldObject, newObject := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
+	base := Event{Symbol: name, OldObject: oldObject, NewObject: newObject}
+	if old.Len() != new.Len() {
+		event := base
+		event.RuleID, event.Compatibility, event.Reason = "type.parameter.arity.changed", Breaking, "The number of type parameters changed."
+		event.Old, event.New = pointer(strconv.Itoa(old.Len())), pointer(strconv.Itoa(new.Len()))
+		return []Event{event}, true
+	}
+	var events []Event
+	for i := 0; i < old.Len(); i++ {
+		a, b := old.At(i).Constraint(), new.At(i).Constraint()
+		forward, backward := c.constraintSubset(a, b), c.constraintSubset(b, a)
+		if forward && backward {
+			continue
+		}
+		event := base
+		event.RuleID, event.Compatibility = "type.parameter.constraint.narrowed", Breaking
+		event.Reason = "The permitted type arguments changed."
+		if forward {
+			event.RuleID, event.Compatibility = "type.parameter.constraint.widened", Compatible
+			if _, function := oldObject.(*types.Func); function && mentionsTypeParam(a) {
+				event.Compatibility = Unknown
+				event.Reason = "The widened constraint may prevent callers from inferring other type arguments."
+			}
+		}
+		event.TypeParameter = pointer(i)
+		event.OldConstraint = pointer(types.TypeString(a, types.RelativeTo(c.old)))
+		event.NewConstraint = pointer(types.TypeString(b, types.RelativeTo(c.new)))
+		event.Old, event.New = typeText(oldObject, c.old), typeText(newObject, c.new)
+		events = append(events, event)
+	}
+	return events, false
+}
+
+// sameDefinition reports whether two generic declarations are identical apart
+// from their type-parameter constraints.
+func (c comparison) sameDefinition(old, new types.Type) bool {
+	if oldAlias, ok := old.(*types.Alias); ok {
+		newAlias, ok := new.(*types.Alias)
+		return ok && c.same(oldAlias.Rhs(), newAlias.Rhs())
+	}
+	oldNamed, okOld := old.(*types.Named)
+	newNamed, okNew := new.(*types.Named)
+	return okOld && okNew && c.same(oldNamed.Underlying(), newNamed.Underlying())
+}
+
+// constraintChange classifies an exported constraint interface whose
+// permitted type set changed. Narrowing rejects type arguments; widening can
+// invalidate operations in consumer generic code; both are breaking.
+func (c comparison) constraintChange(name string, oldObject, newObject *types.TypeName) []Event {
+	oldInterface, okOld := types.Unalias(oldObject.Type()).Underlying().(*types.Interface)
+	newInterface, okNew := types.Unalias(newObject.Type()).Underlying().(*types.Interface)
+	if !okOld || !okNew || (oldInterface.IsMethodSet() && newInterface.IsMethodSet()) {
+		return nil
+	}
+	oldInNew, newInOld := c.constraintSubset(oldInterface, newInterface), c.constraintSubset(newInterface, oldInterface)
+	if oldInNew && newInOld {
+		return nil
+	}
+	event := Event{Symbol: name, Compatibility: Breaking, OldObject: oldObject, NewObject: newObject,
+		Reason: "The exported constraint's permitted operations or type arguments changed."}
+	if oldObject.IsAlias() {
+		event.RuleID = "type.changed"
+		event.Old = pointer(types.TypeString(oldInterface, types.RelativeTo(c.old)))
+		event.New = pointer(types.TypeString(newInterface, types.RelativeTo(c.new)))
+		return []Event{event}
+	}
+	event.RuleID = "type.constraint.changed"
+	if oldInNew {
+		event.RuleID = "type.constraint.widened"
+	} else if newInOld {
+		event.RuleID = "type.constraint.narrowed"
+	}
+	event.OldConstraint = pointer(types.TypeString(oldInterface, types.RelativeTo(c.old)))
+	event.NewConstraint = pointer(types.TypeString(newInterface, types.RelativeTo(c.new)))
+	return []Event{event}
+}
+
+// pointerImplementations reports types whose pointer method set implemented an
+// interface before but not after. Value implementations are left to upstream.
+func (c comparison) pointerImplementations(names []string) []Event {
+	var events []Event
+	for _, interfaceName := range names {
+		oldInterface, newInterface := c.methodInterface(c.old, interfaceName), c.methodInterface(c.new, interfaceName)
+		if oldInterface == nil || newInterface == nil {
+			continue
+		}
+		for _, typeName := range names {
+			oldType, newType := c.concreteType(c.old, typeName), c.concreteType(c.new, typeName)
+			if typeName == interfaceName || oldType == nil || newType == nil {
+				continue
+			}
+			oldPointer, newPointer := types.NewPointer(oldType), types.NewPointer(newType)
+			valueLost := types.Implements(oldType, oldInterface) && !types.Implements(newType, newInterface)
+			if valueLost || !types.Implements(oldPointer, oldInterface) || types.Implements(newPointer, newInterface) {
+				continue
+			}
+			events = append(events, Event{RuleID: "interface.implementation.lost", Compatibility: Breaking,
+				Symbol: typeName, Member: interfaceName, Reason: "no longer implements " + interfaceName,
+				OldObject: c.old.Scope().Lookup(typeName), NewObject: c.new.Scope().Lookup(typeName),
+				Old: pointer(types.TypeString(oldPointer, types.RelativeTo(c.old))),
+				New: pointer(types.TypeString(newPointer, types.RelativeTo(c.new)))})
+		}
+	}
+	return events
+}
+
+func (c comparison) methodInterface(pkg *types.Package, name string) *types.Interface {
+	object, ok := pkg.Scope().Lookup(name).(*types.TypeName)
+	if !ok {
+		return nil
+	}
+	if parameters := typeParameters(object.Type()); parameters != nil && parameters.Len() > 0 {
+		return nil
+	}
+	iface, ok := object.Type().Underlying().(*types.Interface)
+	if !ok || !iface.IsMethodSet() {
+		return nil
+	}
+	return iface
+}
+
+func (c comparison) concreteType(pkg *types.Package, name string) *types.Named {
+	object, ok := pkg.Scope().Lookup(name).(*types.TypeName)
+	if !ok || object.IsAlias() {
+		return nil
+	}
+	named, ok := object.Type().(*types.Named)
+	if !ok || named.TypeParams().Len() > 0 {
+		return nil
+	}
+	if _, isInterface := named.Underlying().(*types.Interface); isInterface {
+		return nil
+	}
+	return named
+}
+
+// same reports structural correspondence between an old and a new type: named
+// types of the compared packages match by name, type parameters by position.
+func (c comparison) same(a, b types.Type) bool {
+	a, b = types.Unalias(a), types.Unalias(b)
+	switch x := a.(type) {
+	case *types.Basic:
+		y, ok := b.(*types.Basic)
+		return ok && x.Kind() == y.Kind()
+	case *types.TypeParam:
+		y, ok := b.(*types.TypeParam)
+		return ok && x.Index() == y.Index()
+	case *types.Named:
+		y, ok := b.(*types.Named)
+		if !ok || x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
+			return false
+		}
+		return c.sameList(x.TypeArgs(), y.TypeArgs())
+	case *types.Pointer:
+		y, ok := b.(*types.Pointer)
+		return ok && c.same(x.Elem(), y.Elem())
+	case *types.Slice:
+		y, ok := b.(*types.Slice)
+		return ok && c.same(x.Elem(), y.Elem())
+	case *types.Array:
+		y, ok := b.(*types.Array)
+		return ok && x.Len() == y.Len() && c.same(x.Elem(), y.Elem())
+	case *types.Map:
+		y, ok := b.(*types.Map)
+		return ok && c.same(x.Key(), y.Key()) && c.same(x.Elem(), y.Elem())
+	case *types.Chan:
+		y, ok := b.(*types.Chan)
+		return ok && x.Dir() == y.Dir() && c.same(x.Elem(), y.Elem())
+	case *types.Signature:
+		y, ok := b.(*types.Signature)
+		return ok && x.Variadic() == y.Variadic() && c.sameTuple(x.Params(), y.Params()) && c.sameTuple(x.Results(), y.Results())
+	case *types.Tuple:
+		y, ok := b.(*types.Tuple)
+		return ok && c.sameTuple(x, y)
+	case *types.Struct:
+		y, ok := b.(*types.Struct)
+		if !ok || x.NumFields() != y.NumFields() {
+			return false
+		}
+		for i := 0; i < x.NumFields(); i++ {
+			f, g := x.Field(i), y.Field(i)
+			if !c.sameName(f, g) || f.Embedded() != g.Embedded() || x.Tag(i) != y.Tag(i) || !c.same(f.Type(), g.Type()) {
+				return false
+			}
+		}
+		return true
+	case *types.Interface:
+		y, ok := b.(*types.Interface)
+		if !ok || x.NumMethods() != y.NumMethods() || x.NumEmbeddeds() != y.NumEmbeddeds() {
+			return false
+		}
+		for i := 0; i < x.NumMethods(); i++ {
+			if !c.sameName(x.Method(i), y.Method(i)) || !c.same(x.Method(i).Type(), y.Method(i).Type()) {
+				return false
+			}
+		}
+		for i := 0; i < x.NumEmbeddeds(); i++ {
+			if !c.same(x.EmbeddedType(i), y.EmbeddedType(i)) {
+				return false
+			}
+		}
+		return true
+	case *types.Union:
+		y, ok := b.(*types.Union)
+		if !ok || x.Len() != y.Len() {
+			return false
+		}
+		for i := 0; i < x.Len(); i++ {
+			if x.Term(i).Tilde() != y.Term(i).Tilde() || !c.same(x.Term(i).Type(), y.Term(i).Type()) {
+				return false
+			}
+		}
+		return true
+	default:
+		return types.Identical(a, b)
+	}
+}
+
+// sameName reports whether two fields or methods have the same identity name.
+// An unexported name also belongs to its declaring package: identically
+// spelled private methods or fields from different packages never match.
+func (c comparison) sameName(a, b types.Object) bool {
+	return a.Name() == b.Name() && (a.Exported() || c.samePackage(a.Pkg(), b.Pkg()))
+}
+
+func (c comparison) samePackage(a, b *types.Package) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Path() == b.Path() || (a == c.old && b == c.new)
+}
+
+func (c comparison) sameList(a, b *types.TypeList) bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	for i := 0; i < a.Len(); i++ {
+		if !c.same(a.At(i), b.At(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c comparison) sameTuple(a, b *types.Tuple) bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	for i := 0; i < a.Len(); i++ {
+		if !c.same(a.At(i).Type(), b.At(i).Type()) {
+			return false
+		}
+	}
+	return true
+}
+
+type term struct {
+	typ   types.Type
+	tilde bool
+}
+
+// termSet is a type set: all types, or the union of its terms.
+type termSet struct {
+	all   bool
+	terms []term
+}
+
+func (c comparison) termSubset(a, b term) bool {
+	if a.tilde && !b.tilde {
+		return false
+	}
+	if b.tilde {
+		return c.same(a.typ.Underlying(), b.typ.Underlying())
+	}
+	return c.same(a.typ, b.typ)
+}
+
+func (c comparison) intersect(a, b termSet) termSet {
+	if a.all {
+		return b
+	}
+	if b.all {
+		return a
+	}
+	out := termSet{}
+	for _, x := range a.terms {
+		for _, y := range b.terms {
+			if c.termSubset(x, y) {
+				out.terms = append(out.terms, x)
+			} else if c.termSubset(y, x) {
+				out.terms = append(out.terms, y)
+			}
+		}
+	}
+	return out
+}
+
+func (c comparison) typeSet(t types.Type) termSet {
+	t = types.Unalias(t)
+	if union, ok := t.(*types.Union); ok {
+		result := termSet{}
+		for term0 := range union.Terms() {
+			// A term that is itself a constraint, such as Integer in
+			// Integer | Float, contributes its whole type set.
+			if _, nested := term0.Type().Underlying().(*types.Interface); nested && !term0.Tilde() {
+				inner := c.typeSet(term0.Type())
+				if inner.all {
+					return inner
+				}
+				result.terms = append(result.terms, inner.terms...)
+				continue
+			}
+			result.terms = append(result.terms, term{term0.Type(), term0.Tilde()})
+		}
+		return result
+	}
+	if iface, ok := t.Underlying().(*types.Interface); ok {
+		result := termSet{all: true}
+		for etyp := range iface.EmbeddedTypes() {
+			result = c.intersect(result, c.typeSet(etyp))
+		}
+		if !result.all {
+			filtered := result.terms[:0]
+			for _, element := range result.terms {
+				if (element.tilde && (!iface.IsComparable() || types.Comparable(element.typ))) ||
+					(!element.tilde && types.Satisfies(element.typ, iface)) {
+					filtered = append(filtered, element)
+				}
+			}
+			result.terms = filtered
+		}
+		return result
+	}
+	return termSet{terms: []term{{typ: t}}}
+}
+
+// constraintSubset reports whether every type argument permitted by old is
+// also permitted by new.
+func (c comparison) constraintSubset(old, new types.Type) bool {
+	a, b := c.typeSet(old), c.typeSet(new)
+	if !a.all && len(a.terms) == 0 {
+		return true
+	}
+	newInterface, newIsInterface := new.Underlying().(*types.Interface)
+	oldInterface, oldIsInterface := old.Underlying().(*types.Interface)
+	if newIsInterface {
+		if !oldIsInterface {
+			return types.Satisfies(old, newInterface)
+		}
+		if newInterface.IsComparable() && !oldInterface.IsComparable() {
+			return false
+		}
+		for wanted := range newInterface.Methods() {
+			found := false
+			for existing := range oldInterface.Methods() {
+				if c.sameName(existing, wanted) && c.same(existing.Type(), wanted.Type()) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
+	if b.all {
+		return true
+	}
+	if a.all {
+		return false
+	}
+	for _, x := range a.terms {
+		found := false
+		for _, y := range b.terms {
+			if c.termSubset(x, y) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}

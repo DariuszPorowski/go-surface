@@ -1,0 +1,288 @@
+package diff
+
+import (
+	"context"
+	"testing"
+
+	"github.com/dariuszporowski/go-surface/internal/testutil"
+)
+
+func exposureFixture(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	for name, content := range map[string]string{
+		"go.work":     "go 1.26.0\nuse (\n ./api\n ./dep\n ./leaf\n)\n",
+		"api/go.mod":  "module example.com/api\n\ngo 1.26.0\nrequire example.com/dep v0.0.0\n",
+		"api/api.go":  "package api\nimport \"example.com/dep\"\nfunc New() dep.T { return dep.T{} }\nfunc PrivateUse() int { return dep.Unused }\n",
+		"dep/go.mod":  "module example.com/dep\n\ngo 1.26.0\nrequire example.com/leaf v0.0.0\n",
+		"dep/api.go":  "package dep\nimport \"example.com/leaf\"\ntype T = leaf.T\nconst Unused = 1\n",
+		"leaf/go.mod": "module example.com/leaf\n\ngo 1.26.0\n",
+		"leaf/api.go": "package leaf\ntype T struct { Field hidden; Next *T }\ntype hidden struct { Public int }\nconst Unused = 2\n",
+	} {
+		testutil.Write(t, root, name, content)
+	}
+	return root
+}
+
+func TestTransitivePublicExposure(t *testing.T) {
+	root := exposureFixture(t)
+	build, err := ResolveContext(context.Background(), BuildContext{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadModule(context.Background(), Snapshot{Root: root}, ModuleMapping{Key: "api", Old: "api", New: "api"}, LoadOptions{Scope: Scope{Kind: "module"}, Context: build, Offline: true}, "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exposure := PublicExposure(loaded.Packages)
+	for _, name := range []string{"T", "hidden"} {
+		if !exposure["example.com/leaf"][name] {
+			t.Fatalf("leaf %s is not exposed with values clients can hold", name)
+		}
+	}
+	if _, found := exposure["example.com/dep"]["Unused"]; found {
+		t.Fatal("private dependency inventory promoted to public exposure")
+	}
+	if _, found := exposure["example.com/leaf"]["Unused"]; found {
+		t.Fatal("private dependency inventory promoted to public exposure")
+	}
+	if loaded.All["example.com/dep"].Types.Scope().Lookup("Unused") == nil {
+		t.Fatal("optional inventory has incomplete type information")
+	}
+}
+
+func analyzeFixturePair(t *testing.T, oldRoot, newRoot string, load LoadOptions, imports bool) *Result {
+	t.Helper()
+	old, new, cleanup, err := ResolvePair(context.Background(), Source{"directory", oldRoot, ""}, Source{"directory", newRoot, ""}, "direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cleanup(); err != nil {
+			t.Error(err)
+		}
+	}()
+	build, err := ResolveContext(context.Background(), BuildContext{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := AnalyzeSnapshots(context.Background(), old, new, Request{
+		Old: Source{"directory", oldRoot, ""}, New: Source{"directory", newRoot, ""}, Mode: "direct",
+		Load: load, Contexts: []BuildContext{build}, Policy: Policy{FailOn: "breaking", Offline: true, CompareImports: imports},
+		Tool: Tool{"test", "fixture", EngineID, PolicyID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestExposurePipeline(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		exposed, imports bool
+		want             APIChange
+		dependencyBreaks int
+	}{
+		{"exposed", true, false, Breaking, 0},
+		{"unused-default", false, false, None, 0},
+		{"unused-inventory", false, true, None, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldRoot, newRoot := exposureFixture(t), exposureFixture(t)
+			if tc.exposed {
+				testutil.Write(t, newRoot, "leaf/api.go", "package leaf\ntype T struct { Next *T }\ntype hidden struct { Public int }\nconst Unused = 2\n")
+			} else {
+				testutil.Write(t, newRoot, "api/api.go", "package api\nimport \"example.com/dep\"\nfunc New() dep.T { return dep.T{} }\nfunc PrivateUse() int { return 1 }\n")
+				testutil.Write(t, newRoot, "dep/api.go", "package dep\nimport \"example.com/leaf\"\ntype T = leaf.T\n")
+			}
+			result := analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: Scope{Kind: "module", Selectors: Selectors{Modules: []string{"api"}}}}, tc.imports)
+			if result.APIChange != tc.want || result.DependencySummary.Breaking != tc.dependencyBreaks {
+				t.Fatalf("public=%s dependency=%+v changes=%+v", result.APIChange, result.DependencySummary, result.Changes)
+			}
+			if tc.exposed {
+				found := false
+				for _, change := range result.Changes {
+					found = found || change.Origin == Exposed
+				}
+				if !found {
+					t.Fatal("lost exposed provenance")
+				}
+			}
+		})
+	}
+	// A generic implementation lost in an exposed dependency keeps exposed
+	// provenance; an unexposed generic type in the same package is not reported.
+	oldRoot, newRoot := exposureFixture(t), exposureFixture(t)
+	for _, side := range []struct{ root, methods string }{{oldRoot, "seal()"}, {newRoot, "seal(); extra()"}} {
+		testutil.Write(t, side.root, "api/api.go", "package api\nimport \"example.com/dep\"\nfunc New() dep.T { return dep.T{} }\nfunc PrivateUse() int { return dep.Unused }\nfunc Make() *dep.G[int] { return nil }\nfunc Use(dep.I) {}\n")
+		testutil.Write(t, side.root, "dep/generic.go", "package dep\ntype I interface{ "+side.methods+" }\ntype G[A any] struct{}\nfunc (*G[A]) seal() {}\ntype Unexposed[A any] struct{}\nfunc (*Unexposed[A]) seal() {}\n")
+	}
+	result := analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: Scope{Kind: "module", Selectors: Selectors{Modules: []string{"api"}}}}, false)
+	lost := 0
+	for _, change := range result.Changes {
+		if change.Symbol != nil && *change.Symbol == "Unexposed" {
+			t.Fatalf("unexposed generic type leaked into public facts: %+v", change)
+		}
+		if change.RuleID == "interface.implementation.lost" && change.Origin == Exposed && change.Symbol != nil && *change.Symbol == "G" &&
+			change.Details.Member != nil && *change.Details.Member == "I" {
+			lost++
+		}
+	}
+	if result.APIChange != Breaking || result.Status != Complete || lost != 1 {
+		t.Fatalf("exposed generic implementation loss: %+v", result)
+	}
+}
+
+// TestExposedUnexportedTypesAcrossScopes runs the corpus witnesses whose
+// change lies in an unexported type that the exported API exposes through
+// every selection: each must agree with its compiled consumer witness.
+func TestExposedUnexportedTypesAcrossScopes(t *testing.T) {
+	cases := map[string]testutil.Case{}
+	for _, item := range testutil.Cases(t) {
+		cases[item.ID] = item
+	}
+	selections := map[string]func() LoadOptions{
+		"module": func() LoadOptions { return LoadOptions{Scope: Scope{Kind: "module"}} },
+		"package": func() LoadOptions {
+			return LoadOptions{Scope: Scope{Kind: "package", Selectors: Selectors{Packages: []string{"."}}}}
+		},
+		"file": func() LoadOptions {
+			return LoadOptions{Scope: Scope{Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{"api.go"}}}}
+		},
+		"isolated": func() LoadOptions {
+			return LoadOptions{Scope: Scope{Kind: "file", FileMode: new("isolated")}, IsolatedOld: []string{"api.go"}, IsolatedNew: []string{"api.go"}}
+		},
+	}
+	for _, id := range []string{"CF-03-exposed-unexported-method", "CF-03-exposed-unexported-method-added", "CF-04-exposed-unexported-field",
+		"CF-04-exposed-unexported-private-field", "CF-04-unnamed-struct-unexported-field", "CF-05-exposed-unexported-implementation",
+		"CF-05-embedded-unexported-implementation-moved", "CF-05-promoted-field-implementation"} {
+		item, ok := cases[id]
+		if !ok {
+			t.Fatalf("corpus case %s is missing", id)
+		}
+		for name, selection := range selections {
+			t.Run(id+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				oldRoot, newRoot := t.TempDir(), t.TempDir()
+				for _, side := range []struct{ root, source string }{{oldRoot, item.OldSource}, {newRoot, item.NewSource}} {
+					testutil.Write(t, side.root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+					testutil.Write(t, side.root, "api.go", "package api\n"+side.source+"\n")
+				}
+				result := analyzeFixturePair(t, oldRoot, newRoot, selection(), false)
+				found := item.Rule == ""
+				for _, change := range result.Changes {
+					found = found || change.RuleID == item.Rule
+				}
+				if result.Status != Complete || string(result.APIChange) != item.Expected || !found {
+					t.Fatalf("want %s with rule %q, got %s/%s: %+v", item.Expected, item.Rule, result.Status, result.APIChange, result.Changes)
+				}
+			})
+		}
+	}
+}
+
+func TestDependencyInventoryExcludesCommands(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	for _, root := range []string{oldRoot, newRoot} {
+		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, root, "api.go", "package api\nfunc Hello() {}\n")
+		testutil.Write(t, root, "cmd/tool/main.go", "package main\nimport _ \"example.com/api/internal/tool\"\nfunc main() {}\n")
+		testutil.Write(t, root, "internal/tool/tool.go", "package tool\n")
+	}
+	testutil.Write(t, oldRoot, "internal/tool/tool.go", "package tool\nfunc OnlyForTheCommand() {}\n")
+	result := analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: Scope{Kind: "module"}}, true)
+	if result.ExitCode() != 0 || len(result.Changes) != 0 {
+		t.Fatalf("command-only change affected an importable API check: %+v", result.Changes)
+	}
+}
+
+// Moving a constraint from a dependency to the standard library changes no
+// type argument a caller can pass, so the dependency the API stops using and
+// the package it starts using are not API changes.
+func TestConstraintMovedToStandardLibrary(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	testutil.Write(t, oldRoot, "go.mod", "module example.com/api\n\ngo 1.26.0\n\nrequire example.com/constraints v0.0.0\n\nreplace example.com/constraints => ./constraints\n")
+	testutil.Write(t, oldRoot, "api.go", "package api\nimport \"example.com/constraints\"\nfunc Max[T constraints.Ordered](a, b T) T { return max(a, b) }\n")
+	testutil.Write(t, oldRoot, "constraints/go.mod", "module example.com/constraints\n\ngo 1.26.0\n")
+	testutil.Write(t, oldRoot, "constraints/constraints.go", "package constraints\ntype Signed interface{~int|~int8|~int16|~int32|~int64}\n"+
+		"type Unsigned interface{~uint|~uint8|~uint16|~uint32|~uint64|~uintptr}\ntype Integer interface{Signed|Unsigned}\n"+
+		"type Float interface{~float32|~float64}\ntype Ordered interface{Integer|Float|~string}\n")
+	testutil.Write(t, newRoot, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+	testutil.Write(t, newRoot, "api.go", "package api\nimport \"cmp\"\nfunc Max[T cmp.Ordered](a, b T) T { return max(a, b) }\n")
+	result := analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: Scope{Kind: "module"}}, true)
+	if result.ExitCode() != 0 || result.APIChange != None || result.Summary != (Counts{Informational: 2}) {
+		t.Fatalf("constraint move reported as an API change: %+v", result.Changes)
+	}
+}
+
+func TestSelectedFileWithLineDirectives(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	for _, root := range []string{oldRoot, newRoot} {
+		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, root, "api.go", "package api\n")
+	}
+	testutil.Write(t, oldRoot, "api.go", "package api\n//line schema.txt:12\nfunc Hello() {}\n")
+	result := analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: Scope{
+		Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{"api.go"}},
+	}}, false)
+	if result.ExitCode() != 1 || len(result.Changes) != 1 {
+		t.Fatalf("missed removed declaration: %+v", result.Changes)
+	}
+	loc := result.Changes[0].OldLocation
+	if loc == nil || loc.File != "api.go" || loc.Line != 3 {
+		t.Fatalf("want the declaration's location in api.go, got %+v", loc)
+	}
+}
+
+func TestFileSelectedDependencyEffects(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	for _, root := range []string{oldRoot, newRoot} {
+		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, root, "api.go", "package api\nfunc New() T { return T{} }\n")
+		testutil.Write(t, root, "types.go", "package api\ntype T struct{ Field int }\nconst Unrelated = 1\n")
+	}
+	testutil.Write(t, newRoot, "types.go", "package api\ntype T struct{}\nconst Unrelated = 2\n")
+	result := analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: Scope{Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{"api.go"}}}}, false)
+	if result.APIChange != Breaking || result.Modules[0].MinimumAPIBump != "unknown" {
+		t.Fatalf("file dependency effect lost: %+v", result)
+	}
+	for _, change := range result.Changes {
+		if change.Symbol != nil && *change.Symbol == "Unrelated" {
+			t.Fatal("unrelated sibling change leaked into selected-file facts")
+		}
+	}
+	// A generic implementation reached from the selected file is reported; an
+	// exported sibling generic type the file does not reach is not.
+	oldRoot, newRoot = t.TempDir(), t.TempDir()
+	for _, side := range []struct{ root, methods string }{{oldRoot, "seal()"}, {newRoot, "seal(); extra()"}} {
+		testutil.Write(t, side.root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, side.root, "api.go", "package api\nfunc Make() *G[int] { return nil }\nfunc Use(I) {}\n")
+		testutil.Write(t, side.root, "types.go", "package api\ntype I interface{ "+side.methods+" }\ntype G[A any] struct{}\nfunc (*G[A]) seal() {}\ntype Sibling[A any] struct{}\nfunc (*Sibling[A]) seal() {}\n")
+	}
+	result = analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: Scope{Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{"api.go"}}}}, false)
+	lost := 0
+	for _, change := range result.Changes {
+		if change.Symbol != nil && *change.Symbol == "Sibling" {
+			t.Fatalf("unreached sibling generic type leaked into selected-file facts: %+v", change)
+		}
+		if change.RuleID == "interface.implementation.lost" && change.Origin == Direct && change.Symbol != nil && *change.Symbol == "G" {
+			lost++
+		}
+	}
+	if result.APIChange != Breaking || lost != 1 {
+		t.Fatalf("file-selected generic implementation loss: %+v", result)
+	}
+	// A method of a function-local interface is not package API, even when the
+	// local type shadows an exposed package-level name.
+	oldRoot, newRoot = t.TempDir(), t.TempDir()
+	for _, root := range []string{oldRoot, newRoot} {
+		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, root, "api.go", "package api\ntype Option func(*Client)\ntype Client struct{}\n"+
+			"func Configure(v any) {\n\ttype Option interface{ Apply(*Client) }\n\tif o, ok := v.(Option); ok {\n\t\to.Apply(&Client{})\n\t}\n}\n")
+	}
+	result = analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: Scope{Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{"api.go"}}}}, false)
+	if result.Status != Complete || result.APIChange != None {
+		t.Fatalf("function-local receiver: %+v", result)
+	}
+}

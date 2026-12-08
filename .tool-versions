@@ -1,0 +1,4 @@
+golangci-lint 2.15.0
+govulncheck 1.9.0
+goreleaser 2.20.5
+syft 1.57.2

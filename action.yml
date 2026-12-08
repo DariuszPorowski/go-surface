@@ -1,0 +1,203 @@
+---
+name: go-surface
+description: Detect breaking changes in the public API of Go modules
+branding:
+  icon: code
+  color: blue
+inputs:
+  version:
+    description: go-surface release to install, latest (the latest stable release) or an exact version such as v0.1.0
+    default: latest
+  token:
+    description: github.com token used only to download and verify go-surface releases; jobs outside github.com, such as on GitHub Enterprise, must pass one
+    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
+  install-only:
+    description: Only install gsfc and add it to PATH for later steps of the job, without running an analysis; inputs other than version and token are ignored
+    default: "false"
+  base-ref:
+    description: Old Git revision; defaults from pull_request or merge_group when no directory is set
+    default: ""
+  head-ref:
+    description: New Git revision; defaults from pull_request (head commit) or merge_group when no directory is set
+    default: ""
+  mode:
+    description: direct, merge-base or merge-result (GitHub's test merge commit, pull requests only); defaults to merge-base for pull requests that compare Git revisions, otherwise direct
+    default: ""
+  repo-path:
+    description: Git repository path or URL for both sides
+    default: "."
+  old-root:
+    description: Git repository path or URL for the old side, instead of repo-path
+    default: ""
+  new-root:
+    description: Git repository path or URL for the new side, instead of repo-path
+    default: ""
+  old-dir:
+    description: Local directory for the old side, instead of a Git revision
+    default: ""
+  new-dir:
+    description: Local directory for the new side, instead of a Git revision
+    default: ""
+  scope:
+    description: What to analyze, module, package or file
+    default: module
+  modules:
+    description: JSON array of module directories to analyze; defaults to the root module or go.work members
+    default: "[]"
+  packages:
+    description: JSON array of package patterns for scope package, such as ["./api/..."]
+    default: "[]"
+  files:
+    description: JSON array of files, relative to the source root, for scope file
+    default: "[]"
+  file-mode:
+    description: How scope file loads files, package (with sibling files) or isolated
+    default: package
+  old-files:
+    description: JSON array of old files, relative to the module, for file-mode isolated
+    default: "[]"
+  new-files:
+    description: JSON array of new files, relative to the module, for file-mode isolated
+    default: "[]"
+  mapping:
+    description: JSON object that pairs modules or maps local replace directives, with an optional baselineVersion per module
+    default: "{}"
+  mapping-file:
+    description: Path to a mapping JSON file, instead of mapping
+    default: ""
+  contexts:
+    description: JSON array of build contexts, instead of targets, tags and cgo
+    default: "[]"
+  contexts-file:
+    description: Path to a JSON file listing at least one build context, instead of contexts
+    default: ""
+  targets:
+    description: JSON array of GOOS/GOARCH build targets; defaults to the runner platform
+    default: "[]"
+  tags:
+    description: JSON array of build tags
+    default: "[]"
+  cgo:
+    description: Enable cgo; needs a C compiler
+    default: "false"
+  include-internal:
+    description: Also analyze internal packages
+    default: "false"
+  offline:
+    description: Reject Git URLs and disable Go module downloads during analysis; installing go-surface still needs the network
+    default: "false"
+  fail-on:
+    description: "When to fail the step: breaking (breaking changes), any (any change, even informational) or never; errors always fail the step"
+    default: breaking
+  compare-imports:
+    description: Also report dependency API changes that the public API does not expose
+    default: "false"
+  print-compatible:
+    description: List compatible changes in the job summary and the output text
+    default: "true"
+  report-path:
+    description: New file for the JSON report, outside the analyzed sources; defaults to a file under RUNNER_TEMP
+    default: ""
+outputs:
+  status:
+    description: Analysis status, complete, incomplete or error
+    value: ${{ steps.go-surface.outputs.status }}
+  api-change:
+    description: Public API change, none, compatible, breaking or unknown
+    value: ${{ steps.go-surface.outputs.api-change }}
+  analysis-complete:
+    description: true only for complete analysis after all report and output writes succeed; fail-on can still fail the step
+    value: ${{ steps.go-surface.outputs.analysis-complete }}
+  report-path:
+    description: Path of the full JSON report; upload it as an artifact to keep it
+    value: ${{ steps.go-surface.outputs.report-path }}
+  breaking:
+    description: Number of breaking public API changes
+    value: ${{ steps.go-surface.outputs.breaking }}
+  compatible:
+    description: Number of compatible public API changes
+    value: ${{ steps.go-surface.outputs.compatible }}
+  informational:
+    description: Number of informational changes, such as a raised go directive
+    value: ${{ steps.go-surface.outputs.informational }}
+  unknown:
+    description: Number of changes that could not be classified
+    value: ${{ steps.go-surface.outputs.unknown }}
+  dependency-breaking:
+    description: Number of breaking dependency-only changes (compare-imports)
+    value: ${{ steps.go-surface.outputs.dependency-breaking }}
+  dependency-compatible:
+    description: Number of compatible dependency-only changes (compare-imports)
+    value: ${{ steps.go-surface.outputs.dependency-compatible }}
+  dependency-informational:
+    description: Number of informational dependency-only changes (compare-imports)
+    value: ${{ steps.go-surface.outputs.dependency-informational }}
+  dependency-unknown:
+    description: Number of unclassified dependency-only changes (compare-imports)
+    value: ${{ steps.go-surface.outputs.dependency-unknown }}
+  semver-type:
+    description: Minimum API bump, major, minor or patch (no API change), when one whole module was checked completely and its version advice is known; otherwise empty
+    value: ${{ steps.go-surface.outputs.semver-type }}
+  output:
+    description: Text report, truncated to 32 KiB
+    value: ${{ steps.go-surface.outputs.output }}
+  output-truncated:
+    description: true when output was truncated
+    value: ${{ steps.go-surface.outputs.output-truncated }}
+  summary-truncated:
+    description: true when the job summary was truncated to 128 KiB
+    value: ${{ steps.go-surface.outputs.summary-truncated }}
+  version:
+    description: Installed go-surface release, with latest resolved to the exact version
+    value: ${{ steps.go-surface.outputs.version }}
+  revision:
+    description: Source commit of the installed release, verified by its build attestation
+    value: ${{ steps.go-surface.outputs.revision }}
+runs:
+  using: composite
+  steps:
+    - id: go-surface
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      # core.getInput reads an input from INPUT_<NAME>, as the runner sets it
+      # for a JavaScript action.
+      env:
+        GO_SURFACE_ACTION_PATH: ${{ github.action_path }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_INSTALL-ONLY: ${{ inputs.install-only }}
+        INPUT_BASE-REF: ${{ inputs.base-ref }}
+        INPUT_HEAD-REF: ${{ inputs.head-ref }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_REPO-PATH: ${{ inputs.repo-path }}
+        INPUT_OLD-ROOT: ${{ inputs.old-root }}
+        INPUT_NEW-ROOT: ${{ inputs.new-root }}
+        INPUT_OLD-DIR: ${{ inputs.old-dir }}
+        INPUT_NEW-DIR: ${{ inputs.new-dir }}
+        INPUT_SCOPE: ${{ inputs.scope }}
+        INPUT_MODULES: ${{ inputs.modules }}
+        INPUT_PACKAGES: ${{ inputs.packages }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_FILE-MODE: ${{ inputs.file-mode }}
+        INPUT_OLD-FILES: ${{ inputs.old-files }}
+        INPUT_NEW-FILES: ${{ inputs.new-files }}
+        INPUT_MAPPING: ${{ inputs.mapping }}
+        INPUT_MAPPING-FILE: ${{ inputs.mapping-file }}
+        INPUT_CONTEXTS: ${{ inputs.contexts }}
+        INPUT_CONTEXTS-FILE: ${{ inputs.contexts-file }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_TAGS: ${{ inputs.tags }}
+        INPUT_CGO: ${{ inputs.cgo }}
+        INPUT_INCLUDE-INTERNAL: ${{ inputs.include-internal }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_FAIL-ON: ${{ inputs.fail-on }}
+        INPUT_COMPARE-IMPORTS: ${{ inputs.compare-imports }}
+        INPUT_PRINT-COMPATIBLE: ${{ inputs.print-compatible }}
+        INPUT_REPORT-PATH: ${{ inputs.report-path }}
+      with:
+        retries: 3
+        script: |
+          const { pathToFileURL } = require('node:url');
+          const { join } = require('node:path');
+          const entryPoint = pathToFileURL(join(process.env.GO_SURFACE_ACTION_PATH, 'scripts', 'action.mjs'));
+          const { default: run } = await import(entryPoint.href);
+          await run({ core, exec, getOctokit });

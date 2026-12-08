@@ -1,0 +1,29 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "CLI help",
+      "type": "go",
+      "request": "launch",
+      "mode": "auto",
+      "program": "${workspaceFolder}/cmd/gsfc",
+      "cwd": "${workspaceFolder}",
+      "env": {"GOTOOLCHAIN": "local"},
+      "args": ["--help"]
+    },
+    {
+      "name": "Committed API comparison",
+      "type": "go",
+      "request": "launch",
+      "mode": "auto",
+      "program": "${workspaceFolder}/cmd/gsfc",
+      "cwd": "${workspaceFolder}",
+      "env": {"GOTOOLCHAIN": "local"},
+      "args": ["${input:oldRef}", "${input:newRef}", "--repo-path", "${workspaceFolder}"]
+    }
+  ],
+  "inputs": [
+    {"id": "oldRef", "type": "promptString", "description": "Existing local old commit/tag", "default": "HEAD~1"},
+    {"id": "newRef", "type": "promptString", "description": "Existing local new commit/tag", "default": "HEAD"}
+  ]
+}

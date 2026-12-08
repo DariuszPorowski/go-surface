@@ -1,0 +1,163 @@
+---
+name: __qualify
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            goos: linux
+            goarch: amd64
+          - runner: macos-26
+            goos: darwin
+            goarch: arm64
+          - runner: windows-2025
+            goos: windows
+            goarch: amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        env:
+          GOTOOLCHAIN: auto
+        with:
+          go-version-file: go.mod
+          check-latest: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+
+      - name: Require the exact source SHA and native tuple
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.ref }}
+          EXPECTED_OS: ${{ matrix.goos }}
+          EXPECTED_ARCH: ${{ matrix.goarch }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(go env GOOS)" = "$EXPECTED_OS"
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          go version
+          git --version
+          node --version
+
+      - name: Read-only tests, schema, consumers and binary
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go test -mod=readonly -timeout=10m ./...
+          go vet -mod=readonly ./...
+          unformatted="$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+          test -z "$unformatted"
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+
+      - name: Action tests
+        shell: bash
+        run: node --test "tests/action/*.test.mjs"
+
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        if: runner.os == 'Windows'
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+          update: false
+
+      - name: Require and record native C compiler
+        shell: bash
+        env:
+          NATIVE_OS: ${{ runner.os }}
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          case "$NATIVE_OS" in
+            Windows)
+              # GCC's cc1 loads its DLLs from the toolchain bin directory.
+              bin="$(cygpath -m "$MSYS2_ROOT")/ucrt64/bin"
+              compiler="$bin/gcc.exe"
+              cygpath -w "$bin" >> "$GITHUB_PATH"
+              ;;
+            # The xcrun shim supplies the SDK sysroot that the bare toolchain clang lacks.
+            macOS) compiler=/usr/bin/clang ;;
+            Linux) compiler="$(command -v gcc-13)" ;;
+            *) exit 2 ;;
+          esac
+          "$compiler" --version
+          printf 'CC=%s\n' "$compiler" >> "$GITHUB_ENV"
+
+      - name: Native cgo positive and failure witnesses
+        shell: bash
+        env:
+          GO_SURFACE_REQUIRE_CGO: "1"
+          CGO_ENABLED: "1"
+        run: go test -mod=readonly -count=1 -timeout=10m ./tests/e2e -run '^TestNativeCgo$'
+
+      - name: Exact bounded active fuzz target
+        if: runner.os == 'Linux'
+        shell: bash
+        run: go test -mod=readonly ./internal/compat -run='^$' -fuzz='^FuzzAPIInvariants$' -fuzztime=30s -parallel=2
+
+      - name: Race and representative allocations
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          go test -mod=readonly -race -timeout=10m ./...
+          go test -mod=readonly ./internal/compat ./tests/e2e -run='^$' -bench=. -benchmem -benchtime=100ms
+  static:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Load tool versions
+        shell: bash
+        run: |
+          awk 'NF && $1 !~ /^#/ {
+            gsub(/-/, "_", $1)
+            print toupper($1) "_VERSION=v" $2
+          }' .tool-versions >> "$GITHUB_ENV"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        env:
+          GOTOOLCHAIN: auto
+        with:
+          go-version-file: go.mod
+
+      - name: Lint Go and verify the linter configuration
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          install-mode: binary
+          verify: true
+          args: ./...
+          skip-cache: true
+
+      - name: Check for reachable vulnerabilities, including tests
+        run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+          govulncheck -test ./...

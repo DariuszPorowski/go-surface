@@ -1,0 +1,81 @@
+---
+version: 2
+project_name: go-surface
+# Not dist itself: the before hook writes dist/notices, and GoReleaser needs
+# an empty output directory.
+dist: dist/release
+before:
+  hooks:
+    # Keep these targets in sync with builds.goos and builds.goarch.
+    - go run -mod=readonly scripts/notices.go dist/notices linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+builds:
+  - id: go-surface
+    main: ./cmd/gsfc
+    binary: gsfc
+    env: [CGO_ENABLED=0, GOTOOLCHAIN=local]
+    flags: [-trimpath, -mod=readonly]
+    ldflags:
+      - -s -w -X main.version=v{{.Version}} -X main.commit={{.Commit}} -X main.date={{.CommitDate}}
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    # Entry metadata comes from the commit, not the host, so archives are reproducible.
+    builds_info:
+      owner: root
+      group: root
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: LICENSE
+        info: &info
+          owner: root
+          group: root
+          mode: 0644
+          mtime: "{{ .CommitDate }}"
+      # "**/*" matches only nested files, so the top-level index is listed explicitly.
+      - src: dist/notices/modules.txt
+        dst: licenses
+        strip_parent: true
+        info: *info
+      - src: dist/notices/**/*
+        dst: licenses
+        info: *info
+      - src: schemas/report-v0.schema.json
+        dst: schemas
+        strip_parent: true
+        info: *info
+sboms:
+  - artifacts: archive
+checksum:
+  name_template: checksums.txt
+# buildx pushes the images, and GoReleaser lists their digests in digests.txt
+# for the release workflow to attest. Snapshots load one image per platform
+# instead, tagged with a -amd64 or -arm64 suffix.
+dockers_v2:
+  - images: [ghcr.io/dariuszporowski/go-surface]
+    tags:
+      - "{{ .Version }}"
+      - "{{ if not .Prerelease }}{{ .Major }}.{{ .Minor }}{{ end }}"
+      - "{{ if not .Prerelease }}latest{{ end }}"
+    platforms: [linux/amd64, linux/arm64]
+    extra_files: [LICENSE, dist/notices]
+    labels:
+      org.opencontainers.image.source: https://github.com/DariuszPorowski/go-surface
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+      org.opencontainers.image.licenses: MIT
+    annotations:
+      org.opencontainers.image.description: Detect breaking changes in the public API of Go modules
+snapshot:
+  version_template: "0.0.0-snapshot"
+changelog:
+  use: github-native
+release:
+  # The release workflow publishes the draft once every attestation verifies.
+  draft: true
+  replace_existing_draft: true
+  prerelease: auto

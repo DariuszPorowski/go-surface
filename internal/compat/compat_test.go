@@ -1,0 +1,203 @@
+package compat
+
+import (
+	"fmt"
+	"go/types"
+	"strings"
+	"testing"
+
+	"golang.org/x/exp/apidiff"
+)
+
+func TestLifecycleAndSelectedRoots(t *testing.T) {
+	empty := checkAPI(t, "")
+	for _, pair := range []struct {
+		old, new *types.Package
+		rule     string
+	}{{nil, empty, "package.added"}, {empty, nil, "package.removed"}} {
+		events := Changes(pair.old, pair.new)
+		if len(events) != 1 || events[0].RuleID != pair.rule || events[0].Symbol != "" {
+			t.Fatalf("lifecycle duplicated or missing: %+v", events)
+		}
+	}
+	old := checkAPI(t, "type hidden struct{X int};func New()hidden{return hidden{}};const Other=1")
+	new := checkAPI(t, "type hidden struct{};func New()hidden{return hidden{}};const Other=2")
+	only := func(pkg *types.Package, name string) Exposure {
+		return Expose([]*types.Package{pkg}, func(object types.Object) bool { return object.Name() == name })
+	}
+	events := ChangesSelected(old, new, only(old, "hidden"), only(new, "hidden"))
+	if classification(events) != "breaking" {
+		t.Fatalf("forced reachable type lost: %+v", events)
+	}
+	for _, event := range events {
+		if event.Symbol == "Other" {
+			t.Fatal("unselected sibling leaked")
+		}
+	}
+	if events := ChangesSelected(old, old, nil, nil); len(events) != 0 {
+		t.Fatal(events)
+	}
+	moved := checkAPI(t, "const Other=1;func New()hidden{return hidden{}};type hidden struct{X int}")
+	if events := ChangesSelected(old, moved, only(old, "New"), nil); len(events) != 0 {
+		t.Fatal("declaration movement became removal", events)
+	}
+}
+
+func TestMethodMemberIdentity(t *testing.T) {
+	old, new := checkAPI(t, "type T int;func(T)M(int){}"), checkAPI(t, "type T int;func(T)M(string){}")
+	events := Changes(old, new)
+	for _, event := range events {
+		if event.Symbol != "T" || event.Member != "M" {
+			t.Fatalf("method lacks owning identity: %+v", event)
+		}
+	}
+	// Only a side that has the member reports its type.
+	text := func(s *string) string {
+		if s == nil {
+			return "<nil>"
+		}
+		return *s
+	}
+	for _, tc := range []struct{ old, new, rule, wantOld, wantNew string }{
+		{"type S struct{}", "type S struct{Y int}", "field.added", "<nil>", "int"},
+		{"type S struct{X int}", "type S struct{}", "field.removed", "int", "<nil>"},
+	} {
+		for _, event := range Changes(checkAPI(t, tc.old), checkAPI(t, tc.new)) {
+			if event.RuleID == tc.rule && (text(event.Old) != tc.wantOld || text(event.New) != tc.wantNew) {
+				t.Errorf("%s details: old=%s new=%s", tc.rule, text(event.Old), text(event.New))
+			}
+		}
+	}
+	// Instantiated generic receivers resolve to the owning type without
+	// duplicating the finding or replacing the generic declaration's reason.
+	for _, tc := range []struct{ old, new, reason string }{
+		{"import \"net/http\";type g[A any] struct{};func(*g[A])M(){};func New()*g[*http.Request]{return nil}",
+			"import \"net/http\";type g[A any] struct{};func New()*g[*http.Request]{return nil}", "removed"},
+		{"type g[A any] struct{};func(*g[A])M(){};func New()*g[func()]{return nil}",
+			"type g[A any] struct{};func New()*g[func()]{return nil}", "removed"},
+		{"type G[A any] struct{};func(*G[A])M(A){};func New()*G[*int]{return nil}",
+			"type G[A any] struct{};func(*G[A])M(A,bool){};func New()*G[*int]{return nil}", "changed from func(A) to func(A, bool)"},
+	} {
+		if got := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new)); len(got) != 1 || got[0].Member != "M" || got[0].Reason != tc.reason {
+			t.Fatalf("%q -> %q: got %+v", tc.old, tc.new, got)
+		}
+	}
+}
+
+// TestUpstreamMessageVocabulary pins every message form golang.org/x/exp/apidiff
+// emits to a typed rule and owning symbol/member. A failure after an upstream
+// upgrade means its report wording changed and the translation needs review.
+func TestUpstreamMessageVocabulary(t *testing.T) {
+	for _, tc := range []struct{ old, new, rule, symbol, member string }{
+		{"const X=1", "", "declaration.removed", "X", ""},
+		{"", "const X=1", "declaration.added", "X", ""},
+		{"type T int;func(*T)M(){}", "type T int", "method.pointer.removed", "T", "M"},
+		{"type T int;func(T)M(){}", "type T int", "method.value.removed", "T", "M"},
+		{"type T[A,B any] struct{};func(T[A,B])M(){}", "type T[A,B any] struct{}", "method.value.removed", "T", "M"},
+		{"type E int;func(E)M(){};type T struct{E}", "type E int;func(E)M(){};type T struct{}", "method.value.removed", "T", "M"},
+		{"type E int;func(*E)M(){};type T struct{E}", "type E int;func(*E)M(){};type T struct{}", "method.pointer.removed", "T", "M"},
+		{"type I interface{M();N()}", "type I interface{M()}", "method.value.removed", "I", "N"},
+		{"type I interface{M()}", "type I interface{M();N()}", "interface.method.added", "I", "N"},
+		{"type T int", "type T int;func(*T)M(){}", "method.added", "T", "M"},
+		{"type S struct{X int}", "type S struct{}", "field.removed", "S", "X"},
+		{"type S struct{}", "type S struct{Y int}", "field.added", "S", "Y"},
+		{"type I interface{M()}", "type I interface{M();seal()}", "interface.sealed", "I", "seal"},
+		{"type I interface{M()};type T int;func(T)M(){}", "type I interface{M()};type T int;func(*T)M(){}", "interface.implementation.lost", "T", "I"},
+		{"func F(){}", "var F=func(){}", "declaration.function-to-variable", "F", ""},
+		{"var X=1", "const X=1", "declaration.kind.changed", "X", ""},
+		{"const X=1", "const X=2", "constant.value.changed", "X", ""},
+		{"type T struct{x int}", "type T struct{x []int}", "type.comparability.lost", "T", ""},
+		{"type C chan int", "type C <-chan int", "channel.direction.changed", "C", ""},
+		{"type C <-chan int", "type C chan int", "channel.direction.widened", "C", ""},
+		{"type N int8", "type N int16", "numeric.underlying.widened", "N", ""},
+		{"var V int", "var V string", "type.changed", "V", ""},
+		{"type C chan int", "type C chan string", "type.changed", "C", ""},
+		{"type S struct{X int}", "type S struct{X string}", "type.changed", "S", "X"},
+	} {
+		events := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new))
+		found := false
+		for _, event := range events {
+			if event.RuleID == "apidiff.unclassified" {
+				t.Errorf("%q -> %q: untranslated upstream message %+v", tc.old, tc.new, event)
+			}
+			found = found || (event.RuleID == tc.rule && event.Symbol == tc.symbol && event.Member == tc.member)
+		}
+		if !found {
+			t.Errorf("%q -> %q: want %s %s.%s, got %+v", tc.old, tc.new, tc.rule, tc.symbol, tc.member, events)
+		}
+	}
+	c := comparison{old: checkAPI(t, "const X=1"), new: checkAPI(t, "const X=1")}
+	for _, tc := range []struct {
+		change   apidiff.Change
+		class    Compatibility
+		rule     string
+		resolved bool
+	}{
+		{apidiff.Change{Message: "X: an unforeseen incompatibility", Compatible: false}, Breaking, "apidiff.unclassified", true},
+		{apidiff.Change{Message: "X: an unforeseen addition", Compatible: true}, Compatible, "apidiff.unclassified", true},
+		{apidiff.Change{Message: "example.com/dep.S.F: removed", Compatible: false}, Breaking, "declaration.removed", false},
+	} {
+		event, resolved := c.translate(tc.change)
+		if event.RuleID != tc.rule || event.Compatibility != tc.class || resolved != tc.resolved || event.Reason == "" {
+			t.Errorf("%q: translated to %+v resolved=%v", tc.change.Message, event, resolved)
+		}
+	}
+}
+
+func FuzzAPIInvariants(f *testing.F) {
+	for _, seed := range []uint8{0, 1, 2, 3} {
+		f.Add(seed, uint16(1))
+	}
+	f.Fuzz(func(t *testing.T, selector uint8, n uint16) {
+		var old, new, consumer string
+		breaking := selector%3 == 0
+		switch selector % 3 {
+		case 0:
+			old = fmt.Sprintf("const X=%d", n)
+			new = fmt.Sprintf("const X=%d", int(n)+1)
+			consumer = fmt.Sprintf("var _ [%d]byte=[api.X]byte{}", n)
+		case 1:
+			old = fmt.Sprintf("type T struct{Next *T};const X=%d", n)
+			new = fmt.Sprintf("const X=%d;type T struct{Next *T}", n)
+			consumer = "var _=api.T{}"
+		case 2:
+			old = "func F[A ~int|~string](v A)A{return v}"
+			new = "func F[B ~string|~int](v B)B{return v}"
+			consumer = "var _ int=api.F(1)"
+		}
+		a, b := checkAPI(t, old), checkAPI(t, new)
+		if err := checkConsumer(a, consumer); err != nil {
+			t.Fatal(err)
+		}
+		events := Changes(a, b)
+		if breaking {
+			if classification(events) != "breaking" || checkConsumer(b, consumer) == nil {
+				t.Fatalf("false clean: %+v", events)
+			}
+		} else if len(events) != 0 || checkConsumer(b, consumer) != nil {
+			t.Fatalf("equivalent valid API changed: %+v", events)
+		}
+		if events := Changes(a, a); len(events) != 0 {
+			t.Fatal("identity changed", events)
+		}
+	})
+}
+
+func BenchmarkCompatibility(b *testing.B) {
+	for _, size := range []int{10, 1000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			var source strings.Builder
+			for i := range size {
+				fmt.Fprintf(&source, "type T%d struct{Field int;Next *T%d};", i, i)
+			}
+			old, new := checkAPI(b, source.String()), checkAPI(b, source.String())
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if len(Changes(old, new)) != 0 {
+					b.Fatal("identity mismatch")
+				}
+			}
+		})
+	}
+}

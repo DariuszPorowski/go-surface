@@ -1,0 +1,307 @@
+---
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  # GoReleaser otherwise takes the first tag on the commit in version order,
+  # which is v0.1.0-rc.1 when v0.1.0 tags the same commit.
+  GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+
+jobs:
+  qualification:
+    uses: ./.github/workflows/__qualify.yml
+    with:
+      ref: ${{ github.sha }}
+  # Rehearses the release without write access, a signing identity or restored
+  # caches: GoReleaser builds snapshot archives and images, and the Linux
+  # image runs as the README describes.
+  snapshot:
+    name: Build a release snapshot
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Require the public release repository
+        env:
+          REPOSITORY: ${{ github.repository }}
+          PRIVATE: ${{ toJSON(github.event.repository.private) }}
+        run: |
+          if [ "$REPOSITORY" != "DariuszPorowski/go-surface" ] || [ "$PRIVATE" != "false" ]; then
+            echo "::error::Release downloads and attestations require the public DariuszPorowski/go-surface repository."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Load tool versions
+        run: |
+          awk 'NF && $1 !~ /^#/ {
+            gsub(/-/, "_", $1)
+            print toupper($1) "_VERSION=v" $2
+          }' .tool-versions >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        env:
+          GOTOOLCHAIN: auto
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+
+      - name: Require an exact release tag the Action can install
+        run: |
+          node --input-type=module <<'JS'
+          import { parseVersionInput } from './scripts/action.mjs';
+          const tag = process.env.GITHUB_REF_NAME;
+          if (!tag.startsWith('v') || parseVersionInput(tag) !== tag) {
+            throw new Error('Use a v-prefixed release tag such as v1.2.3 or v1.2.3-rc.1');
+          }
+          JS
+
+      - name: Set up Syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Build snapshot archives and images
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --snapshot --clean
+
+      # With module downloads into a volume, then from that volume without
+      # network access.
+      - name: Run the snapshot image
+        env:
+          IMAGE: ghcr.io/dariuszporowski/go-surface:0.0.0-snapshot-amd64
+        run: |
+          docker run --rm -v gsfc-go:/go -v "$PWD:/src:ro" "$IMAGE" HEAD HEAD
+          docker run --rm --network none -v gsfc-go:/go -v "$PWD:/src:ro" "$IMAGE" HEAD HEAD --offline
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snapshot-archives
+          path: |
+            dist/release/checksums.txt
+            dist/release/*.tar.gz
+            dist/release/*.zip
+          if-no-files-found: error
+          retention-days: 1
+  # Installs each operating system's snapshot archive through the Action.
+  check-archives:
+    name: Check the ${{ matrix.runner }} archive
+    needs: snapshot
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        env:
+          GOTOOLCHAIN: auto
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: snapshot-archives
+          path: dist
+
+      - name: Install the native archive through the Action
+        shell: bash
+        env:
+          GO_SURFACE_RELEASE_DIR: ${{ github.workspace }}/dist
+        run: node --test tests/action/snapshot.test.mjs
+  # GoReleaser builds the release again, pushes the image and creates a draft
+  # release. The draft is published only after every asset and the image
+  # verify under the Action's attestation policy.
+  release:
+    name: Release
+    needs: [qualification, check-archives]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the release
+      packages: write # push the image
+      id-token: write # sign attestations with this workflow's identity
+      attestations: write # store the attestations
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Load tool versions
+        run: |
+          awk 'NF && $1 !~ /^#/ {
+            gsub(/-/, "_", $1)
+            print toupper($1) "_VERSION=v" $2
+          }' .tool-versions >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        env:
+          GOTOOLCHAIN: auto
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Set up Syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build, push the image and create a draft release
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --clean
+
+      - name: Attest provenance for every release asset
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/release/checksums.txt
+            dist/release/*.tar.gz
+            dist/release/*.zip
+            dist/release/*.sbom.json
+
+      - name: Attest provenance for the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/release/digests.txt
+
+      # The Action refuses any archive without this provenance.
+      - name: Verify provenance with the Action's installation policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNER: ${{ github.repository }}/.github/workflows/release.yml
+        run: |
+          image="oci://ghcr.io/dariuszporowski/go-surface:${GITHUB_REF_NAME#v}"
+          for subject in dist/release/checksums.txt dist/release/*.tar.gz dist/release/*.zip dist/release/*.sbom.json "$image"; do
+            gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  # Pulls without logging in, so a package that is not public fails here.
+  image-smoke:
+    name: Published image on ${{ matrix.runner }}
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify and run the published image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/dariuszporowski/go-surface:${GITHUB_REF_NAME#v}"
+          gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          reported="$(docker run --rm "$image" --version)"
+          echo "$reported"
+          test "${reported%% *}" = "$GITHUB_REF_NAME"
+          docker run --rm -v "$PWD:/src:ro" "$image" HEAD HEAD
+
+  action-smoke:
+    name: Native published-binary Action
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        env:
+          GOTOOLCHAIN: auto
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./
+        id: published
+        with:
+          version: ${{ github.ref_name }}
+          base-ref: ${{ github.sha }}
+          head-ref: ${{ github.sha }}
+          mode: direct
+          fail-on: never
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-action-report-${{ matrix.runner }}
+          path: ${{ steps.published.outputs.report-path }}
+          if-no-files-found: error
+
+      - uses: ./
+        id: installed
+        with:
+          version: ${{ github.ref_name }}
+          install-only: true
+
+      - name: Run the installed gsfc from PATH
+        shell: bash
+        env:
+          VERSION: ${{ steps.installed.outputs.version }}
+        run: |
+          reported="$(gsfc --version)"
+          echo "$reported"
+          test "${reported%% *}" = "$VERSION"

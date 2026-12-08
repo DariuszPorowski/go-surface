@@ -1,0 +1,115 @@
+// Package compat classifies API changes between two type-checked snapshots of
+// a Go package. Classification is delegated to golang.org/x/exp/apidiff; this
+// package turns its report into typed events and adds the checks listed in
+// supplement.go for changes the upstream report does not cover.
+package compat
+
+import (
+	"cmp"
+	"encoding/json"
+	"go/types"
+	"maps"
+	"slices"
+	"strings"
+
+	"golang.org/x/exp/apidiff"
+)
+
+// Compatibility is the classification of a single semantic event.
+type Compatibility string
+
+const (
+	Breaking   Compatibility = "breaking"
+	Compatible Compatibility = "compatible"
+	Unknown    Compatibility = "unknown"
+)
+
+// Event is one typed API classification. RuleID is the stable identity of the rule.
+type Event struct {
+	RuleID        string
+	Compatibility Compatibility
+	Symbol        string
+	Member        string
+	Old, New      *string
+	TypeParameter *int
+	OldConstraint *string
+	NewConstraint *string
+	Reason        string
+	OldObject     types.Object
+	NewObject     types.Object
+}
+
+// Changes classifies the public API of old against new: the exported
+// declarations and the unexported types they expose (see [Expose]). A nil
+// side means the package is absent on that side.
+func Changes(old, new *types.Package) []Event {
+	return changes(old, new, Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil), false)
+}
+
+// ChangesSelected classifies only what oldExposure and newExposure, computed
+// by [Expose] for selected declarations, expose in old and new.
+func ChangesSelected(old, new *types.Package, oldExposure, newExposure Exposure) []Event {
+	return changes(old, new, oldExposure, newExposure, true)
+}
+
+func changes(old, new *types.Package, oldExposure, newExposure Exposure, restricted bool) []Event {
+	if old == nil && new == nil {
+		return nil
+	}
+	selected, held := oldExposure.Names(old), oldExposure.Held(old)
+	maps.Copy(selected, newExposure.Names(new))
+	maps.Copy(held, newExposure.Held(new))
+	if restricted && len(selected) == 0 {
+		return nil
+	}
+	if old == nil {
+		return []Event{{RuleID: "package.added", Compatibility: Compatible, New: pointer(new.Path()), Reason: "An importable package was added."}}
+	}
+	if new == nil {
+		return []Event{{RuleID: "package.removed", Compatibility: Breaking, Old: pointer(old.Path()), Reason: "An importable package was removed."}}
+	}
+	c := comparison{old: old, new: new}
+	var events []Event
+	if old.Name() != new.Name() {
+		events = append(events, Event{RuleID: "package.name.changed", Compatibility: Breaking,
+			Old: pointer(old.Name()), New: pointer(new.Name()), Reason: "The package clause changed."})
+	}
+	if old.Path() != new.Path() {
+		events = append(events, Event{RuleID: "package.path.changed", Compatibility: Breaking,
+			Old: pointer(old.Path()), New: pointer(new.Path()), Reason: "The package import identity changed."})
+	}
+	var reported []Event
+	for _, change := range apidiff.Changes(old, new).Changes {
+		event, resolved := c.translate(change)
+		// Upstream also compares types that clients reach only through
+		// unexported fields of unnamed structs; the exposure leaves them out.
+		// Changes the report attributes to another package cannot be tied to a
+		// selected root, so they are kept rather than silently dropped.
+		if !resolved || selected[event.Symbol] {
+			reported = append(reported, event)
+		}
+	}
+	events = append(events, c.supplement(reported, selected, held)...)
+	slices.SortFunc(events, func(a, b Event) int {
+		uninstantiated := func(e Event) int {
+			if e.Old != nil && strings.Contains(e.Reason, *e.Old) {
+				return 0
+			}
+			return 1
+		}
+		return cmp.Or(strings.Compare(eventKey(a), eventKey(b)), cmp.Compare(uninstantiated(a), uninstantiated(b)), strings.Compare(a.Reason, b.Reason))
+	})
+	return slices.CompactFunc(events, func(a, b Event) bool { return eventKey(a) == eventKey(b) })
+}
+
+func pointer[T any](value T) *T { return new(value) }
+
+func eventKey(event Event) string {
+	data, _ := json.Marshal(struct {
+		Rule, Symbol, Member                   string
+		Class                                  Compatibility
+		Old, New, OldConstraint, NewConstraint *string
+		Parameter                              *int
+	}{event.RuleID, event.Symbol, event.Member, event.Compatibility, event.Old, event.New, event.OldConstraint, event.NewConstraint, event.TypeParameter})
+	return string(data)
+}

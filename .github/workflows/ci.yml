@@ -1,0 +1,24 @@
+---
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push supersedes a running check of the same branch or pull request.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qualification:
+    uses: ./.github/workflows/__qualify.yml
+    with:
+      ref: ${{ github.sha }}

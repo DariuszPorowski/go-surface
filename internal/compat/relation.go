@@ -1,0 +1,565 @@
+package compat
+
+import (
+	"go/types"
+	"slices"
+)
+
+// Limits on the concrete instantiations tried when a relation depends on type
+// arguments. They bound the work per type/interface pair; exhausting them
+// without a decision yields an explicit unknown event, never a clean result.
+const (
+	maxArgumentCandidates  = 6
+	maxWitnessCombinations = 64
+)
+
+// relationSide is one declaration of a type/interface implementation
+// relationship: a generic or non-generic named type or alias, with the type
+// parameters it is instantiated over.
+type relationSide struct {
+	object types.Object
+	origin types.Type
+	params []*types.TypeParam
+}
+
+// symbolic instantiates the declaration with its own type parameters. A
+// relation that holds for the symbolic instance holds for every instantiation.
+func (r relationSide) symbolic() types.Type {
+	args := make([]types.Type, len(r.params))
+	for i, param := range r.params {
+		args[i] = param
+	}
+	return r.instantiate(args, false)
+}
+
+func (r relationSide) instantiate(args []types.Type, validate bool) types.Type {
+	if len(r.params) == 0 {
+		return r.origin
+	}
+	instance, err := types.Instantiate(nil, r.origin, args, validate)
+	if err != nil {
+		return nil
+	}
+	return instance
+}
+
+func declarationParameters(t types.Type) []*types.TypeParam {
+	list := typeParameters(t)
+	if list == nil {
+		return nil
+	}
+	params := make([]*types.TypeParam, list.Len())
+	for i := range params {
+		params[i] = list.At(i)
+	}
+	return params
+}
+
+// relationConcrete describes a concrete named type or alias whose value or
+// pointer can implement an interface: a named type, generic or not, a generic
+// alias, or an alias of an instantiation or of a pointer to one.
+func (c comparison) relationConcrete(pkg *types.Package, name string) *relationSide {
+	object, ok := pkg.Scope().Lookup(name).(*types.TypeName)
+	if !ok {
+		return nil
+	}
+	side := relationSide{object: object, origin: object.Type(), params: declarationParameters(object.Type())}
+	target := types.Unalias(side.symbolic())
+	if pointer, ok := target.(*types.Pointer); ok {
+		target = pointer.Elem()
+	}
+	named, ok := types.Unalias(target).(*types.Named)
+	if !ok {
+		return nil
+	}
+	if _, isInterface := named.Underlying().(*types.Interface); isInterface {
+		return nil
+	}
+	return &side
+}
+
+// relationInterface describes a method-set interface, generic or not.
+func (c comparison) relationInterface(pkg *types.Package, name string) *relationSide {
+	object, ok := pkg.Scope().Lookup(name).(*types.TypeName)
+	if !ok {
+		return nil
+	}
+	side := relationSide{object: object, origin: object.Type(), params: declarationParameters(object.Type())}
+	iface, ok := side.symbolic().Underlying().(*types.Interface)
+	if !ok || !iface.IsMethodSet() {
+		return nil
+	}
+	return &side
+}
+
+func interfaceOf(t types.Type) *types.Interface {
+	if t == nil {
+		return nil
+	}
+	iface, _ := t.Underlying().(*types.Interface)
+	return iface
+}
+
+// implementsKinds reports whether a concrete type's value and pointer
+// implement iface. For a pointer type the value form is the only form.
+func implementsKinds(concrete types.Type, iface *types.Interface) (value, pointer bool, base types.Type) {
+	base = types.Unalias(concrete)
+	value = types.Implements(base, iface)
+	if _, isPointer := base.(*types.Pointer); isPointer {
+		return value, false, base
+	}
+	return value, types.Implements(types.NewPointer(base), iface), base
+}
+
+// genericImplementations reports implementation relationships that involve a
+// generic type, a generic interface or an alias (see relation). Pairs of
+// non-generic named types and interfaces are left to pointerImplementations
+// and upstream, and a pair upstream already reported is not repeated.
+func (c comparison) genericImplementations(names []string, reported []Event) []Event {
+	known := map[[2]string]bool{}
+	for _, event := range reported {
+		if event.RuleID == "interface.implementation.lost" {
+			known[[2]string{event.Symbol, event.Member}] = true
+		}
+	}
+	var events []Event
+	for _, interfaceName := range names {
+		oldInterface, newInterface := c.relationInterface(c.old, interfaceName), c.relationInterface(c.new, interfaceName)
+		if oldInterface == nil || newInterface == nil {
+			continue
+		}
+		for _, typeName := range names {
+			if typeName == interfaceName || known[[2]string{typeName, interfaceName}] {
+				continue
+			}
+			if c.methodInterface(c.old, interfaceName) != nil && c.methodInterface(c.new, interfaceName) != nil &&
+				c.concreteType(c.old, typeName) != nil && c.concreteType(c.new, typeName) != nil {
+				continue
+			}
+			oldConcrete, newConcrete := c.relationConcrete(c.old, typeName), c.relationConcrete(c.new, typeName)
+			if oldConcrete == nil || newConcrete == nil {
+				continue
+			}
+			if event, ok := c.relation(typeName, interfaceName, *oldConcrete, *newConcrete, *oldInterface, *newInterface); ok {
+				events = append(events, event)
+			}
+		}
+	}
+	return events
+}
+
+// relation decides whether some instantiation of a concrete declaration
+// implemented an interface before but not after:
+//
+//   - If an old interface method has no identically named (and, for unexported
+//     names, identically owned) counterpart in the old method set, no
+//     instantiation ever implemented it.
+//   - If the methods that decide the relation are structurally unchanged, every
+//     instantiation keeps its old answer.
+//   - If those methods mention no type parameter, the symbolic instance decides
+//     the relation for every instantiation.
+//   - Otherwise a concrete witness is searched among type arguments inferred
+//     from the method signatures and a small fixed candidate set. A witness
+//     that implemented before and not after is a demonstrated loss. When none
+//     is found and the new symbolic instance still implements, the relation
+//     holds for every instantiation; anything else is reported as unknown.
+func (c comparison) relation(typeName, interfaceName string, oldConcrete, newConcrete, oldInterface, newInterface relationSide) (Event, bool) {
+	if len(oldConcrete.params) != len(newConcrete.params) || len(oldInterface.params) != len(newInterface.params) {
+		return Event{}, false // Arity changes are reported by the parameter supplement.
+	}
+	oldSymbolic, newSymbolic := oldConcrete.symbolic(), newConcrete.symbolic()
+	oldIface, newIface := interfaceOf(oldInterface.symbolic()), interfaceOf(newInterface.symbolic())
+	if oldSymbolic == nil || newSymbolic == nil || oldIface == nil || newIface == nil {
+		return Event{}, false
+	}
+	_, _, oldBase := implementsKinds(oldSymbolic, oldIface)
+	oldMethods := methodSetOf(oldBase)
+	for method := range oldIface.Methods() {
+		if oldMethods.Lookup(method.Pkg(), method.Name()) == nil {
+			return Event{}, false
+		}
+	}
+	_, _, newBase := implementsKinds(newSymbolic, newIface)
+	relevant, unchanged := c.relevantSignatures(oldBase, newBase, oldIface, newIface)
+	if unchanged {
+		return Event{}, false
+	}
+	base := Event{RuleID: "interface.implementation.lost", Compatibility: Breaking, Symbol: typeName, Member: interfaceName,
+		OldObject: oldConcrete.object, NewObject: newConcrete.object}
+	if !slices.ContainsFunc(relevant, mentionsTypeParam) {
+		if event, lost := c.lostAt(base, oldSymbolic, newSymbolic, oldIface, newIface); lost {
+			return event, true
+		}
+		return Event{}, false
+	}
+	for oldArgs, newArgs := range c.witnesses(oldConcrete, oldInterface, oldIface, oldBase) {
+		concreteCount := len(oldConcrete.params)
+		oldInstance, newInstance := oldConcrete.instantiate(oldArgs[:concreteCount], true), newConcrete.instantiate(newArgs[:concreteCount], true)
+		oldTarget := interfaceOf(oldInterface.instantiate(oldArgs[concreteCount:], true))
+		newTarget := interfaceOf(newInterface.instantiate(newArgs[concreteCount:], true))
+		if oldInstance == nil || newInstance == nil || oldTarget == nil || newTarget == nil {
+			continue
+		}
+		if event, lost := c.lostAt(base, oldInstance, newInstance, oldTarget, newTarget); lost {
+			return event, true
+		}
+	}
+	// The new symbolic instance implementing the interface proves it for every
+	// instantiation. A pointer-only implementation suffices when no old
+	// instantiation could have implemented it by value.
+	newValue, newPointer, _ := implementsKinds(newSymbolic, newIface)
+	oldValueMethods := types.NewMethodSet(oldBase)
+	valuePossible := true
+	for method := range oldIface.Methods() {
+		valuePossible = valuePossible && oldValueMethods.Lookup(method.Pkg(), method.Name()) != nil
+	}
+	if newValue || (newPointer && !valuePossible) {
+		return Event{}, false
+	}
+	base.RuleID, base.Compatibility = "interface.implementation.unqualified", Unknown
+	base.Reason = "could not determine whether every instantiation still implements " + interfaceName
+	return base, true
+}
+
+// lostAt reports a lost value or pointer implementation for one pair of
+// corresponding old and new instances.
+func (c comparison) lostAt(base Event, oldConcrete, newConcrete types.Type, oldIface, newIface *types.Interface) (Event, bool) {
+	oldValue, oldPointer, oldBase := implementsKinds(oldConcrete, oldIface)
+	newValue, newPointer, newBase := implementsKinds(newConcrete, newIface)
+	var before, after types.Type
+	switch {
+	case oldValue && !newValue:
+		before, after = oldBase, newBase
+	case oldPointer && !newPointer:
+		before, after = types.NewPointer(oldBase), types.NewPointer(newBase)
+	default:
+		return Event{}, false
+	}
+	base.Old = pointer(types.TypeString(before, types.RelativeTo(c.old)))
+	base.New = pointer(types.TypeString(after, types.RelativeTo(c.new)))
+	base.Reason = *base.Old + " no longer implements " + base.Member
+	return base, true
+}
+
+func methodSetOf(base types.Type) *types.MethodSet {
+	if _, isPointer := base.(*types.Pointer); isPointer {
+		return types.NewMethodSet(base)
+	}
+	return types.NewMethodSet(types.NewPointer(base))
+}
+
+// relevantSignatures returns the signatures that decide the relation and
+// reports whether they, and the value or pointer receiver of every concrete
+// method involved, are structurally unchanged.
+func (c comparison) relevantSignatures(oldBase, newBase types.Type, oldIface, newIface *types.Interface) ([]types.Type, bool) {
+	var relevant []types.Type
+	unchanged := oldIface.NumMethods() == newIface.NumMethods()
+	oldAll, newAll := methodSetOf(oldBase), methodSetOf(newBase)
+	oldValue, newValue := types.NewMethodSet(oldBase), types.NewMethodSet(newBase)
+	for _, sides := range []struct {
+		iface   *types.Interface
+		methods *types.MethodSet
+	}{{oldIface, oldAll}, {newIface, newAll}} {
+		for method := range sides.iface.Methods() {
+			relevant = append(relevant, method.Type())
+			if found := sides.methods.Lookup(method.Pkg(), method.Name()); found != nil {
+				relevant = append(relevant, found.Type())
+			}
+		}
+	}
+	for i := 0; unchanged && i < oldIface.NumMethods(); i++ {
+		oldMethod, newMethod := oldIface.Method(i), newIface.Method(i)
+		if !c.sameName(oldMethod, newMethod) || !c.same(oldMethod.Type(), newMethod.Type()) {
+			unchanged = false
+			break
+		}
+		oldFound, newFound := oldAll.Lookup(oldMethod.Pkg(), oldMethod.Name()), newAll.Lookup(newMethod.Pkg(), newMethod.Name())
+		if (oldFound == nil) != (newFound == nil) ||
+			(oldValue.Lookup(oldMethod.Pkg(), oldMethod.Name()) == nil) != (newValue.Lookup(newMethod.Pkg(), newMethod.Name()) == nil) ||
+			(oldFound != nil && !c.same(oldFound.Type(), newFound.Type())) {
+			unchanged = false
+		}
+	}
+	return relevant, unchanged
+}
+
+// mentionsTypeParam reports whether t refers to any type parameter.
+func mentionsTypeParam(t types.Type) bool {
+	switch t := t.(type) {
+	case *types.TypeParam:
+		return true
+	case *types.Alias:
+		return mentionsTypeParam(types.Unalias(t))
+	case *types.Named:
+		for arg := range t.TypeArgs().Types() {
+			if mentionsTypeParam(arg) {
+				return true
+			}
+		}
+		return false
+	case *types.Pointer:
+		return mentionsTypeParam(t.Elem())
+	case *types.Slice:
+		return mentionsTypeParam(t.Elem())
+	case *types.Array:
+		return mentionsTypeParam(t.Elem())
+	case *types.Chan:
+		return mentionsTypeParam(t.Elem())
+	case *types.Map:
+		return mentionsTypeParam(t.Key()) || mentionsTypeParam(t.Elem())
+	case *types.Signature:
+		return mentionsTypeParam(t.Params()) || mentionsTypeParam(t.Results())
+	case *types.Tuple:
+		for variable := range t.Variables() {
+			if mentionsTypeParam(variable.Type()) {
+				return true
+			}
+		}
+		return false
+	case *types.Struct:
+		for field := range t.Fields() {
+			if mentionsTypeParam(field.Type()) {
+				return true
+			}
+		}
+		return false
+	case *types.Interface:
+		for method := range t.Methods() {
+			if mentionsTypeParam(method.Type()) {
+				return true
+			}
+		}
+		for embedded := range t.EmbeddedTypes() {
+			if mentionsTypeParam(embedded) {
+				return true
+			}
+		}
+		return false
+	case *types.Union:
+		for term := range t.Terms() {
+			if mentionsTypeParam(term.Type()) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// witnesses yields corresponding old and new type-argument lists (concrete
+// parameters first, then interface parameters) in a deterministic order,
+// bounded by maxWitnessCombinations.
+func (c comparison) witnesses(concrete, iface relationSide, oldIface *types.Interface, oldBase types.Type) func(yield func([]types.Type, []types.Type) bool) {
+	params := append(slices.Clone(concrete.params), iface.params...)
+	inferred := map[*types.TypeParam][]types.Type{}
+	methods := methodSetOf(oldBase)
+	for method := range oldIface.Methods() {
+		if found := methods.Lookup(method.Pkg(), method.Name()); found != nil {
+			c.bind(found.Type(), method.Type(), params, inferred)
+			c.bind(method.Type(), found.Type(), params, inferred)
+		}
+	}
+	candidates := make([][][2]types.Type, len(params))
+	for i, param := range params {
+		candidates[i] = c.argumentCandidates(param, inferred[param])
+		if len(candidates[i]) == 0 {
+			return func(func([]types.Type, []types.Type) bool) {}
+		}
+	}
+	return func(yield func([]types.Type, []types.Type) bool) {
+		index := make([]int, len(params))
+		for range maxWitnessCombinations {
+			oldArgs, newArgs := make([]types.Type, len(params)), make([]types.Type, len(params))
+			for i := range params {
+				oldArgs[i], newArgs[i] = candidates[i][index[i]][0], candidates[i][index[i]][1]
+			}
+			if !yield(oldArgs, newArgs) {
+				return
+			}
+			position := len(index) - 1
+			for ; position >= 0; position-- {
+				index[position]++
+				if index[position] < len(candidates[position]) {
+					break
+				}
+				index[position] = 0
+			}
+			if position < 0 {
+				return
+			}
+		}
+	}
+}
+
+// bind infers type arguments for the relation's type parameters by matching a
+// pattern type against a type that mentions none of them.
+func (c comparison) bind(pattern, concrete types.Type, params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) {
+	if param, ok := pattern.(*types.TypeParam); ok {
+		if slices.Contains(params, param) && !mentionsTypeParam(concrete) {
+			if !slices.ContainsFunc(inferred[param], func(t types.Type) bool { return types.Identical(t, concrete) }) {
+				inferred[param] = append(inferred[param], concrete)
+			}
+		}
+		return
+	}
+	pattern, concrete = types.Unalias(pattern), types.Unalias(concrete)
+	switch p := pattern.(type) {
+	case *types.Pointer:
+		if q, ok := concrete.(*types.Pointer); ok {
+			c.bind(p.Elem(), q.Elem(), params, inferred)
+		}
+	case *types.Slice:
+		if q, ok := concrete.(*types.Slice); ok {
+			c.bind(p.Elem(), q.Elem(), params, inferred)
+		}
+	case *types.Array:
+		if q, ok := concrete.(*types.Array); ok && p.Len() == q.Len() {
+			c.bind(p.Elem(), q.Elem(), params, inferred)
+		}
+	case *types.Chan:
+		if q, ok := concrete.(*types.Chan); ok && p.Dir() == q.Dir() {
+			c.bind(p.Elem(), q.Elem(), params, inferred)
+		}
+	case *types.Map:
+		if q, ok := concrete.(*types.Map); ok {
+			c.bind(p.Key(), q.Key(), params, inferred)
+			c.bind(p.Elem(), q.Elem(), params, inferred)
+		}
+	case *types.Signature:
+		if q, ok := concrete.(*types.Signature); ok && p.Variadic() == q.Variadic() &&
+			p.Params().Len() == q.Params().Len() && p.Results().Len() == q.Results().Len() {
+			for i := range p.Params().Len() {
+				c.bind(p.Params().At(i).Type(), q.Params().At(i).Type(), params, inferred)
+			}
+			for i := range p.Results().Len() {
+				c.bind(p.Results().At(i).Type(), q.Results().At(i).Type(), params, inferred)
+			}
+		}
+	case *types.Named:
+		if q, ok := concrete.(*types.Named); ok && p.Origin().Obj() == q.Origin().Obj() && p.TypeArgs().Len() == q.TypeArgs().Len() {
+			for i := range p.TypeArgs().Len() {
+				c.bind(p.TypeArgs().At(i), q.TypeArgs().At(i), params, inferred)
+			}
+		}
+	}
+}
+
+// argumentCandidates lists corresponding old and new types to try for a type
+// parameter: types inferred from the relation's signatures, then predeclared
+// int and string, then the package's own non-generic named types. Types
+// without a new-snapshot counterpart are skipped.
+func (c comparison) argumentCandidates(param *types.TypeParam, inferred []types.Type) [][2]types.Type {
+	var candidates [][2]types.Type
+	add := func(t types.Type) {
+		if len(candidates) >= maxArgumentCandidates || slices.ContainsFunc(candidates, func(have [2]types.Type) bool { return types.Identical(have[0], t) }) {
+			return
+		}
+		if counterpart, ok := c.counterpart(t); ok {
+			candidates = append(candidates, [2]types.Type{t, counterpart})
+		}
+	}
+	for _, t := range inferred {
+		add(t)
+	}
+	if set := c.typeSet(param.Constraint()); !set.all {
+		for _, element := range set.terms {
+			add(element.typ)
+		}
+	}
+	add(types.Typ[types.Int])
+	add(types.Typ[types.String])
+	for _, name := range c.old.Scope().Names() {
+		if object, ok := c.old.Scope().Lookup(name).(*types.TypeName); ok && !object.IsAlias() {
+			if named, ok := object.Type().(*types.Named); ok && named.TypeParams().Len() == 0 {
+				add(named)
+			}
+		}
+	}
+	return candidates
+}
+
+// counterpart maps an old-snapshot type to the corresponding new-snapshot
+// type. Named types of the compared package correspond by name, those of other
+// packages by import path; predeclared and universe types are shared.
+func (c comparison) counterpart(t types.Type) (types.Type, bool) {
+	switch t := t.(type) {
+	case *types.Basic:
+		return t, true
+	case *types.Alias:
+		return c.counterpart(types.Unalias(t))
+	case *types.Named:
+		object := t.Obj()
+		if object.Pkg() == nil {
+			return t, true
+		}
+		pkg := c.newPackage(object.Pkg())
+		if pkg == nil {
+			return nil, false
+		}
+		mapped, ok := pkg.Scope().Lookup(object.Name()).(*types.TypeName)
+		if !ok {
+			return nil, false
+		}
+		if t.TypeArgs().Len() == 0 {
+			if named, ok := mapped.Type().(*types.Named); ok && named.TypeParams().Len() == 0 {
+				return named, true
+			}
+			return nil, false
+		}
+		args := make([]types.Type, t.TypeArgs().Len())
+		for i := range args {
+			arg, ok := c.counterpart(t.TypeArgs().At(i))
+			if !ok {
+				return nil, false
+			}
+			args[i] = arg
+		}
+		instance, err := types.Instantiate(nil, mapped.Type(), args, true)
+		return instance, err == nil
+	case *types.Pointer:
+		elem, ok := c.counterpart(t.Elem())
+		return types.NewPointer(elem), ok
+	case *types.Slice:
+		elem, ok := c.counterpart(t.Elem())
+		return types.NewSlice(elem), ok
+	case *types.Array:
+		elem, ok := c.counterpart(t.Elem())
+		return types.NewArray(elem, t.Len()), ok
+	case *types.Chan:
+		elem, ok := c.counterpart(t.Elem())
+		return types.NewChan(t.Dir(), elem), ok
+	case *types.Map:
+		key, okKey := c.counterpart(t.Key())
+		elem, okElem := c.counterpart(t.Elem())
+		return types.NewMap(key, elem), okKey && okElem
+	default:
+		return nil, false
+	}
+}
+
+// newPackage finds the new-snapshot package corresponding to an old one: the
+// compared package itself, or the import with the same path.
+func (c comparison) newPackage(old *types.Package) *types.Package {
+	if old == c.old || old.Path() == c.new.Path() {
+		return c.new
+	}
+	seen := map[*types.Package]bool{}
+	var find func(*types.Package) *types.Package
+	find = func(pkg *types.Package) *types.Package {
+		if seen[pkg] {
+			return nil
+		}
+		seen[pkg] = true
+		if pkg.Path() == old.Path() {
+			return pkg
+		}
+		for _, imported := range pkg.Imports() {
+			if found := find(imported); found != nil {
+				return found
+			}
+		}
+		return nil
+	}
+	return find(c.new)
+}
