@@ -522,6 +522,11 @@ class ActionRun {
     const release = await fetchRelease(github, requested);
     const { version } = release;
     const artifact = nativeArtifact();
+    const legacyArchive = `${REPO}_${version.slice(1)}${artifact.archive.slice(BINARY.length)}`;
+     if (!release.assets.some((asset) => asset?.name === artifact.archive) &&
+         release.assets.some((asset) => asset?.name === legacyArchive)) {
+       artifact.archive = legacyArchive;
+     }
     const archiveAsset = findAsset(release, artifact.archive);
     const checksumsAsset = findAsset(release, CHECKSUMS_FILE);
     this.core.info(`Downloading ${artifact.archive} from release ${version}`);

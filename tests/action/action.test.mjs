@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { childEnvironment, execChecked, listedChecksum, nativeArtifact, parseVersionInput, REQUEST_BOOLEAN_INPUTS, REQUEST_INPUTS,
-  runProcess } from '../../scripts/action.mjs';
+  runProcess } from '../../action/index.mjs';
 import { actionYml, readOutputs, runGitHubScript, tempDir } from './support.mjs';
 
 const repository = new URL('../../', import.meta.url);
@@ -73,7 +73,7 @@ test('every action.yml output is the step output of the same name', () => {
     entryNames(outputSection).map((name) => [name, '${{ steps.go-surface.outputs.' + name + ' }}']));
 });
 
-test('the action.yml script runs scripts/action.mjs with the toolkit github-script passes', async (t) => {
+test('the action.yml script runs action/index.mjs with the toolkit github-script passes', async (t) => {
   const actionPath = await tempDir(t);
   await mkdir(path.join(actionPath, 'scripts'));
   await writeFile(path.join(actionPath, 'scripts', 'action.mjs'), `export default async (toolkit) => {

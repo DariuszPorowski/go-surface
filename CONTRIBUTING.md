@@ -14,7 +14,7 @@ task image  # snapshot archives and container images; needs Docker with buildx
 
 ### GitHub Action
 
-[action.yml](action.yml) runs [scripts/action.mjs](scripts/action.mjs) through a
+[action.yml](action.yml) runs [action/index.mjs](action/index.mjs) through a
 SHA-pinned [actions/github-script](https://github.com/actions/github-script),
 which provides Node.js and the Actions toolkit (`core`, `exec` and
 `getOctokit`), so the Action has no dependencies to install, build or bundle.
@@ -29,7 +29,7 @@ verifier. The Go tests cover the CLI and library, including the Action's
 The script passes `--adapter` to those commands, and `gsfc` refuses an
 adapter version other than its own. When you change their flags or the
 `GO_SURFACE_INPUT_*` variables, increase `GITHUB_ADAPTER` in
-`scripts/action.mjs` and `githubAdapter` in `internal/cmd/github.go`
+`action/index.mjs` and `githubAdapter` in `internal/cmd/github.go`
 together.
 
 ## Releases

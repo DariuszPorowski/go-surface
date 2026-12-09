@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
-import { nativeArtifact } from '../../scripts/action.mjs';
+import { nativeArtifact } from '../../action/index.mjs';
 import { runAction, tempDir, writeModule } from './support.mjs';
 
 const dist = process.env.GO_SURFACE_RELEASE_DIR;

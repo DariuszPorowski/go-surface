@@ -12,7 +12,7 @@ import path from 'node:path';
 import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { nativeArtifact } from '../../scripts/action.mjs';
+import { nativeArtifact } from '../../action/index.mjs';
 
 const execFileAsync = promisify(execFile);
 

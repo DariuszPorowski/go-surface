@@ -22,9 +22,9 @@ import (
 const legacyLimit = 32 * 1024
 const summaryLimit = 128 * 1024
 
-// githubAdapter versions the contract between scripts/action.mjs and the
+// githubAdapter versions the contract between action/index.mjs and the
 // gsfc github commands: their flags and the GO_SURFACE_INPUT_* variables.
-// Change it, and GITHUB_ADAPTER in scripts/action.mjs, whenever that
+// Change it, and GITHUB_ADAPTER in action/index.mjs, whenever that
 // contract changes.
 const githubAdapter = "1"
 

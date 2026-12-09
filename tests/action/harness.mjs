@@ -1,4 +1,4 @@
-// Runs scripts/action.mjs as the action.yml step does: called from a script
+// Runs action/index.mjs as the action.yml step does: called from a script
 // in the actions/github-script that action.yml pins, with the toolkit
 // github-script passes, but against an in-process fake of the github.com API
 // that serves the release fixture and a fake `gh attestation verify`. The tests
@@ -9,7 +9,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import run, { runProcess } from '../../scripts/action.mjs';
+import run, { runProcess } from '../../action/index.mjs';
 
 const { env } = process;
 const tag = env.TEST_RELEASE_TAG || 'v9.9.9';
