@@ -76,7 +76,7 @@ test('every action.yml output is the step output of the same name', () => {
 test('the action.yml script runs action/index.mjs with the toolkit github-script passes', async (t) => {
   const actionPath = await tempDir(t);
   await mkdir(path.join(actionPath, 'scripts'));
-  await writeFile(path.join(actionPath, 'scripts', 'action.mjs'), `export default async (toolkit) => {
+  await writeFile(path.join(actionPath, 'action', 'index.mjs'), `export default async (toolkit) => {
   toolkit.core.setOutput('received', JSON.stringify({ names: Object.keys(toolkit), getInput: typeof toolkit.core.getInput,
     getExecOutput: typeof toolkit.exec?.getExecOutput, getOctokit: typeof toolkit.getOctokit }));
 };
