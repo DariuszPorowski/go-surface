@@ -104,8 +104,8 @@ test('every native platform has its release archive, matching .goreleaser.yml', 
   for (const [platform, goos] of [['linux', 'linux'], ['darwin', 'darwin'], ['win32', 'windows']]) {
     for (const [arch, goarch] of [['x64', 'amd64'], ['arm64', 'arm64']]) {
       expected.push(`${goos}_${goarch}`);
-      assert.deepEqual(nativeArtifact('v1.2.3', platform, arch), {
-        archive: `go-surface_1.2.3_${goos}_${goarch}.${platform === 'win32' ? 'zip' : 'tar.gz'}`,
+      assert.deepEqual(nativeArtifact(platform, arch), {
+        archive: `gsfc_${goos}_${goarch}.${platform === 'win32' ? 'zip' : 'tar.gz'}`,
         executable: platform === 'win32' ? 'gsfc.exe' : 'gsfc',
       });
     }
@@ -115,13 +115,13 @@ test('every native platform has its release archive, matching .goreleaser.yml', 
 
 test('other platforms fail instead of selecting a foreign executable', () => {
   for (const [platform, arch] of [['freebsd', 'x64'], ['linux', 'ia32'], ['linux', 'arm'], ['win32', 'ppc64'], ['constructor', 'x64']]) {
-    assert.throws(() => nativeArtifact('v1.2.3', platform, arch), /releases do not include/);
+    assert.throws(() => nativeArtifact(platform, arch), /releases do not include/);
   }
 });
 
 test('checksums must list exactly one SHA-256 digest for the archive', () => {
   const digest = 'a'.repeat(64);
-  const archive = 'go-surface_1.2.3_linux_amd64.tar.gz';
+  const archive = 'gsfc_linux_amd64.tar.gz';
   assert.equal(listedChecksum(`${'b'.repeat(64)}  other.zip\n${digest}  ${archive}\n`, archive), digest);
   assert.equal(listedChecksum(`${digest.toUpperCase()} *${archive}\r\n`, archive), digest);
   for (const checksums of ['', `${digest}  ${archive}.sig\n`, `${digest}  ${archive}\n${digest}  ${archive}\n`,

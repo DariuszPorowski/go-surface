@@ -60,15 +60,15 @@ export async function buildGsfc(directory, version = 'v9.9.9') {
 }
 
 /**
- * Packs gsfc into the native release archive of a version and lists its
- * digest in checksums.txt, unless other checksums are given.
+ * Packs gsfc into the native release archive and lists its digest in
+ * checksums.txt, unless other checksums are given.
  * @param {string} directory
  * @param {string} binary
- * @param {{ version?: string, checksums?: (archive: string, digest: string) => string }} [options]
+ * @param {{ checksums?: (archive: string, digest: string) => string }} [options]
  * @returns {Promise<{ asset: string, checksum: string }>}
  */
-export async function release(directory, binary, { version = 'v9.9.9', checksums } = {}) {
-  const { archive, executable: name } = nativeArtifact(version);
+export async function release(directory, binary, { checksums } = {}) {
+  const { archive, executable: name } = nativeArtifact();
   const staging = await mkdtemp(path.join(directory, 'staging-'));
   await copyFile(binary, path.join(staging, name));
   if (process.platform !== 'win32') await chmod(path.join(staging, name), 0o755);

@@ -20,7 +20,7 @@ archive, verify it with the GitHub CLI. Run this in the download directory,
 with the file name and tag of your download:
 
 ```sh
-gh attestation verify go-surface_0.1.0_linux_amd64.tar.gz --repo DariuszPorowski/go-surface --signer-workflow DariuszPorowski/go-surface/.github/workflows/release.yml --source-ref refs/tags/v0.1.0 --deny-self-hosted-runners
+gh attestation verify gsfc_linux_amd64.tar.gz --repo DariuszPorowski/go-surface --signer-workflow DariuszPorowski/go-surface/.github/workflows/release.yml --source-ref refs/tags/v0.2.0 --deny-self-hosted-runners
 ```
 
 Type the owner as `DariuszPorowski`: `--signer-workflow` is case-sensitive.
@@ -33,7 +33,7 @@ Container images have the same attestation. Verify an image tag before you
 run it:
 
 ```sh
-gh attestation verify oci://ghcr.io/dariuszporowski/go-surface:0.1.0 --repo DariuszPorowski/go-surface --signer-workflow DariuszPorowski/go-surface/.github/workflows/release.yml --source-ref refs/tags/v0.1.0 --deny-self-hosted-runners
+gh attestation verify oci://ghcr.io/dariuszporowski/go-surface:0.2.0 --repo DariuszPorowski/go-surface --signer-workflow DariuszPorowski/go-surface/.github/workflows/release.yml --source-ref refs/tags/v0.2.0 --deny-self-hosted-runners
 ```
 
 The image also carries an SPDX SBOM. Each image's `gsfc` is the binary from
