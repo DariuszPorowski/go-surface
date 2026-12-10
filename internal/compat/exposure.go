@@ -15,109 +15,7 @@ type Exposure map[string]map[string]bool
 // exported and embedded fields, exported methods, interface methods, type
 // arguments and constraints. A nil include accepts exported declarations.
 func Expose(roots []*types.Package, include func(types.Object) bool) Exposure {
-	exposure := Exposure{}
-	record := func(object types.Object, held bool) {
-		if object.Pkg() == nil {
-			return
-		}
-		path := object.Pkg().Path()
-		if exposure[path] == nil {
-			exposure[path] = map[string]bool{}
-		}
-		exposure[path][object.Name()] = exposure[path][object.Name()] || held
-	}
-	// A type is visited again only when clients can do more with it: hold its
-	// values (2) rather than only use its members (1) or neither (0).
-	visited := map[types.Type]int{}
-	var visitAs func(t types.Type, self, members bool)
-	visit := func(t types.Type, held bool) { visitAs(t, held, held) }
-	constraints := func(parameters *types.TypeParamList) {
-		if parameters != nil {
-			for parameter := range parameters.TypeParams() {
-				visit(parameter.Constraint(), false)
-			}
-		}
-	}
-	visitAs = func(t types.Type, self, members bool) {
-		level := 0
-		if self {
-			level = 2
-		} else if members {
-			level = 1
-		}
-		if prior, seen := visited[t]; t == nil || (seen && prior >= level) {
-			return
-		}
-		visited[t] = level
-		switch t := t.(type) {
-		case *types.Alias:
-			record(t.Obj(), self)
-			constraints(t.TypeParams())
-			for argument := range t.TypeArgs().Types() {
-				visit(argument, members)
-			}
-			visitAs(t.Rhs(), self, members)
-		case *types.Named:
-			record(t.Obj(), self)
-			constraints(t.TypeParams())
-			for argument := range t.TypeArgs().Types() {
-				visit(argument, members)
-			}
-			visit(t.Underlying(), members)
-			for _, receiver := range []types.Type{t, types.NewPointer(t)} {
-				for method := range types.NewMethodSet(receiver).Methods() {
-					if method.Obj().Exported() {
-						visit(method.Obj().Type(), members)
-					}
-				}
-			}
-		case *types.Pointer:
-			visitAs(t.Elem(), self, members)
-		case *types.Slice:
-			visit(t.Elem(), members)
-		case *types.Array:
-			visit(t.Elem(), members)
-		case *types.Map:
-			visit(t.Key(), members)
-			visit(t.Elem(), members)
-		case *types.Chan:
-			visit(t.Elem(), members)
-		case *types.Signature:
-			constraints(t.TypeParams())
-			constraints(t.RecvTypeParams())
-			visit(t.Params(), members)
-			visit(t.Results(), members)
-		case *types.Tuple:
-			for v := range t.Variables() {
-				visit(v.Type(), members)
-			}
-		case *types.Struct:
-			for field := range t.Fields() {
-				if field.Exported() {
-					visit(field.Type(), members)
-				} else if field.Embedded() {
-					// Clients cannot select an unexported embedded field,
-					// only the fields and methods it promotes.
-					visitAs(field.Type(), false, members)
-				}
-			}
-		case *types.Interface:
-			t.Complete()
-			for method := range t.Methods() {
-				// Clients cannot call an unexported method.
-				visit(method.Type(), members && method.Exported())
-			}
-			for etyp := range t.EmbeddedTypes() {
-				visit(etyp, members)
-			}
-		case *types.TypeParam:
-			visit(t.Constraint(), false)
-		case *types.Union:
-			for term := range t.Terms() {
-				visit(term.Type(), members)
-			}
-		}
-	}
+	e := newExposer()
 	for _, pkg := range roots {
 		if pkg == nil {
 			continue
@@ -125,12 +23,133 @@ func Expose(roots []*types.Package, include func(types.Object) bool) Exposure {
 		for _, name := range pkg.Scope().Names() {
 			object := pkg.Scope().Lookup(name)
 			if (include == nil && object.Exported()) || (include != nil && include(object)) {
-				record(object, true)
-				visit(object.Type(), true)
+				e.record(object, true)
+				e.visit(object.Type(), true)
 			}
 		}
 	}
-	return exposure
+	return e.exposure
+}
+
+// ExposeMethod returns what a method's parameters and results expose,
+// without the other members of its receiver.
+func ExposeMethod(method *types.Func) Exposure {
+	e := newExposer()
+	e.visit(method.Type(), true)
+	return e.exposure
+}
+
+type exposer struct {
+	exposure Exposure
+	// A type is visited again only when clients can do more with it: hold its
+	// values (2) rather than only use its members (1) or neither (0).
+	visited map[types.Type]int
+}
+
+func newExposer() *exposer {
+	return &exposer{exposure: Exposure{}, visited: map[types.Type]int{}}
+}
+
+func (e *exposer) record(object types.Object, held bool) {
+	if object.Pkg() == nil {
+		return
+	}
+	path := object.Pkg().Path()
+	if e.exposure[path] == nil {
+		e.exposure[path] = map[string]bool{}
+	}
+	e.exposure[path][object.Name()] = e.exposure[path][object.Name()] || held
+}
+
+func (e *exposer) visit(t types.Type, held bool) { e.visitAs(t, held, held) }
+
+func (e *exposer) constraints(parameters *types.TypeParamList) {
+	if parameters != nil {
+		for parameter := range parameters.TypeParams() {
+			e.visit(parameter.Constraint(), false)
+		}
+	}
+}
+
+func (e *exposer) visitAs(t types.Type, self, members bool) {
+	level := 0
+	if self {
+		level = 2
+	} else if members {
+		level = 1
+	}
+	if prior, seen := e.visited[t]; t == nil || (seen && prior >= level) {
+		return
+	}
+	e.visited[t] = level
+	switch t := t.(type) {
+	case *types.Alias:
+		e.record(t.Obj(), self)
+		e.constraints(t.TypeParams())
+		for argument := range t.TypeArgs().Types() {
+			e.visit(argument, members)
+		}
+		e.visitAs(t.Rhs(), self, members)
+	case *types.Named:
+		e.record(t.Obj(), self)
+		e.constraints(t.TypeParams())
+		for argument := range t.TypeArgs().Types() {
+			e.visit(argument, members)
+		}
+		e.visit(t.Underlying(), members)
+		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
+			for method := range types.NewMethodSet(receiver).Methods() {
+				if method.Obj().Exported() {
+					e.visit(method.Obj().Type(), members)
+				}
+			}
+		}
+	case *types.Pointer:
+		e.visitAs(t.Elem(), self, members)
+	case *types.Slice:
+		e.visit(t.Elem(), members)
+	case *types.Array:
+		e.visit(t.Elem(), members)
+	case *types.Map:
+		e.visit(t.Key(), members)
+		e.visit(t.Elem(), members)
+	case *types.Chan:
+		e.visit(t.Elem(), members)
+	case *types.Signature:
+		e.constraints(t.TypeParams())
+		e.constraints(t.RecvTypeParams())
+		e.visit(t.Params(), members)
+		e.visit(t.Results(), members)
+	case *types.Tuple:
+		for v := range t.Variables() {
+			e.visit(v.Type(), members)
+		}
+	case *types.Struct:
+		for field := range t.Fields() {
+			if field.Exported() {
+				e.visit(field.Type(), members)
+			} else if field.Embedded() {
+				// Clients cannot select an unexported embedded field,
+				// only the fields and methods it promotes.
+				e.visitAs(field.Type(), false, members)
+			}
+		}
+	case *types.Interface:
+		t.Complete()
+		for method := range t.Methods() {
+			// Clients cannot call an unexported method.
+			e.visit(method.Type(), members && method.Exported())
+		}
+		for etyp := range t.EmbeddedTypes() {
+			e.visit(etyp, members)
+		}
+	case *types.TypeParam:
+		e.visit(t.Constraint(), false)
+	case *types.Union:
+		for term := range t.Terms() {
+			e.visit(term.Type(), members)
+		}
+	}
 }
 
 // Names returns the names exposed in pkg; a nil pkg exposes nothing.

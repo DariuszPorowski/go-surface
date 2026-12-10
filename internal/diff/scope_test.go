@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -96,6 +97,17 @@ func TestModuleDiscovery(t *testing.T) {
 	if err != nil || absent != nil {
 		t.Fatalf("objectively absent module: %v", err)
 	}
+	// A side without go.mod or go.work, such as a wrong directory, is an
+	// error unless the modules are selected explicitly.
+	module := Snapshot{Root: t.TempDir()}
+	testutil.Write(t, module.Root, "go.mod", "module example.com/api\n")
+	empty := Snapshot{Root: t.TempDir()}
+	if _, err := DiscoverModules(empty, module, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "old side") {
+		t.Fatalf("a side without a module was accepted: %v", err)
+	}
+	if mappings, err := DiscoverModules(empty, module, LoadOptions{Scope: Scope{Selectors: Selectors{Modules: []string{"."}}}}); err != nil || len(mappings) != 1 {
+		t.Fatalf("explicit module selection: %+v %v", mappings, err)
+	}
 }
 
 func TestRootModuleToWorkspace(t *testing.T) {
@@ -147,6 +159,12 @@ func TestWorkspaceLoadingAndRequirements(t *testing.T) {
 	changes := RequirementChanges(&LoadedModule{Key: ".", Manifest: oldManifest}, &LoadedModule{Key: ".", Manifest: newManifest}, build.ID)
 	if len(changes) != 3 {
 		t.Fatalf("requirement observations: %+v", changes)
+	}
+	// Go assumes go 1.16 for a go.mod without a go directive.
+	oldManifest.Go = nil
+	changes = RequirementChanges(&LoadedModule{Key: ".", Manifest: oldManifest}, &LoadedModule{Key: ".", Manifest: newManifest}, build.ID)
+	if !slices.ContainsFunc(changes, func(c Change) bool { return c.RuleID == "requirement.go" && *c.Details.Old == "1.16" }) {
+		t.Fatalf("implicit go 1.16 not compared: %+v", changes)
 	}
 }
 

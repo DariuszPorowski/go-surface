@@ -119,6 +119,13 @@ func (f comparisonFlags) normalize(c *cobra.Command, args []string, opts *Option
 		if f.mode == "" || f.scope == "" || f.failOn == "" {
 			return errors.New("--mode, --scope and --fail-on cannot be empty")
 		}
+		// An empty value, such as an unset CI variable, must not fall back to
+		// a default side such as HEAD.
+		for _, name := range []string{"repo-path", "old-dir", "new-dir", "old-root", "new-root", "old-ref", "new-ref"} {
+			if c.Flags().Changed(name) && c.Flags().Lookup(name).Value.String() == "" {
+				return fmt.Errorf("--%s cannot be empty", name)
+			}
+		}
 		if len(args) > 0 {
 			if f.oldDir != "" || f.newDir != "" || f.oldRef != "" || f.newRef != "" {
 				return errors.New("positional revisions conflict with explicit sources")

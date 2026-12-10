@@ -137,31 +137,47 @@ func ResolveContext(ctx context.Context, requested BuildContext, offline bool) (
 	if len(fields) < 3 || !supportedGo(fields[2]) {
 		return requested, fmt.Errorf("installed stable Go %s or later required; automatic toolchain installation is disabled", strings.TrimPrefix(minimumGo, "go"))
 	}
-	configuration := exec.CommandContext(ctx, "go", "env", "-json", "GOFLAGS", "GOCACHEPROG")
-	configuration.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOWORK=off")
+	// -changed lists only settings that differ from the defaults, whether they
+	// come from the environment or from GOENV.
+	configuration := exec.CommandContext(ctx, "go", "env", "-changed", "-json")
+	configuration.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOWORK=off", "GOOS="+requested.GOOS, "GOARCH="+requested.GOARCH)
 	settingsJSON, err := configuration.Output()
 	if ctx.Err() != nil {
 		return requested, ctx.Err()
 	}
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && len(exit.Stderr) > 0 {
+		err = errors.New(strings.TrimSpace(string(exit.Stderr)))
+	}
 	if err != nil {
 		return requested, fmt.Errorf("cannot inspect effective Go build settings: %w", err)
 	}
-	var settings struct {
-		GOFLAGS     string
-		GOCACHEPROG string
-	}
+	var settings map[string]string
 	if err := json.Unmarshal(settingsJSON, &settings); err != nil {
 		return requested, fmt.Errorf("invalid effective Go build settings: %w", err)
 	}
-	if settings.GOFLAGS != "" || settings.GOCACHEPROG != "" {
+	if settings["GOFLAGS"] != "" || settings["GOCACHEPROG"] != "" {
 		return requested, errors.New("unmodeled persisted GOFLAGS/GOCACHEPROG is not supported; remove it from GOENV and supply explicit context")
 	}
 	requested.GoVersion = fields[2]
-	requested.ID = fmt.Sprintf("%s-%s-cgo%t", requested.GOOS, requested.GOARCH, requested.Cgo)
+	// A setting such as GOAMD64=v3 selects files with architecture feature
+	// build tags such as amd64.v3, so it is part of the context.
+	arch := requested.GOARCH
+	if variable, ok := archVariables[arch]; ok && settings[variable] != "" {
+		arch += "." + settings[variable]
+	}
+	requested.ID = fmt.Sprintf("%s-%s-cgo%t", requested.GOOS, arch, requested.Cgo)
 	if len(requested.Tags) > 0 {
 		requested.ID += "-" + strings.Join(requested.Tags, "+")
 	}
 	return requested, nil
+}
+
+// archVariables names the setting that selects the architecture feature
+// build tags of each GOARCH.
+var archVariables = map[string]string{
+	"386": "GO386", "amd64": "GOAMD64", "arm": "GOARM", "arm64": "GOARM64",
+	"mips": "GOMIPS", "mipsle": "GOMIPS", "mips64": "GOMIPS64", "mips64le": "GOMIPS64",
+	"ppc64": "GOPPC64", "ppc64le": "GOPPC64", "riscv64": "GORISCV64", "wasm": "GOWASM",
 }
 
 func logicalRoot(root, selector string) (string, error) {
@@ -194,6 +210,12 @@ func DiscoverModules(old, new Snapshot, options LoadOptions) ([]ModuleMapping, e
 			if err != nil {
 				return nil, err
 			}
+			// Without either file the root is not a Go module source, such as
+			// a wrong directory or an empty checkout. Treating it as a version
+			// without modules would report the other side as an addition.
+			if dirs == nil {
+				return nil, fmt.Errorf("the %s side has no go.mod or go.work at its root; to compare with a version without them, select the modules explicitly (--module)", []string{"old", "new"}[i])
+			}
 			for _, dir := range dirs {
 				m := members[dir]
 				m.Key = dir
@@ -206,7 +228,7 @@ func DiscoverModules(old, new Snapshot, options LoadOptions) ([]ModuleMapping, e
 			}
 		}
 		if len(members) == 0 {
-			return nil, errors.New("found no root go.mod or go.work members on either side")
+			return nil, errors.New("go.work lists no modules on either side")
 		}
 		for _, key := range slices.Sorted(maps.Keys(members)) {
 			mappings = append(mappings, members[key])
@@ -235,7 +257,7 @@ func defaultModuleDirs(root string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var dirs []string
+	dirs := []string{}
 	for _, use := range work.Use {
 		dir := filepath.ToSlash(filepath.Clean(use.Path))
 		member, err := logicalRoot(root, dir)
@@ -495,25 +517,14 @@ func LoadModule(ctx context.Context, snapshot Snapshot, mapping ModuleMapping, o
 	}
 	loaded = &LoadedModule{Key: mapping.Key, Path: manifest.Module.Mod.Path, Root: root, Manifest: manifest,
 		Packages: map[string]*packages.Package{}, All: map[string]*packages.Package{}, Selected: map[string]string{}}
-	var loadErrors []error
-	for pkg := range packages.Postorder(pkgs) {
-		for _, diagnostic := range pkg.Errors {
-			loadErrors = append(loadErrors, errors.New(strings.ReplaceAll(diagnostic.Error(), snapshot.Root, side)))
-		}
-		if pkg.IllTyped || pkg.Types == nil {
-			loadErrors = append(loadErrors, fmt.Errorf("incomplete type data for %s", pkg.PkgPath))
-		}
-	}
-	if len(loadErrors) != 0 {
-		return nil, errors.Join(loadErrors...)
-	}
+	// checked lists the selected packages, including any that an error leaves
+	// without files, so that their errors still count.
+	var checked []*packages.Package
 	for _, pkg := range pkgs {
 		if pkg.PkgPath != "command-line-arguments" && (pkg.Module == nil || pkg.Module.Path != loaded.Path) {
 			continue
 		}
-		// Main packages, test-only packages and packages without files for this
-		// build context cannot be imported.
-		if pkg.Name == "main" || len(pkg.GoFiles) == 0 || (!options.IncludeInternal && internalPath(pkg.PkgPath)) {
+		if pkg.Name == "main" || (!options.IncludeInternal && internalPath(pkg.PkgPath)) {
 			continue
 		}
 		relative := strings.TrimPrefix(strings.TrimPrefix(pkg.PkgPath, loaded.Path), "/")
@@ -533,18 +544,45 @@ func LoadModule(ctx context.Context, snapshot Snapshot, mapping ModuleMapping, o
 				if slices.Contains(pkg.GoFiles, full) || slices.Contains(pkg.CompiledGoFiles, full) {
 					selected = true
 					loaded.Selected[full] = file
+				} else if pkg.Dir != "" && filepath.Dir(full) == filepath.Clean(pkg.Dir) {
+					// The file's package without the file, as after a rename,
+					// still answers for the declarations the other side selects.
+					selected = true
 				}
 			}
 			if !selected {
 				continue
 			}
 		}
-		loaded.Packages[relative] = pkg
+		checked = append(checked, pkg)
+		// Test-only packages and packages without files for this build
+		// context cannot be imported.
+		if len(pkg.GoFiles) > 0 {
+			loaded.Packages[relative] = pkg
+		}
 	}
-	// Only imports reachable from a selected package belong in the
-	// dependency inventory. ./... also returns commands and internal tools.
-	for pkg := range packages.Postorder(slices.Collect(maps.Values(loaded.Packages))) {
-		loaded.All[pkg.PkgPath] = pkg
+	// Only the selected packages and their imports must type-check, and only
+	// they belong in the dependency inventory: ./... also returns commands and
+	// internal tools that the API never reaches. Without a selected package,
+	// every error explains why.
+	inventory := len(checked) > 0
+	if !inventory {
+		checked = pkgs
+	}
+	var loadErrors []error
+	for pkg := range packages.Postorder(checked) {
+		for _, diagnostic := range pkg.Errors {
+			loadErrors = append(loadErrors, errors.New(strings.ReplaceAll(diagnostic.Error(), snapshot.Root, side)))
+		}
+		if pkg.IllTyped || pkg.Types == nil {
+			loadErrors = append(loadErrors, fmt.Errorf("incomplete type data for %s", pkg.PkgPath))
+		}
+		if inventory {
+			loaded.All[pkg.PkgPath] = pkg
+		}
+	}
+	if len(loadErrors) != 0 {
+		return nil, errors.Join(loadErrors...)
 	}
 	return loaded, nil
 }
@@ -677,9 +715,15 @@ func RequirementChanges(old, new *LoadedModule, context string) []Change {
 				Origin: Direct, Contexts: []string{context}, Details: Details{Old: Pointer(before), New: Pointer(after)}, Reason: reason})
 		}
 	}
-	if old.Manifest.Go != nil && new.Manifest.Go != nil && version.Compare("go"+old.Manifest.Go.Version, "go"+new.Manifest.Go.Version) < 0 {
-		add("requirement.go", old.Manifest.Go.Version, new.Manifest.Go.Version,
-			fmt.Sprintf("The declared minimum Go version increased from %s to %s.", old.Manifest.Go.Version, new.Manifest.Go.Version))
+	// Go assumes go 1.16 for a go.mod without a go directive.
+	goVersion := func(file *modfile.File) string {
+		if file.Go == nil {
+			return "1.16"
+		}
+		return file.Go.Version
+	}
+	if before, after := goVersion(old.Manifest), goVersion(new.Manifest); version.Compare("go"+before, "go"+after) < 0 {
+		add("requirement.go", before, after, fmt.Sprintf("The declared minimum Go version increased from %s to %s.", before, after))
 	}
 	requirements := func(file *modfile.File) string {
 		var entries []string

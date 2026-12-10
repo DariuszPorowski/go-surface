@@ -78,6 +78,7 @@ func TestCommandContracts(t *testing.T) {
 		{[]string{"HEAD", "--fail-on="}, 2, "cannot be empty"},
 		{[]string{"HEAD", "--mode="}, 2, "cannot be empty"},
 		{[]string{"HEAD", "--scope="}, 2, "cannot be empty"},
+		{[]string{"--old-ref", "HEAD", "--new-ref="}, 2, "--new-ref cannot be empty"},
 		{[]string{"completion", "bash"}, 0, "__start_gsfc"},
 		{[]string{"github", "--help"}, 0, "GitHub Action"},
 		{[]string{"github", "request", "--output", filepath.Join(t.TempDir(), "request.json")}, 2, "adapter 1, not \"\""},
