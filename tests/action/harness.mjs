@@ -1,4 +1,4 @@
-// Runs scripts/action.mjs as the action.yml step does: called from a script
+// Runs action/index.mjs as the action.yml step does: called from a script
 // in the actions/github-script that action.yml pins, with the toolkit
 // github-script passes, but against an in-process fake of the github.com API
 // that serves the release fixture and a fake `gh attestation verify`. The tests
@@ -9,12 +9,12 @@ import { createReadStream, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import run, { runProcess } from '../../scripts/action.mjs';
+import run, { runProcess } from '../../action/index.mjs';
 
 const { env } = process;
 const tag = env.TEST_RELEASE_TAG || 'v9.9.9';
 const commit = '1'.repeat(40);
-const assetFiles = [String(env.TEST_ASSET), String(env.TEST_CHECKSUM)];
+const assetFiles = [String(env.TEST_ASSET), String(env.TEST_CHECKSUM), ...JSON.parse(env.TEST_EXTRA_ASSETS || '[]')];
 let verified = false;
 
 // The Action reports every error as a failed step, so a broken expectation
@@ -72,6 +72,8 @@ function getOctokit(token, options) {
           return releaseMetadata();
         }),
         getReleaseAsset: endpoint((parameters) => {
+          // Beyond the first archive and the checksums, assets are only published, never installed.
+          expect(() => assert.ok(parameters.asset_id <= 2, `unselected asset ${assetFiles[parameters.asset_id - 1]} was downloaded`));
           expect(() => assert.equal(parameters.headers.accept, 'application/octet-stream'));
           expect(() => assert.equal(parameters.request.parseSuccessResponseBody, false));
           return Readable.toWeb(createReadStream(assetFiles[parameters.asset_id - 1]));

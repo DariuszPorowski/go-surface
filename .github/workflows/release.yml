@@ -64,7 +64,7 @@ jobs:
       - name: Require an exact release tag the Action can install
         run: |
           node --input-type=module <<'JS'
-          import { parseVersionInput } from './scripts/action.mjs';
+          import { parseVersionInput } from './action/index.mjs';
           const tag = process.env.GITHUB_REF_NAME;
           if (!tag.startsWith('v') || parseVersionInput(tag) !== tag) {
             throw new Error('Use a v-prefixed release tag such as v1.2.3 or v1.2.3-rc.1');

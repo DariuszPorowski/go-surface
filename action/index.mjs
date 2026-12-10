@@ -162,17 +162,16 @@ function executableName(platform = process.platform) {
 /**
  * Names the release archive built for a Node.js platform and architecture,
  * following the GoReleaser archive template, and the executable inside it.
- * @param {string} version Release tag.
  * @param {string} [platform]
  * @param {string} [arch]
  * @returns {{ archive: string, executable: string }}
  */
-export function nativeArtifact(version, platform = process.platform, arch = process.arch) {
+export function nativeArtifact(platform = process.platform, arch = process.arch) {
   const goos = GOOS.get(platform);
   const goarch = GOARCH.get(arch);
   if (!goos || !goarch) throw new Error(`go-surface releases do not include ${platform}/${arch}`);
   return {
-    archive: `${REPO}_${version.slice(1)}_${goos}_${goarch}.${goos === 'windows' ? 'zip' : 'tar.gz'}`,
+    archive: `${BINARY}_${goos}_${goarch}.${goos === 'windows' ? 'zip' : 'tar.gz'}`,
     executable: executableName(platform),
   };
 }
@@ -522,7 +521,12 @@ class ActionRun {
     const work = String(this.work);
     const release = await fetchRelease(github, requested);
     const { version } = release;
-    const artifact = nativeArtifact(version);
+    const artifact = nativeArtifact();
+    const legacyArchive = `${REPO}_${version.slice(1)}${artifact.archive.slice(BINARY.length)}`;
+     if (!release.assets.some((asset) => asset?.name === artifact.archive) &&
+         release.assets.some((asset) => asset?.name === legacyArchive)) {
+       artifact.archive = legacyArchive;
+     }
     const archiveAsset = findAsset(release, artifact.archive);
     const checksumsAsset = findAsset(release, CHECKSUMS_FILE);
     this.core.info(`Downloading ${artifact.archive} from release ${version}`);

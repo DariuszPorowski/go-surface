@@ -1,13 +1,13 @@
 ---
 version: 2
 project_name: go-surface
-# Not dist itself: the before hook writes dist/notices, and GoReleaser needs
-# an empty output directory.
+# Not dist itself: the before hook writes dist/THIRD_PARTY_NOTICES.txt, and
+# GoReleaser needs an empty output directory.
 dist: dist/release
 before:
   hooks:
     # Keep these targets in sync with builds.goos and builds.goarch.
-    - go run -mod=readonly scripts/notices.go dist/notices linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+    - go run -mod=readonly scripts/notices.go dist/THIRD_PARTY_NOTICES.txt linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
 builds:
   - id: go-surface
     main: ./cmd/gsfc
@@ -23,7 +23,8 @@ archives:
     format_overrides:
       - goos: windows
         formats: [zip]
-    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    # The release tag carries the version, so asset names leave it out.
+    name_template: "gsfc_{{ .Os }}_{{ .Arch }}"
     # Entry metadata comes from the commit, not the host, so archives are reproducible.
     builds_info:
       owner: root
@@ -36,13 +37,10 @@ archives:
           group: root
           mode: 0644
           mtime: "{{ .CommitDate }}"
-      # "**/*" matches only nested files, so the top-level index is listed explicitly.
-      - src: dist/notices/modules.txt
-        dst: licenses
+      # The licenses of the Go standard library and the linked modules
+      # require their text in binary distributions.
+      - src: dist/THIRD_PARTY_NOTICES.txt
         strip_parent: true
-        info: *info
-      - src: dist/notices/**/*
-        dst: licenses
         info: *info
       - src: schemas/report-v0.schema.json
         dst: schemas
@@ -62,7 +60,7 @@ dockers_v2:
       - "{{ if not .Prerelease }}{{ .Major }}.{{ .Minor }}{{ end }}"
       - "{{ if not .Prerelease }}latest{{ end }}"
     platforms: [linux/amd64, linux/arm64]
-    extra_files: [LICENSE, dist/notices]
+    extra_files: [LICENSE, dist/THIRD_PARTY_NOTICES.txt]
     labels:
       org.opencontainers.image.source: https://github.com/DariuszPorowski/go-surface
       org.opencontainers.image.version: "{{ .Version }}"

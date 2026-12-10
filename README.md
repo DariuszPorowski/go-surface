@@ -339,7 +339,7 @@ events need explicit sources. List inputs take JSON arrays, such as
 
 | Input | Description |
 | --- | --- |
-| `version` | `gsfc` release to install: `latest` (default) or an exact version, such as `v0.1.0`. |
+| `version` | `gsfc` release to install: `latest` (default) or an exact version, such as `v0.2.0`. |
 | `token` | github.com token that downloads and verifies the release. Defaults to the job token on github.com; jobs elsewhere, such as on GitHub Enterprise, must pass a github.com token. |
 | `install-only` | `true` to only install `gsfc` and add it to `PATH` for later steps, without an analysis; see [Install only](#install-only). Default: `false`. |
 | `base-ref`, `head-ref` | Old and new Git revisions. |

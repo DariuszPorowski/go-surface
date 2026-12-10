@@ -12,7 +12,7 @@ import path from 'node:path';
 import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { nativeArtifact } from '../../scripts/action.mjs';
+import { nativeArtifact } from '../../action/index.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -59,26 +59,41 @@ export async function buildGsfc(directory, version = 'v9.9.9') {
   return binary;
 }
 
+/** The native release archive of this platform. */
+export const archiveName = nativeArtifact().archive;
+/** The name that releases published before the rename give it: the version leads, and the project is not abbreviated. */
+export const legacyArchiveName = archiveName.replace(/^gsfc/, 'go-surface_9.9.9');
+
 /**
- * Packs gsfc into the native release archive of a version and lists its
- * digest in checksums.txt, unless other checksums are given.
+ * Packs gsfc into each named release archive and lists their digests in
+ * checksums.txt, unless other checksums are given. The first archive is the
+ * one the Action must install; the others are only published beside it.
  * @param {string} directory
  * @param {string} binary
- * @param {{ version?: string, checksums?: (archive: string, digest: string) => string }} [options]
- * @returns {Promise<{ asset: string, checksum: string }>}
+ * @param {{ archives?: string[], checksums?: (archive: string, digest: string) => string }} [options]
+ * `checksums` returns the checksums.txt lines of one archive.
+ * @returns {Promise<{ asset: string, checksum: string, extra: string[] }>}
  */
-export async function release(directory, binary, { version = 'v9.9.9', checksums } = {}) {
-  const { archive, executable: name } = nativeArtifact(version);
+export async function release(directory, binary, { archives = [archiveName], checksums } = {}) {
+  const { executable: name } = nativeArtifact();
   const staging = await mkdtemp(path.join(directory, 'staging-'));
   await copyFile(binary, path.join(staging, name));
   if (process.platform !== 'win32') await chmod(path.join(staging, name), 0o755);
-  const asset = path.join(await mkdtemp(path.join(directory, 'release-')), archive);
-  await execFileAsync(tar, [process.platform === 'win32' ? '-acf' : '-czf', asset, '-C', staging, name],
-    { env: { ...process.env, COPYFILE_DISABLE: '1' } });
-  const digest = createHash('sha256').update(await readFile(asset)).digest('hex');
-  const checksum = path.join(path.dirname(asset), 'checksums.txt');
-  await writeFile(checksum, checksums ? checksums(archive, digest) : `${digest}  ${archive}\n`);
-  return { asset, checksum };
+  const published = await mkdtemp(path.join(directory, 'release-'));
+  const assets = [];
+  let lines = '';
+  for (const archive of archives) {
+    const asset = path.join(published, archive);
+    await execFileAsync(tar, [process.platform === 'win32' ? '-acf' : '-czf', asset, '-C', staging, name],
+      { env: { ...process.env, COPYFILE_DISABLE: '1' } });
+    const digest = createHash('sha256').update(await readFile(asset)).digest('hex');
+    lines += checksums ? checksums(archive, digest) : `${digest}  ${archive}\n`;
+    assets.push(asset);
+  }
+  const checksum = path.join(published, 'checksums.txt');
+  await writeFile(checksum, lines);
+  const [asset, ...extra] = assets;
+  return { asset, checksum, extra };
 }
 
 /**
@@ -187,11 +202,11 @@ export async function readOutputs(file) {
  * runner passes it. `inputs` sets inputs, TEST_* controls of the harness and
  * runner variables.
  * @param {import('node:test').TestContext} t
- * @param {{ asset: string, checksum: string }} fixture
+ * @param {{ asset: string, checksum: string, extra?: string[] }} fixture
  * @param {{ inputs?: Record<string, string>, hook?: Hook | [Hook, ...any[]] }} [options]
  * @returns {Promise<ActionResult>}
  */
-export async function runAction(t, { asset, checksum }, { inputs = {}, hook } = {}) {
+export async function runAction(t, { asset, checksum, extra = [] }, { inputs = {}, hook } = {}) {
   const root = await tempDir(t);
   const caller = path.join(root, 'caller');
   await mkdir(caller);
@@ -212,6 +227,7 @@ export async function runAction(t, { asset, checksum }, { inputs = {}, hook } = 
       INPUT_TOKEN: 'test-token',
       TEST_ASSET: asset,
       TEST_CHECKSUM: checksum,
+      TEST_EXTRA_ASSETS: JSON.stringify(extra),
       TEST_HARNESS: harness,
       TEST_HOOKS: hooks,
       ...inputs,

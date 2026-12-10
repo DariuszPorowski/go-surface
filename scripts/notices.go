@@ -1,16 +1,12 @@
 //go:build ignore
 
-// Notices collects the license and notice files of the Go toolchain and of
-// every module linked into the gsfc executable for the given release
-// targets, so binary archives can reproduce them.
+// Notices writes the license and notice files of the Go standard library and
+// of every module linked into the gsfc executable for the given release
+// targets into one text file, which binary distributions must include.
 //
 // Usage (from the repository root):
 //
 //	go run scripts/notices.go OUTPUT GOOS/GOARCH...
-//
-// OUTPUT receives modules.txt plus one directory per module path, and go/ for
-// the toolchain. An existing OUTPUT is replaced only when it is empty or was
-// produced by this program.
 package main
 
 import (
@@ -29,11 +25,11 @@ import (
 
 const (
 	entrypoint = "./cmd/gsfc"
-	index      = "modules.txt"
 	// Linked module identity: path, resolved version and source directory.
 	listFormat = `{{if not .Standard}}{{with .Module}}{{if not .Main}}` +
 		`{{.Path}}{{"\t"}}{{with .Replace}}{{.Path}}@{{.Version}}{{"\t"}}{{.Dir}}{{else}}{{.Version}}{{"\t"}}{{.Dir}}{{end}}{{"\n"}}` +
 		`{{end}}{{end}}{{end}}`
+	rule = "================================================================================"
 )
 
 type linked struct{ version, dir string }
@@ -80,20 +76,20 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := prepare(output); err != nil {
-		return err
-	}
-	if err := copyNotices(strings.TrimSpace(goroot), filepath.Join(output, "go")); err != nil {
+	var notices bytes.Buffer
+	notices.WriteString("gsfc includes the Go standard library and the modules below. Their license\nand notice files follow.\n")
+	if err := appendNotices(&notices, "go "+strings.TrimSpace(goversion), strings.TrimSpace(goroot)); err != nil {
 		return fmt.Errorf("Go toolchain: %w", err)
 	}
-	lines := []string{"go " + strings.TrimSpace(goversion)}
 	for _, path := range slices.Sorted(maps.Keys(modules)) {
-		if err := copyNotices(modules[path].dir, filepath.Join(output, filepath.FromSlash(path))); err != nil {
+		if err := appendNotices(&notices, path+" "+modules[path].version, modules[path].dir); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
-		lines = append(lines, path+" "+modules[path].version)
 	}
-	return os.WriteFile(filepath.Join(output, index), []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+	if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(output, notices.Bytes(), 0o644)
 }
 
 func goCommand(env []string, args ...string) (string, error) {
@@ -108,27 +104,9 @@ func goCommand(env []string, args ...string) (string, error) {
 	return string(data), nil
 }
 
-// prepare empties output only when it holds a previous generation.
-func prepare(output string) error {
-	entries, err := os.ReadDir(output)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
-		return err
-	case len(entries) == 0:
-	default:
-		if _, err := os.Stat(filepath.Join(output, index)); err != nil {
-			return fmt.Errorf("refusing to replace %s: it was not produced by this program", output)
-		}
-		if err := os.RemoveAll(output); err != nil {
-			return err
-		}
-	}
-	return os.MkdirAll(output, 0o755)
-}
-
-// copyNotices copies the top-level license, notice and patent files of dir.
-func copyNotices(dir, destination string) error {
+// appendNotices appends the top-level license, notice and patent files of dir
+// under a heading with the module and file name.
+func appendNotices(notices *bytes.Buffer, title, dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -145,12 +123,9 @@ func copyNotices(dir, destination string) error {
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(destination, 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(destination, entry.Name()), data, 0o644); err != nil {
-			return err
-		}
+		fmt.Fprintf(notices, "\n%s\n%s: %s\n%s\n\n", rule, title, entry.Name(), rule)
+		notices.Write(bytes.TrimRight(data, "\r\n"))
+		notices.WriteByte('\n')
 		copied++
 	}
 	if copied == 0 {

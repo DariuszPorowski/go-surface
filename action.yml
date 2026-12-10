@@ -198,6 +198,6 @@ runs:
         script: |
           const { pathToFileURL } = require('node:url');
           const { join } = require('node:path');
-          const entryPoint = pathToFileURL(join(process.env.GO_SURFACE_ACTION_PATH, 'scripts', 'action.mjs'));
+          const entryPoint = pathToFileURL(join(process.env.GO_SURFACE_ACTION_PATH, 'action', 'index.mjs'));
           const { default: run } = await import(entryPoint.href);
           await run({ core, exec, getOctokit });

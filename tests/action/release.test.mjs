@@ -8,7 +8,7 @@ import path from 'node:path';
 import { before, describe, test } from 'node:test';
 import { promisify } from 'node:util';
 import {
-  buildGsfc, cancelDuring, executable, fileDir, release, replaceOutput, runAction, tempDir, writeModule,
+  archiveName, buildGsfc, cancelDuring, executable, fileDir, legacyArchiveName, release, replaceOutput, runAction, tempDir, writeModule,
 } from './support.mjs';
 
 const workspace = await fileDir();
@@ -93,6 +93,59 @@ describe('nothing else is installed', () => {
       assert.equal(code, 2, log);
       assert.ok(outputs['analysis-complete'] !== 'true' && !outputs.version, log);
       assert.ok(log.includes(String(reason)), log);
+    });
+  }
+});
+
+// Releases published before the rename name their archives go-surface_<version>_<os>_<arch>.
+// The version-free name is preferred, and whichever archive is selected is the
+// one whose checksum and provenance are checked; a failure never falls back to the other.
+describe('the archive of a release is chosen by name', () => {
+  /** @param {string} archive */
+  const wrongDigest = (archive) => `${'0'.repeat(64)}  ${archive}\n`;
+
+  for (const [name, archives, selected, other] of [
+    ['only the legacy name', [legacyArchiveName], legacyArchiveName, archiveName],
+    ['both names', [archiveName, legacyArchiveName], archiveName, legacyArchiveName],
+  ]) {
+    test(`installs the verified ${selected === archiveName ? 'version-free' : 'legacy'} archive of a release with ${name}`, async (t) => {
+      const published = await release(await tempDir(t), binary, { archives: /** @type {string[]} */ (archives) });
+      const { outputs, code, log } = await runAction(t, published, { inputs: sources });
+      assert.equal(code, 0, log);
+      assert.deepEqual([outputs.version, outputs.revision], ['v9.9.9', '1'.repeat(40)]);
+      assert.ok(log.includes(`Downloading ${selected} from release v9.9.9`), log);
+      assert.ok(log.includes(`Verifying the build provenance of ${selected} (`), log);
+      assert.ok(!log.includes(String(other)), log);
+    });
+  }
+
+  for (const [name, archives, selected, other, checksums, reason, inputs] of [
+    ['an unverified archive with only the legacy name', [legacyArchiveName], legacyArchiveName, archiveName,
+      undefined, 'gh attestation verify exited with code 1', { TEST_VERIFY_FAIL: '1' }],
+    ['a corrupt checksum with only the legacy name', [legacyArchiveName], legacyArchiveName, archiveName,
+      wrongDigest, 'does not match its checksums.txt digest', {}],
+    ['checksums that list only the version-free name for a legacy archive', [legacyArchiveName], legacyArchiveName, archiveName,
+      (/** @type {string} */ _, /** @type {string} */ digest) => `${digest}  ${archiveName}\n`,
+      `checksums.txt must list exactly one SHA-256 digest for ${legacyArchiveName}`, {}],
+    ['an unverified archive with both names', [archiveName, legacyArchiveName], archiveName, legacyArchiveName,
+      undefined, 'gh attestation verify exited with code 1', { TEST_VERIFY_FAIL: '1' }],
+    ['a corrupt checksum of the version-free archive beside a valid legacy checksum', [archiveName, legacyArchiveName], archiveName,
+      legacyArchiveName, (/** @type {string} */ archive, /** @type {string} */ digest) =>
+        archive === archiveName ? wrongDigest(archive) : `${digest}  ${archive}\n`,
+      'does not match its checksums.txt digest', {}],
+    ['checksums that list only the legacy name beside both archives', [archiveName, legacyArchiveName], archiveName, legacyArchiveName,
+      (/** @type {string} */ archive, /** @type {string} */ digest) => (archive === archiveName ? '' : `${digest}  ${archive}\n`),
+      `checksums.txt must list exactly one SHA-256 digest for ${archiveName}`, {}],
+  ]) {
+    test(`installs nothing with ${name}`, async (t) => {
+      const published = await release(await tempDir(t), binary,
+        { archives: /** @type {string[]} */ (archives), checksums: /** @type {any} */ (checksums) });
+      const { outputs, code, log } = await runAction(t, published, { inputs: { ...sources, ...(/** @type {Record<string, string>} */ (inputs)) } });
+      assert.equal(code, 2, log);
+      assert.ok(outputs['analysis-complete'] !== 'true' && !outputs['semver-type'] && !outputs.version, log);
+      assert.ok(log.includes(String(reason)), log);
+      assert.ok(log.includes(`Downloading ${selected} from release v9.9.9`), log);
+      assert.ok(!log.includes(String(other)), log);
     });
   }
 });

@@ -6,8 +6,7 @@ FROM golang:1.27.5-trixie@sha256:523e75d7317f946a01ec5c2be132f9b54a7440a23c82cc1
 
 ARG TARGETPLATFORM
 COPY --chmod=755 ${TARGETPLATFORM}/gsfc /usr/local/bin/gsfc
-COPY LICENSE /usr/local/share/doc/go-surface/LICENSE
-COPY dist/notices /usr/local/share/doc/go-surface/licenses
+COPY LICENSE dist/THIRD_PARTY_NOTICES.txt /usr/local/share/doc/go-surface/
 
 # Go keeps its build cache and settings under HOME. The base image makes
 # GOPATH (/go), which holds the module cache, writable by every user, and a
