@@ -36,7 +36,7 @@ exposes. `dependencySummary` counts changes confined to dependencies.
 | `inputs` | `old` and `new` each record the source `kind` (`git` or `directory`) and the `requested` side and ref. `anchorId` is the requested commit, or `null` for a directory. `id` identifies the commit or directory contents actually compared. In `merge-base` mode, the old `id` is the merge base. |
 | `scope` | The selection: `kind`, `fileMode` and `selectors`. |
 | `policy` | `failOn`, `compareImports` and `offline`. |
-| `contexts` | The analyzed build contexts: `id`, `goVersion`, `goos`, `goarch`, `cgo` and `tags`. |
+| `contexts` | The analyzed build contexts: `id`, `goVersion`, `goos`, `goarch`, `cgo` and `tags`. The `id` also names a non-default architecture setting, such as `amd64.v3` for `GOAMD64=v3`. |
 | `coverage` | Counts module and build-context pairs as `requested`, `analyzed` or `unavailable`. `completeForSelection` tells you whether the check covered the full selection; `wholeModules` tells you whether that selection covered entire modules. |
 | `modules` | For each module: `key`, `oldPath`, `newPath`, `status`, `apiChange`, `minimumApiBump` and `versionAdvice`. |
 | `changes` | The findings, in a stable order. |

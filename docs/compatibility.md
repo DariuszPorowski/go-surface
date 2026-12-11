@@ -57,6 +57,13 @@ go-surface matches declarations by name and Go type identity. An unexported
 field or method belongs to the package that declares it. Two packages can
 both declare `seal()` without sharing that method.
 
+Adding a method to an interface is breaking, because other packages' types
+stop implementing it. Like apidiff, go-surface accepts the addition when the
+interface has an unexported method of its own package, since only that
+package can implement it. When every unexported method comes from another
+package, as in `type I interface{ other.Sealed }`, that package's types can
+implement `I`, so adding a method is breaking (`interface.method.added`).
+
 A type that moves to another package is a different type, even when an alias
 such as `type T = other.T` keeps the old name. go-surface reports the move as
 breaking (`type.changed`), as apidiff does, although code that uses `T`
@@ -65,14 +72,19 @@ usually still compiles.
 ## Generics
 
 Widening a type-parameter constraint usually allows callers to pass more
-types. This is compatible for generic types and for function constraints that
-do not refer to other type parameters.
+types. This is compatible for generic types and for most function
+constraints.
 
-A function can also use one parameter's constraint to infer another type
-argument. Widening that constraint can break existing calls. go-surface
-reports such a widening as `unknown`, with rule
-`type.parameter.constraint.widened`, because it cannot prove that inference
-still works for every caller. The analysis is incomplete and exits with code 2.
+Go can also infer a function's type argument from a constraint. With
+`func F[T int]()`, the call `F()` infers `int`. Widening the constraint to
+`any` breaks that call, so go-surface reports it as breaking. If the type
+argument can also come from the call's arguments, as in `func F[T *int](v T)`,
+some calls still compile and others, such as `F(nil)`, do not. go-surface
+cannot tell which calls exist, so it reports `unknown`. The same applies to
+widening a constraint that infers another type argument, such as `S ~[]E` in
+`func F[S ~[]E, E any](s S)`. Each of these findings has the rule
+`type.parameter.constraint.widened`. An `unknown` finding makes the analysis
+incomplete, so it exits with code 2.
 
 Widening an exported constraint interface is breaking. Generic code that uses
 the interface may rely on operations that the larger type set no longer
