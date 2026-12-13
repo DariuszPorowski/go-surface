@@ -91,8 +91,9 @@ untracked files and generated code you haven't committed.
 - Git revisions can be tags, branches or commit IDs. Local repositories also
   accept abbreviated IDs and expressions such as `HEAD~1`. In
   `gsfc OLD_REF [NEW_REF]`, `NEW_REF` defaults to `HEAD`.
-- A directory needs a `go.mod` or `go.work` at its root unless you select a
-  subdirectory with `--module`.
+- Each side needs a `go.mod` or `go.work` at its root unless you select its
+  modules with `--module`. Otherwise `gsfc` exits with `2`, so a wrong
+  directory or an empty checkout cannot pass the check.
 - `--repo-path` (default `.`) selects the Git repository for both sides, and
   `--old-root` and `--new-root` select one per side. The sides can come from
   different repositories, even without shared history.
@@ -128,9 +129,11 @@ gsfc --old-root https://github.com/owner/repo.git --old-ref v1.2.3 --new-dir .
 ### Choose what to analyze
 
 On each side, go-surface checks the modules listed in `go.work`, or the root
-module if there is no workspace. Add other nested modules with
-`--module path/to/module`, once per module. `main` and test-only packages are
-skipped, and `internal` packages are checked directly only with
+module if there is no workspace. `--module path/to/module` replaces that
+choice: go-surface checks only the modules you list. To check the root module
+and a nested module, list both, for example `--module . --module tools`. In a
+workspace, list every member you want checked. `main` and test-only packages
+are skipped, and `internal` packages are checked directly only with
 `--include-internal`; internal types that your public API exposes always
 count. If neither side of a module pair has an importable package, the check
 exits with `2`.
@@ -163,8 +166,12 @@ gsfc v1.2.3 --target linux/amd64 --target windows/arm64 --tags integration
 ```
 
 `--cgo` enables cgo, which needs a C compiler for every target, usually set
-with `CC`. For different settings per build context, list the contexts in a
-JSON file and pass it with `--contexts contexts.json`:
+with `CC`. Go settings such as `GOAMD64=v3` also apply, because they select
+files with tags such as `amd64.v3`. A non-default setting shows in the context
+ID of the report, for example `linux-amd64.v3-cgofalse`.
+
+For different settings per build context, list the contexts in a JSON file and
+pass it with `--contexts contexts.json`:
 
 ```json
 [

@@ -42,7 +42,7 @@ inputs:
     description: What to analyze, module, package or file
     default: module
   modules:
-    description: JSON array of module directories to analyze; defaults to the root module or go.work members
+    description: JSON array of module directories to analyze, replacing the default of the root module or go.work members
     default: "[]"
   packages:
     description: JSON array of package patterns for scope package, such as ["./api/..."]

@@ -65,7 +65,8 @@ func TestLoadValidation(t *testing.T) {
 	// Narrow scopes load only their selection and its dependency graph: an
 	// unrelated broken package cannot block them, while errors in a selected
 	// package, a sibling file of a selected file, a selected sibling package or
-	// an imported package still do. Module scope still requires every package.
+	// an imported package still do. Module scope requires every importable
+	// package, but not commands or internal packages that none of them imports.
 	valid, broken := "package api\nconst Value = 1\n", "package broken\nvar X MissingType\n"
 	importsBroken := "package api\nimport \"example.com/api/broken\"\nvar Value = broken.X\n"
 	packageScope := func(selectors ...string) LoadOptions {
@@ -84,6 +85,9 @@ func TestLoadValidation(t *testing.T) {
 		{"file-unrelated-broken", map[string]string{"api/api.go": valid, "broken/broken.go": broken}, fileScope("api/api.go"), false},
 		{"package-unrelated-broken-main", map[string]string{"api/api.go": valid, "cmd/tool/main.go": "package main\nfunc main() { missing() }\n"}, packageScope("./..."), false},
 		{"module-unrelated-broken", map[string]string{"api/api.go": valid, "broken/broken.go": broken}, LoadOptions{Offline: true}, true},
+		{"module-broken-command", map[string]string{"api/api.go": valid, "cmd/tool/main.go": "package main\nfunc main() { missing() }\n"}, LoadOptions{Offline: true}, false},
+		{"module-unimported-broken-internal", map[string]string{"api/api.go": valid, "internal/broken/broken.go": broken}, LoadOptions{Offline: true}, false},
+		{"module-imported-broken-internal", map[string]string{"api/api.go": "package api\nimport \"example.com/api/internal/broken\"\nvar Value = broken.X\n", "internal/broken/broken.go": broken}, LoadOptions{Offline: true}, true},
 		{"package-selected-broken", map[string]string{"api/api.go": "package api\nvar Value MissingType\n", "broken/broken.go": broken}, packageScope("./api"), true},
 		{"package-selected-sibling-broken", map[string]string{"api/api.go": valid, "api/broken/broken.go": broken}, packageScope("./api/..."), true},
 		{"file-sibling-file-broken", map[string]string{"api/api.go": valid, "api/other.go": "package api\nvar Other MissingType\n"}, fileScope("api/api.go"), true},
@@ -228,6 +232,17 @@ func TestPersistedBuildHooksRejected(t *testing.T) {
 		t.Setenv("GOENV", filepath.Join(root, "goenv"))
 		if _, err := ResolveContext(context.Background(), BuildContext{}, true); err == nil || !strings.Contains(err.Error(), "persisted") {
 			t.Fatalf("persisted hook accepted: %v", err)
+		}
+	}
+}
+
+// GOAMD64=v3 selects files tagged amd64.v3, so the context must name it.
+func TestArchitectureSettingInContextID(t *testing.T) {
+	for setting, want := range map[string]string{"v3": "linux-amd64.v3-cgofalse", "v1": "linux-amd64-cgofalse"} {
+		t.Setenv("GOAMD64", setting)
+		build, err := ResolveContext(t.Context(), BuildContext{GOOS: "linux", GOARCH: "amd64"}, true)
+		if err != nil || build.ID != want {
+			t.Fatalf("GOAMD64=%s: context %q, want %q: %v", setting, build.ID, want, err)
 		}
 	}
 }

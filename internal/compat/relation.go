@@ -285,59 +285,64 @@ func (c comparison) relevantSignatures(oldBase, newBase types.Type, oldIface, ne
 
 // mentionsTypeParam reports whether t refers to any type parameter.
 func mentionsTypeParam(t types.Type) bool {
+	return mentions(t, func(*types.TypeParam) bool { return true })
+}
+
+// mentions reports whether t refers to a type parameter that match accepts.
+func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
 	switch t := t.(type) {
 	case *types.TypeParam:
-		return true
+		return match(t)
 	case *types.Alias:
-		return mentionsTypeParam(types.Unalias(t))
+		return mentions(types.Unalias(t), match)
 	case *types.Named:
 		for arg := range t.TypeArgs().Types() {
-			if mentionsTypeParam(arg) {
+			if mentions(arg, match) {
 				return true
 			}
 		}
 		return false
 	case *types.Pointer:
-		return mentionsTypeParam(t.Elem())
+		return mentions(t.Elem(), match)
 	case *types.Slice:
-		return mentionsTypeParam(t.Elem())
+		return mentions(t.Elem(), match)
 	case *types.Array:
-		return mentionsTypeParam(t.Elem())
+		return mentions(t.Elem(), match)
 	case *types.Chan:
-		return mentionsTypeParam(t.Elem())
+		return mentions(t.Elem(), match)
 	case *types.Map:
-		return mentionsTypeParam(t.Key()) || mentionsTypeParam(t.Elem())
+		return mentions(t.Key(), match) || mentions(t.Elem(), match)
 	case *types.Signature:
-		return mentionsTypeParam(t.Params()) || mentionsTypeParam(t.Results())
+		return mentions(t.Params(), match) || mentions(t.Results(), match)
 	case *types.Tuple:
 		for variable := range t.Variables() {
-			if mentionsTypeParam(variable.Type()) {
+			if mentions(variable.Type(), match) {
 				return true
 			}
 		}
 		return false
 	case *types.Struct:
 		for field := range t.Fields() {
-			if mentionsTypeParam(field.Type()) {
+			if mentions(field.Type(), match) {
 				return true
 			}
 		}
 		return false
 	case *types.Interface:
 		for method := range t.Methods() {
-			if mentionsTypeParam(method.Type()) {
+			if mentions(method.Type(), match) {
 				return true
 			}
 		}
 		for embedded := range t.EmbeddedTypes() {
-			if mentionsTypeParam(embedded) {
+			if mentions(embedded, match) {
 				return true
 			}
 		}
 		return false
 	case *types.Union:
 		for term := range t.Terms() {
-			if mentionsTypeParam(term.Type()) {
+			if mentions(term.Type(), match) {
 				return true
 			}
 		}

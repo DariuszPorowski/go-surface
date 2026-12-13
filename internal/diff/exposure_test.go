@@ -286,3 +286,38 @@ func TestFileSelectedDependencyEffects(t *testing.T) {
 		t.Fatalf("function-local receiver: %+v", result)
 	}
 }
+
+// A file selection covers the declarations in the selected file on either
+// side, compared with the whole package on the other side.
+func TestFileSelectionFollowsDeclarations(t *testing.T) {
+	scope := func(file string) LoadOptions {
+		return LoadOptions{Scope: Scope{Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{file}}}}
+	}
+	module := func(files map[string]string) string {
+		root := t.TempDir()
+		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		for name, content := range files {
+			testutil.Write(t, root, name, content)
+		}
+		return root
+	}
+	// Renaming the selected file keeps its declarations in the package.
+	result := analyzeFixturePair(t, module(map[string]string{"api.go": "package api\nfunc Hello() {}\n"}),
+		module(map[string]string{"renamed.go": "package api\nfunc Hello() {}\n"}), scope("api.go"), false)
+	if result.Status != Complete || result.APIChange != None {
+		t.Fatalf("renamed file: %+v", result.Changes)
+	}
+	// A file with only T.Keep selects that method, not T's other members.
+	types := "package api\ntype T struct{ Field int }\nfunc (T) Unrelated() {}\n"
+	keep := "package api\nfunc (T) Keep() {}\n"
+	result = analyzeFixturePair(t, module(map[string]string{"types.go": types, "keep.go": keep}),
+		module(map[string]string{"types.go": "package api\ntype T struct{}\n", "keep.go": keep}), scope("keep.go"), false)
+	if result.Status != Complete || result.APIChange != None {
+		t.Fatalf("unselected members of the receiver: %+v", result.Changes)
+	}
+	result = analyzeFixturePair(t, module(map[string]string{"types.go": types, "keep.go": keep}),
+		module(map[string]string{"types.go": types, "keep.go": "package api\nfunc (T) Keep(int) {}\n"}), scope("keep.go"), false)
+	if result.APIChange != Breaking || len(result.Changes) != 1 || *result.Changes[0].Details.Member != "Keep" {
+		t.Fatalf("selected method change: %+v", result.Changes)
+	}
+}

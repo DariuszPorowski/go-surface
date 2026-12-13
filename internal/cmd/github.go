@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -296,12 +297,37 @@ func environmentValue(output *bytes.Buffer, name, value string) {
 	fmt.Fprintf(output, "%s<<%s\n%s\n%s\n", name, delimiter, value, delimiter)
 }
 
+// readReport decodes a JSON report and requires it to be exactly what gsfc
+// writes for its content. A typed decode cannot tell a missing field, such as
+// schemaVersion, from its zero value.
+func readReport(filename string, result *diff.Result) error {
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return err
+	}
+	if err := decodeJSON(bytes.NewReader(data), result); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	var original, canonical any
+	if err := errors.Join(json.Unmarshal(data, &original), json.Unmarshal(encoded, &canonical)); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(original, canonical) {
+		return errors.New("report is missing fields of report schema version 0")
+	}
+	return nil
+}
+
 func publishGitHub(reportPath, outputPath, summaryPath string, code int, show bool) error {
 	if reportPath == "" || outputPath == "" || !slicesExitCode(code) {
 		return errors.New("publish requires report, output-file and actual exit-code (0/1/2/130)")
 	}
 	var result diff.Result
-	if err := readJSON(reportPath, &result); err != nil {
+	if err := readReport(reportPath, &result); err != nil {
 		return err
 	}
 	if err := result.Validate(); err != nil {

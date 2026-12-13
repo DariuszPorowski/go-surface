@@ -5,12 +5,14 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // supplement adds classifications that golang.org/x/exp/apidiff does not
 // report: type-parameter arity and constraint changes of exported generic
 // functions, aliases and types; permitted-type-set changes of exported
-// constraint interfaces; and implementations lost only through pointer method
+// constraint interfaces; methods added to interfaces that only other packages
+// seal; and implementations lost only through pointer method
 // sets, together with implementation relationships of generic types, generic
 // interfaces and aliases (see relation), for the types whose values clients
 // can hold. Clients cannot name an unexported type, so they cannot
@@ -21,6 +23,7 @@ import (
 func (c comparison) supplement(reported []Event, selected, held map[string]bool) []Event {
 	names := slices.Sorted(maps.Keys(selected))
 	replaced := map[string]bool{}
+	unsealed := map[string][]string{}
 	var added []Event
 	for _, name := range names {
 		oldObject, newObject := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
@@ -49,6 +52,16 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 			}
 			added = append(added, events...)
 			added = append(added, c.constraintChange(name, oldObject, newObject)...)
+			if owners, methods := c.foreignSealedAdditions(oldObject, newObject); len(methods) > 0 {
+				unsealed[name] = owners
+				for _, method := range methods {
+					if !method.Exported() {
+						added = append(added, Event{RuleID: "interface.method.added", Compatibility: Breaking, Symbol: name,
+							Member: method.Name(), Reason: foreignSealedReason(owners), OldObject: oldObject, NewObject: method,
+							New: typeText(method, c.new)})
+					}
+				}
+			}
 		}
 	}
 	implementers := slices.Sorted(maps.Keys(held))
@@ -59,9 +72,55 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 		if replaced[event.Symbol] && event.Member == "" && event.RuleID == "type.changed" {
 			continue
 		}
+		if owners, ok := unsealed[event.Symbol]; ok && event.Compatibility == Compatible &&
+			(event.RuleID == "method.added" || event.RuleID == "member.added") {
+			event.RuleID, event.Compatibility, event.Reason = "interface.method.added", Breaking, foreignSealedReason(owners)
+		}
 		events = append(events, event)
 	}
 	return append(events, added...)
+}
+
+// foreignSealedAdditions returns the packages that own the old interface's
+// unexported methods and the methods the new interface adds, when no
+// unexported method belongs to the compared package. Upstream accepts methods
+// added to an interface with an unexported method, because only the declaring
+// package can implement it. Here the owners and client types that embed their
+// types can implement it, and they lack the added methods.
+func (c comparison) foreignSealedAdditions(oldObject, newObject *types.TypeName) ([]string, []*types.Func) {
+	if oldObject.IsAlias() || newObject.IsAlias() {
+		return nil, nil
+	}
+	oldInterface, okOld := oldObject.Type().Underlying().(*types.Interface)
+	newInterface, okNew := newObject.Type().Underlying().(*types.Interface)
+	if !okOld || !okNew {
+		return nil, nil
+	}
+	var owners []string
+	for method := range oldInterface.Methods() {
+		if method.Exported() {
+			continue
+		}
+		if method.Pkg() == nil || method.Pkg().Path() == c.old.Path() {
+			return nil, nil
+		}
+		owners = append(owners, method.Pkg().Path())
+	}
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	var methods []*types.Func
+	for method := range newInterface.Methods() {
+		if !slices.ContainsFunc(slices.Collect(oldInterface.Methods()), func(existing *types.Func) bool { return c.sameName(existing, method) }) {
+			methods = append(methods, method)
+		}
+	}
+	slices.Sort(owners)
+	return slices.Compact(owners), methods
+}
+
+func foreignSealedReason(owners []string) string {
+	return "Types of " + strings.Join(owners, ", ") + " can implement the interface and lack the added method."
 }
 
 func typeParameters(t types.Type) *types.TypeParamList {
@@ -77,7 +136,7 @@ func typeParameters(t types.Type) *types.TypeParamList {
 
 // parameters compares type-parameter lists positionally. A narrowed
 // constraint rejects some previously valid type arguments; a widened one
-// accepts more of them, but can change how a function infers other arguments.
+// accepts more of them, but can change how a function infers type arguments.
 func (c comparison) parameters(name string, old, new *types.TypeParamList) ([]Event, bool) {
 	if old.Len() == 0 && new.Len() == 0 {
 		return nil, false
@@ -102,9 +161,10 @@ func (c comparison) parameters(name string, old, new *types.TypeParamList) ([]Ev
 		event.Reason = "The permitted type arguments changed."
 		if forward {
 			event.RuleID, event.Compatibility = "type.parameter.constraint.widened", Compatible
-			if _, function := oldObject.(*types.Func); function && mentionsTypeParam(a) {
-				event.Compatibility = Unknown
-				event.Reason = "The widened constraint may prevent callers from inferring other type arguments."
+			if function, ok := oldObject.(*types.Func); ok {
+				if class, reason := c.widenedInference(function.Signature(), old, i); class != Compatible {
+					event.Compatibility, event.Reason = class, reason
+				}
 			}
 		}
 		event.TypeParameter = pointer(i)
@@ -114,6 +174,51 @@ func (c comparison) parameters(name string, old, new *types.TypeParamList) ([]Ev
 		events = append(events, event)
 	}
 	return events, false
+}
+
+// widenedInference classifies widening the old constraint of a function's
+// type parameter i. Go infers a type argument from a constraint whose type
+// set is a single type, as in F[T int], and one type argument from another's
+// constraint, as in F[S ~[]E, E any]. Widening such a constraint can stop the
+// inference. A call such as F() then no longer compiles: type parameter i
+// cannot be inferred from the arguments, and the later ones do not force
+// callers to list every type argument.
+func (c comparison) widenedInference(signature *types.Signature, params *types.TypeParamList, i int) (Compatibility, string) {
+	if mentionsTypeParam(params.At(i).Constraint()) {
+		return Unknown, "The widened constraint may prevent callers from inferring other type arguments."
+	}
+	if !c.exactType(params.At(i).Constraint()) {
+		return Compatible, ""
+	}
+	inferable := func(j int) bool {
+		param := params.At(j)
+		if mentions(signature.Params(), func(p *types.TypeParam) bool { return p == param }) {
+			return true
+		}
+		for k := range params.Len() {
+			if k != j && mentions(params.At(k).Constraint(), func(p *types.TypeParam) bool { return p == param }) {
+				return true
+			}
+		}
+		return false
+	}
+	unknown := "Callers may have let Go infer this type argument from the old constraint."
+	if inferable(i) {
+		return Unknown, unknown
+	}
+	for j := i + 1; j < params.Len(); j++ {
+		if !inferable(j) && !c.exactType(params.At(j).Constraint()) {
+			return Unknown, unknown
+		}
+	}
+	return Breaking, "Calls that let Go infer this type argument from the old constraint no longer compile."
+}
+
+// exactType reports whether a constraint permits exactly one type, not a
+// ~type, so that Go can infer the type argument from the constraint alone.
+func (c comparison) exactType(constraint types.Type) bool {
+	set := c.typeSet(constraint)
+	return !set.all && len(set.terms) == 1 && !set.terms[0].tilde
 }
 
 // sameDefinition reports whether two generic declarations are identical apart

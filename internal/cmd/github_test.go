@@ -245,6 +245,20 @@ func TestGitHubPublicationAndCaps(t *testing.T) {
 	if err := publishGitHub(filepath.Join(root, "bad.json"), outputPath, summaryPath, 0, true); err == nil {
 		t.Fatal("unsupported schema accepted")
 	}
+	// A required field that decodes to its zero value is still missing.
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "schemaVersion")
+	missing, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Write(t, root, "missing.json", string(missing))
+	if err := publishGitHub(filepath.Join(root, "missing.json"), outputPath, summaryPath, 1, true); err == nil || !strings.Contains(err.Error(), "missing fields") {
+		t.Fatalf("report without schemaVersion accepted: %v", err)
+	}
 	for _, scope := range []string{"package", "file"} {
 		result.Scope.Kind = scope
 		if scope == "file" {

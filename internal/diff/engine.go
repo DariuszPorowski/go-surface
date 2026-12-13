@@ -303,19 +303,24 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		moduleChange("module.path.changed", Incompatible, Pointer(old.Path), Pointer(new.Path),
 			fmt.Sprintf("The module path changed from %s to %s.", old.Path, new.Path))
 	}
-	oldExposure, newExposure := exposureForSelection(old, options), exposureForSelection(new, options)
+	oldExposure, oldMethods := exposureForSelection(old, options)
+	newExposure, newMethods := exposureForSelection(new, options)
 	for _, relative := range unionKeys(before, after) {
 		a, b := before[relative], after[relative]
 		var oldPackage, newPackage *types.Package
+		path := ""
 		if a != nil {
-			oldPackage = a.Types
+			oldPackage, path = a.Types, a.PkgPath
 		}
 		if b != nil {
-			newPackage = b.Types
+			newPackage, path = b.Types, b.PkgPath
 		}
 		var events []compat.Event
 		if options.Scope.Kind == "file" {
 			events = compat.ChangesSelected(oldPackage, newPackage, oldExposure, newExposure)
+			events = slices.DeleteFunc(events, func(event compat.Event) bool {
+				return outsideSelection(event, path, oldExposure, newExposure, oldMethods, newMethods)
+			})
 		} else {
 			events = compat.Changes(oldPackage, newPackage)
 		}
@@ -374,12 +379,19 @@ func unionKeys[T any](old, new map[string]T) []string {
 	return slices.Compact(keys)
 }
 
-func exposureForSelection(module *LoadedModule, options LoadOptions) compat.Exposure {
+// receiverMethods maps a receiver type, by package path and name, to the
+// methods a file selection selects without the receiver's declaration.
+type receiverMethods map[[2]string]map[string]bool
+
+// exposureForSelection returns what the selection exposes in module and, for
+// a file selection, the receivers it exposes only through selected methods.
+// Clients reach such a receiver through those methods, not its other members.
+func exposureForSelection(module *LoadedModule, options LoadOptions) (compat.Exposure, receiverMethods) {
 	if module == nil {
-		return nil
+		return nil, nil
 	}
 	if options.Scope.Kind != "file" || (options.Scope.FileMode != nil && *options.Scope.FileMode == "isolated") {
-		return PublicExposure(module.Packages)
+		return PublicExposure(module.Packages), nil
 	}
 	selected := func(object types.Object) bool {
 		for _, pkg := range module.Packages {
@@ -391,6 +403,7 @@ func exposureForSelection(module *LoadedModule, options LoadOptions) compat.Expo
 	}
 	exposure := publicExposure(module.Packages, func(object types.Object) bool { return object.Exported() && selected(object) })
 	full := PublicExposure(module.Packages)
+	methods, held := receiverMethods{}, map[[2]string]bool{}
 	for _, pkg := range module.Packages {
 		for _, object := range pkg.TypesInfo.Defs {
 			method, ok := object.(*types.Func)
@@ -411,19 +424,48 @@ func exposureForSelection(module *LoadedModule, options LoadOptions) compat.Expo
 			if !ok || named.Obj().Parent() != named.Obj().Pkg().Scope() {
 				continue
 			}
-			path, name := named.Obj().Pkg().Path(), named.Obj().Name()
-			held, exposed := full[path][name]
-			if !exposed {
+			key := [2]string{named.Obj().Pkg().Path(), named.Obj().Name()}
+			if _, exposed := full[key[0]][key[1]]; !exposed {
 				continue
 			}
 			// A selected method exposes what its signature mentions; clients
 			// hold values of its receiver only as the full API allows.
-			additional := publicExposure(module.Packages, func(object types.Object) bool { return object == named.Obj() })
-			additional[path][name] = held
-			exposure.Add(additional)
+			exposure.Add(compat.ExposeMethod(method))
+			if methods[key] == nil {
+				methods[key] = map[string]bool{}
+			}
+			methods[key][method.Name()] = true
+			held[key] = full[key[0]][key[1]]
 		}
 	}
-	return exposure
+	for key := range methods {
+		if _, exposed := exposure[key[0]][key[1]]; exposed {
+			delete(methods, key)
+		}
+	}
+	for key := range held {
+		exposure.Add(compat.Exposure{key[0]: {key[1]: held[key]}})
+	}
+	return exposure, methods
+}
+
+// outsideSelection reports whether event concerns a member of a receiver
+// that neither side exposes beyond its selected methods.
+func outsideSelection(event compat.Event, path string, oldExposure, newExposure compat.Exposure, oldMethods, newMethods receiverMethods) bool {
+	key := [2]string{path, event.Symbol}
+	oldSelected, inOld := oldMethods[key]
+	newSelected, inNew := newMethods[key]
+	if !inOld && !inNew {
+		return false
+	}
+	// A side that exposes the receiver otherwise exposes all of it.
+	if _, exposed := oldExposure[path][event.Symbol]; !inOld && exposed {
+		return false
+	}
+	if _, exposed := newExposure[path][event.Symbol]; !inNew && exposed {
+		return false
+	}
+	return !oldSelected[event.Member] && !newSelected[event.Member]
 }
 
 func eventIdentity(event compat.Event) string {
