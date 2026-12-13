@@ -138,8 +138,14 @@ func ResolveContext(ctx context.Context, requested BuildContext, offline bool) (
 		return requested, fmt.Errorf("installed stable Go %s or later required; automatic toolchain installation is disabled", strings.TrimPrefix(minimumGo, "go"))
 	}
 	// -changed lists only settings that differ from the defaults, whether they
-	// come from the environment or from GOENV.
-	configuration := exec.CommandContext(ctx, "go", "env", "-changed", "-json")
+	// come from the environment or from GOENV. Naming the keys skips the
+	// C compiler probe, which opens the build cache and so would start a
+	// persisted GOCACHEPROG before it could be rejected.
+	keys := []string{"GOFLAGS", "GOCACHEPROG"}
+	if variable, ok := archVariables[requested.GOARCH]; ok {
+		keys = append(keys, variable)
+	}
+	configuration := exec.CommandContext(ctx, "go", append([]string{"env", "-changed", "-json"}, keys...)...)
 	configuration.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOWORK=off", "GOOS="+requested.GOOS, "GOARCH="+requested.GOARCH)
 	settingsJSON, err := configuration.Output()
 	if ctx.Err() != nil {
