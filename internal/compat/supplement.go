@@ -23,11 +23,28 @@ import (
 func (c comparison) supplement(reported []Event, selected, held map[string]bool) []Event {
 	names := slices.Sorted(maps.Keys(selected))
 	replaced := map[string]bool{}
+	typeChanged, comparabilityLost := map[string]bool{}, map[string]bool{}
+	for _, event := range reported {
+		if event.Member == "" {
+			switch event.RuleID {
+			case "type.changed":
+				typeChanged[event.Symbol] = true
+			case "type.comparability.lost":
+				comparabilityLost[event.Symbol] = true
+			}
+		}
+	}
 	unsealed := map[string][]string{}
 	var added []Event
 	for _, name := range names {
 		oldObject, newObject := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
-		if oldObject == nil || newObject == nil || !oldObject.Exported() {
+		if oldObject == nil || newObject == nil {
+			continue
+		}
+		if held[name] {
+			added = append(added, c.useChanges(oldObject, newObject, typeChanged[name])...)
+		}
+		if !oldObject.Exported() {
 			continue
 		}
 		switch oldObject := oldObject.(type) {
@@ -51,6 +68,9 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 				replaced[name] = true
 			}
 			added = append(added, events...)
+			if !arity && oldParams.Len() > 0 && !comparabilityLost[name] && (!typeChanged[name] || replaced[name]) {
+				added = append(added, c.comparabilityChange(oldObject, newObject)...)
+			}
 			added = append(added, c.constraintChange(name, oldObject, newObject)...)
 			if owners, methods := c.foreignSealedAdditions(oldObject, newObject); len(methods) > 0 {
 				unsealed[name] = owners
@@ -339,6 +359,9 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Named)
 		if !ok || x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
+		}
+		if c.ignoreImportedArgs && x.Obj().Pkg() != c.old {
+			return true
 		}
 		return c.sameList(x.TypeArgs(), y.TypeArgs())
 	case *types.Pointer:

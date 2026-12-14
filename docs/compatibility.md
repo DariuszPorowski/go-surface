@@ -1,9 +1,9 @@
 # Compatibility policy
 
 Under `go-public-source-v0`, a change is breaking if it can stop a caller's
-code from compiling. The [exceptions](#exceptions) cover changes such as
-adding a struct field. A compatible result says nothing about runtime
-behavior.
+code from compiling. There are a few [exceptions](#exceptions), such as
+adding a struct field. Code that still compiles can behave differently at
+runtime.
 
 ## What counts as public API
 
@@ -11,16 +11,19 @@ A package's public API includes its exported declarations and the types a
 caller can reach through them: variable types, function parameters and
 results, exported fields and methods, and type parameters and constraints.
 
-For example, `New` can return an unexported type and callers can still write
-`New().Close()`. Removing `Close` can break them. The interfaces that type
-implements matter too. Callers cannot name the type to instantiate it, so
-go-surface applies type-parameter and constraint rules to exported
-declarations only.
+Even if `New` returns an unexported type, callers can write `New().Close()`.
+Removing `Close` breaks that call. Callers can also assign the result to
+an interface the type implements. They can't name the type to instantiate
+it themselves, so go-surface checks type parameters and constraints only
+on exported declarations.
 
-Changes in a dependency count as your API changes when your API exposes them,
-for example when an exported function returns a type from the dependency. With
-`--compare-imports` (`compare-imports` in the Action), other API changes of
-dependencies are listed separately as dependency-only changes.
+The same principle applies to dependencies. If your old API returned a
+dependency's type, callers could use its methods. Removing one of those
+methods can break their code. If your new API exposes the type for the
+first time, callers couldn't have relied on that method through your API.
+
+Use `--compare-imports` (`compare-imports` in the Action) to list changes
+that affect only dependencies in a separate part of the report.
 
 ## What is checked
 
@@ -28,13 +31,15 @@ dependencies are listed separately as dependency-only changes.
 - Declarations that are added or removed, or that change kind (for example,
   from a function to a variable).
 - Changed types and function signatures.
-- Struct fields and methods that are added or removed, including methods of
-  pointer receivers and methods promoted from embedded fields.
+- Added or removed struct fields and methods, including methods with pointer
+  receivers and fields or methods promoted from embedded types. For example,
+  a promoted field can become ambiguous if another embedded type gains a
+  method with the same name.
 - Interfaces: added methods, added unexported methods (sealing), and types
   that no longer implement an interface.
 - Changed constant values.
-- Generics: changed type-parameter counts, and narrowed, widened or changed
-  constraints.
+- Generics: changes to the number of type parameters or the set of types
+  their constraints allow.
 - Channel direction changes, lost comparability, and widened numeric types.
 - Informational changes to the `go` directive, module requirements and
   `replace` directives.
@@ -57,12 +62,15 @@ go-surface matches declarations by name and Go type identity. An unexported
 field or method belongs to the package that declares it. Two packages can
 both declare `seal()` without sharing that method.
 
-Adding a method to an interface is breaking, because other packages' types
-stop implementing it. Like apidiff, go-surface accepts the addition when the
-interface has an unexported method of its own package, since only that
-package can implement it. When every unexported method comes from another
-package, as in `type I interface{ other.Sealed }`, that package's types can
-implement `I`, so adding a method is breaking (`interface.method.added`).
+Adding a method to an interface usually breaks existing implementations
+that lack the new method. Like apidiff, go-surface treats the addition as
+compatible if the interface already has an unexported method declared in
+its own package. Other packages can't declare that method themselves.
+
+The rule changes if all the unexported methods come from other packages.
+For example, with `type I interface{ other.Sealed }`, types in the other
+package can implement `I` directly. Adding a method can break those
+implementations, so go-surface reports `interface.method.added`.
 
 A type that moves to another package is a different type, even when an alias
 such as `type T = other.T` keeps the old name. go-surface reports the move as
@@ -71,30 +79,46 @@ usually still compiles.
 
 ## Generics
 
-Widening a type-parameter constraint usually allows callers to pass more
-types. This is compatible for generic types and for most function
-constraints.
+Changing a function's return type from `*atomic.Pointer[int]` to
+`*atomic.Pointer[string]` breaks callers that expect a pointer to an
+integer when they load the value. The type argument is part of the
+signature even though `sync/atomic` itself hasn't changed.
 
-Go can also infer a function's type argument from a constraint. With
-`func F[T int]()`, the call `F()` infers `int`. Widening the constraint to
-`any` breaks that call, so go-surface reports it as breaking. If the type
-argument can also come from the call's arguments, as in `func F[T *int](v T)`,
-some calls still compile and others, such as `F(nil)`, do not. go-surface
-cannot tell which calls exist, so it reports `unknown`. The same applies to
-widening a constraint that infers another type argument, such as `S ~[]E` in
-`func F[S ~[]E, E any](s S)`. Each of these findings has the rule
-`type.parameter.constraint.widened`. An `unknown` finding makes the analysis
-incomplete, so it exits with code 2.
+Widening a constraint usually preserves compatibility because callers
+can still use the same types. If you also remove a method or change its
+signature, that change can still break callers.
+
+Some calls rely on Go inferring a type argument from a constraint. Given
+`func F[T int]()`, Go can infer the type for `F()` because the only option
+is `int`. Widen the constraint to `any` and that call no longer compiles.
+go-surface reports the change as breaking.
+
+With `func F[T *int](v T)`, Go can also infer the type from the argument
+you pass. After widening the constraint, some calls still compile but
+`F(nil)` doesn't. Since go-surface can't tell which calls your users make,
+it reports `unknown`. It does the same when Go uses one constraint to infer
+another type argument, as with `S ~[]E` in `func F[S ~[]E, E any](s S)`.
+
+All these findings use `type.parameter.constraint.widened`. An `unknown`
+finding makes the analysis incomplete and the CLI exits with code 2.
 
 Widening an exported constraint interface is breaking. Generic code that uses
 the interface may rely on operations that the larger type set no longer
 supports.
 
-go-surface checks a limited set of type arguments when it cannot decide a
-generic interface implementation from the declarations alone. If it finds
-an implementation that no longer works, it reports
-`interface.implementation.lost`. If it cannot decide, it reports
+Sometimes the declarations alone don't tell you whether a generic type
+still implements an interface. go-surface then tries a limited set of type
+arguments. If it finds a case that used to work and now fails, it reports
+`interface.implementation.lost`. If it still can't decide, it reports
 `interface.implementation.unqualified` and exits with code 2.
+
+Type arguments also determine whether you can use a value as a map key.
+If a private field of `Key[T any]` changes from `T` to `[]T`, you can no
+longer use `Key[int]` as a map key. go-surface reports
+`type.comparability.lost` when it finds a case like this. If the new type
+has stricter requirements and the search can't determine whether an old
+map key still works, go-surface reports `type.comparability.unqualified`
+and marks the check incomplete.
 
 ## Exceptions
 

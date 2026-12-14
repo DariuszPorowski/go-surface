@@ -22,3 +22,15 @@ jobs:
     uses: ./.github/workflows/__qualify.yml
     with:
       ref: ${{ github.sha }}
+
+  required:
+    name: Required CI
+    needs: qualification
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every qualification job to pass
+        env:
+          RESULT: ${{ needs.qualification.result }}
+        run: test "$RESULT" = success

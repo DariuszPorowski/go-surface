@@ -15,6 +15,31 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  minimum-go:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Read the minimum Go version, not the preferred toolchain
+        id: minimum
+        run: awk '$1 == "go" { print "version=" $2; exit }' go.mod >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.minimum.outputs.version }}
+
+      - name: Build and check compatibility on the minimum Go version
+        env:
+          MINIMUM: ${{ steps.minimum.outputs.version }}
+        run: |
+          test "$(go env GOVERSION)" = "go$MINIMUM"
+          go build -mod=readonly ./...
+          go test -mod=readonly ./internal/compat
+
   native:
     strategy:
       fail-fast: false
@@ -74,6 +99,10 @@ jobs:
           test -z "$unformatted"
           go mod verify
           git diff --exit-code -- go.mod go.sum
+
+      - name: Repeat the macOS termination handoff
+        if: runner.os == 'macOS'
+        run: go test -mod=readonly -count=3 ./tests/e2e -run '^TestNativeInterruptCleanup$/^terminate$'
 
       - name: Action tests
         shell: bash

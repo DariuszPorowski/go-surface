@@ -26,6 +26,9 @@ jobs:
     name: Build a release snapshot
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Require the public release repository
         env:
@@ -34,6 +37,17 @@ jobs:
         run: |
           if [ "$REPOSITORY" != "DariuszPorowski/go-surface" ] || [ "$PRIVATE" != "false" ]; then
             echo "::error::Release downloads and attestations require the public DariuszPorowski/go-surface repository."
+            exit 1
+          fi
+
+      - name: Require successful main CI for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          result="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+            --event push --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion')"
+          if [ "$result" != success ]; then
+            echo "::error::The tagged commit must have a successful main CI run before release."
             exit 1
           fi
 
@@ -145,6 +159,8 @@ jobs:
     needs: [qualification, check-archives]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.provenance.outputs.digest }}
     permissions:
       contents: write # create the release
       packages: write # push the image
@@ -208,15 +224,19 @@ jobs:
 
       # The Action refuses any archive without this provenance.
       - name: Verify provenance with the Action's installation policy
+        id: provenance
         env:
           GH_TOKEN: ${{ github.token }}
           SIGNER: ${{ github.repository }}/.github/workflows/release.yml
         run: |
-          image="oci://ghcr.io/dariuszporowski/go-surface:${GITHUB_REF_NAME#v}"
-          for subject in dist/release/checksums.txt dist/release/*.tar.gz dist/release/*.zip dist/release/*.sbom.json "$image"; do
+          image=ghcr.io/dariuszporowski/go-surface
+          digest="$(docker buildx imagetools inspect "$image:${GITHUB_REF_NAME#v}" --format '{{json .Manifest}}' \
+            | jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')"
+          for subject in dist/release/checksums.txt dist/release/*.tar.gz dist/release/*.zip dist/release/*.sbom.json "oci://$image@$digest"; do
             gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER" \
               --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
           done
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Publish the draft release
         env:
@@ -243,15 +263,17 @@ jobs:
       - name: Verify and run the published image
         env:
           GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.release.outputs.digest }}
         run: |
           image="ghcr.io/dariuszporowski/go-surface:${GITHUB_REF_NAME#v}"
+          test "$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -er .digest)" = "$DIGEST"
           gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
             --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
-          reported="$(docker run --rm "$image" --version)"
+          reported="$(docker run --rm "$image@$DIGEST" --version)"
           echo "$reported"
           test "${reported%% *}" = "$GITHUB_REF_NAME"
-          docker run --rm -v "$PWD:/src:ro" "$image" HEAD HEAD
+          docker run --rm -v "$PWD:/src:ro" "$image@$DIGEST" HEAD HEAD
 
   action-smoke:
     name: Native published-binary Action
@@ -297,7 +319,7 @@ jobs:
           version: ${{ github.ref_name }}
           install-only: true
 
-      - name: Run the installed gsfc from PATH
+      - name: Require the installed gsfc to reject a breaking change
         shell: bash
         env:
           VERSION: ${{ steps.installed.outputs.version }}
@@ -305,3 +327,73 @@ jobs:
           reported="$(gsfc --version)"
           echo "$reported"
           test "${reported%% *}" = "$VERSION"
+          for side in old new; do
+            mkdir "$RUNNER_TEMP/gsfc-$side"
+            printf 'module example.com/api\n\ngo 1.26.0\n' > "$RUNNER_TEMP/gsfc-$side/go.mod"
+            printf 'package api\n' > "$RUNNER_TEMP/gsfc-$side/api.go"
+            jq -er --arg side "$side" '.[] | select(.id == "CF-02-imported-generic") | .[$side]' \
+              testdata/cases/manifest.json >> "$RUNNER_TEMP/gsfc-$side/api.go"
+          done
+          code=0
+          gsfc --offline --old-dir "$RUNNER_TEMP/gsfc-old" --new-dir "$RUNNER_TEMP/gsfc-new" || code=$?
+          test "$code" = 1
+
+      - uses: ./
+        id: breaking
+        with:
+          version: ${{ github.ref_name }}
+          old-dir: ${{ runner.temp }}/gsfc-old
+          new-dir: ${{ runner.temp }}/gsfc-new
+          offline: true
+          fail-on: never
+
+      - name: Check the published Action's breaking report
+        shell: bash
+        env:
+          COMPLETE: ${{ steps.breaking.outputs.analysis-complete }}
+          CHANGE: ${{ steps.breaking.outputs.api-change }}
+          BUMP: ${{ steps.breaking.outputs.semver-type }}
+        run: test "$COMPLETE:$CHANGE:$BUMP" = true:breaking:major
+
+  promote:
+    name: Promote verified stable image
+    needs: [release, image-smoke, action-smoke]
+    if: ${{ !contains(github.ref_name, '-') }}
+    concurrency:
+      group: go-surface-image-promotion
+      queue: max
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Advance only the newest stable version in each line
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.release.outputs.digest }}
+        run: |
+          set -o pipefail
+          image=ghcr.io/dariuszporowski/go-surface
+          version="${GITHUB_REF_NAME#v}"
+          minor="${version%.*}"
+          stable="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sort -V)"
+          grep -Fxq "$version" <<< "$stable"
+          promote() {
+            docker buildx imagetools create --tag "$image:$1" "$image@$DIGEST"
+            test "$(docker buildx imagetools inspect "$image:$1" --format '{{json .Manifest}}' | jq -er .digest)" = "$DIGEST"
+          }
+          if [ "$(awk -F. -v line="$minor" '$1 "." $2 == line { last=$0 } END { print last }' <<< "$stable")" = "$version" ]; then
+            promote "$minor"
+          fi
+          if [ "$(tail -n 1 <<< "$stable")" = "$version" ]; then
+            promote latest
+          fi

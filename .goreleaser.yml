@@ -55,10 +55,9 @@ checksum:
 # instead, tagged with a -amd64 or -arm64 suffix.
 dockers_v2:
   - images: [ghcr.io/dariuszporowski/go-surface]
-    tags:
-      - "{{ .Version }}"
-      - "{{ if not .Prerelease }}{{ .Major }}.{{ .Minor }}{{ end }}"
-      - "{{ if not .Prerelease }}latest{{ end }}"
+    # The workflow updates the minor and latest tags only after it tests
+    # the published image and Action.
+    tags: ["{{ .Version }}"]
     platforms: [linux/amd64, linux/arm64]
     extra_files: [LICENSE, dist/THIRD_PARTY_NOTICES.txt]
     labels:

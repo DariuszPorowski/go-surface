@@ -454,6 +454,10 @@ func (r Result) Validate() error {
 	if r.Coverage.Analyzed < 0 || r.Coverage.Requested < 0 || r.Coverage.Unavailable < 0 {
 		return errors.New("negative coverage")
 	}
+	if r.Coverage.Requested != len(r.Modules)*len(r.Contexts) ||
+		r.Coverage.Analyzed != r.Coverage.Requested-r.Coverage.Unavailable {
+		return errors.New("coverage does not account for every module and build context pair")
+	}
 	if r.Status == Complete {
 		if !r.Coverage.CompleteForSelection || r.Coverage.Unavailable != 0 || r.Coverage.Analyzed != r.Coverage.Requested {
 			return errors.New("complete report has incomplete coverage")

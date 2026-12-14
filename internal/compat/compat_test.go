@@ -145,14 +145,16 @@ func TestUpstreamMessageVocabulary(t *testing.T) {
 }
 
 func FuzzAPIInvariants(f *testing.F) {
-	for _, seed := range []uint8{0, 1, 2, 3} {
+	for _, seed := range []uint8{0, 1, 2, 3, 4} {
 		f.Add(seed, uint16(1))
 	}
 	f.Fuzz(func(t *testing.T, selector uint8, n uint16) {
 		var old, new, consumer string
-		breaking := selector%3 == 0
-		switch selector % 3 {
+		var support map[string]string
+		breaking := false
+		switch selector % 5 {
 		case 0:
+			breaking = true
 			old = fmt.Sprintf("const X=%d", n)
 			new = fmt.Sprintf("const X=%d", int(n)+1)
 			consumer = fmt.Sprintf("var _ [%d]byte=[api.X]byte{}", n)
@@ -164,8 +166,22 @@ func FuzzAPIInvariants(f *testing.F) {
 			old = "func F[A ~int|~string](v A)A{return v}"
 			new = "func F[B ~string|~int](v B)B{return v}"
 			consumer = "var _ int=api.F(1)"
+		case 3:
+			breaking = true
+			old = fmt.Sprintf("type T[A interface{M()}] struct{};func(*T[A])Value()[%d]int{panic(0)}", n)
+			new = fmt.Sprintf("type T[A any] struct{};func(*T[A])Value()[%d]int{panic(0)}", int(n)+1)
+			consumer = fmt.Sprintf("type X int;func(X)M(){};var _ [%d]int=new(api.T[X]).Value()", n)
+		case 4:
+			support = map[string]string{"box": "type Box[T any] struct{Value T}"}
+			breaking = n%2 == 0
+			old = fmt.Sprintf(`import "example.com/api/box";var V box.Box[%sint]`, strings.Repeat("*", int(n%8)))
+			new = old
+			if breaking {
+				new = strings.Replace(old, "int]", "string]", 1)
+			}
+			consumer = fmt.Sprintf("var _ %sint=api.V.Value", strings.Repeat("*", int(n%8)))
 		}
-		a, b := checkAPI(t, old), checkAPI(t, new)
+		a, b := checkSnapshot(t, old, support), checkSnapshot(t, new, support)
 		if err := checkConsumer(a, consumer); err != nil {
 			t.Fatal(err)
 		}

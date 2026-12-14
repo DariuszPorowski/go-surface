@@ -339,6 +339,18 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 			directPaths[pkg.PkgPath] = true
 		}
 	}
+	// A declaration may have moved into the selected file. Check the old
+	// package to see which dependency types callers could already use.
+	if options.Scope.Kind == "file" && old != nil {
+		baseline := PublicExposure(before)
+		for path, names := range newExposure {
+			for name := range names {
+				if held, ok := baseline[path][name]; ok {
+					oldExposure.Add(compat.Exposure{path: {name: held}})
+				}
+			}
+		}
+	}
 	for _, path := range unionKeys(oldAll, newAll) {
 		a, b := oldAll[path], newAll[path]
 		// A dependency the selection starts or stops importing has no API
@@ -349,7 +361,9 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		}
 		oldPackage, newPackage := a.Types, b.Types
 		public := map[string]bool{}
-		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, newExposure)
+		// If only the new API exposes a type, report changes to that type
+		// only when the caller asks to compare imports.
+		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, nil)
 		for _, event := range events {
 			public[eventIdentity(event)] = true
 		}
@@ -455,6 +469,9 @@ func outsideSelection(event compat.Event, path string, oldExposure, newExposure 
 	key := [2]string{path, event.Symbol}
 	oldSelected, inOld := oldMethods[key]
 	newSelected, inNew := newMethods[key]
+	if inOld && (event.RuleID == "declaration.removed" || event.RuleID == "declaration.kind.changed") {
+		return false // Losing the receiver also removes its selected methods.
+	}
 	if !inOld && !inNew {
 		return false
 	}

@@ -9,9 +9,9 @@ release can change the format.
 
 ## Reading a report
 
-Check the CLI exit code or Action step result before using a report to
-approve a change. The file can exist after a failed run. Its `status` tells
-you what the analysis covered:
+A failed run can still produce a report. Before approving a change, check
+the CLI exit code or the Action step result. The report's `status` tells
+you how much of the analysis finished:
 
 | Status | Meaning | Exit code |
 | --- | --- | --- |
@@ -19,11 +19,13 @@ you what the analysis covered:
 | `incomplete` | Part of the selection could not be analyzed or a change could not be classified. Read `diagnostics` and any `unknown` findings. | `2` |
 | `error` | Nothing could be analyzed, or the run failed afterwards, for example while removing temporary files. | `2` |
 
-Read `changes` for individual findings, including the ones confirmed before
-an incomplete or failed check. In those two cases, `apiChange` and version
-advice are `unknown`, even if the report already lists a breaking change.
-`summary` counts changes to the selected API, including dependency types it
-exposes. `dependencySummary` counts changes confined to dependencies.
+If a check fails or stops early, `changes` still lists the findings so far.
+Even if one of them is breaking, `apiChange` and version advice are
+`unknown` for the run as a whole.
+
+`summary` counts changes to the selected API, including the dependency
+types it exposes. `dependencySummary` counts changes that affect only
+dependencies.
 
 ## Top-level fields
 
@@ -37,11 +39,17 @@ exposes. `dependencySummary` counts changes confined to dependencies.
 | `scope` | The selection: `kind`, `fileMode` and `selectors`. |
 | `policy` | `failOn`, `compareImports` and `offline`. |
 | `contexts` | The analyzed build contexts: `id`, `goVersion`, `goos`, `goarch`, `cgo` and `tags`. The `id` also names a non-default architecture setting, such as `amd64.v3` for `GOAMD64=v3`. |
-| `coverage` | Counts module and build-context pairs as `requested`, `analyzed` or `unavailable`. `completeForSelection` tells you whether the check covered the full selection; `wholeModules` tells you whether that selection covered entire modules. |
+| `coverage` | Counts each module and build context pair in `requested` and either `analyzed` or `unavailable`. `completeForSelection` tells you whether the check covered everything you selected. `wholeModules` tells you whether you selected entire modules. |
 | `modules` | For each module: `key`, `oldPath`, `newPath`, `status`, `apiChange`, `minimumApiBump` and `versionAdvice`. |
 | `changes` | The findings, in a stable order. |
 | `diagnostics` | Why the analysis is incomplete or failed: `code`, `message`, and the affected build `context`, if any. |
 | `summary`, `dependencySummary` | Counts of `breaking`, `compatible`, `informational` and `unknown` findings. |
+
+`coverage.requested` is the number of modules times the number of build
+contexts. For example, if you check two modules in three contexts,
+`coverage.analyzed + coverage.unavailable` must add up to six, even if the
+check is incomplete. Call `Result.Validate` when you read a saved report.
+The JSON Schema can't check those totals.
 
 ## Findings
 
@@ -82,7 +90,8 @@ Any other rule can omit any detail field, so treat its details as optional.
 This includes `apidiff.unclassified`, `declaration.added`,
 `declaration.removed`, `declaration.kind.changed`,
 `declaration.function-to-variable`, `type.changed`,
-`type.comparability.lost`, `interface.method.added`, `interface.sealed`,
+`type.comparability.lost`, `type.comparability.unqualified`,
+`interface.method.added`, `interface.sealed`,
 `interface.implementation.lost`, `interface.implementation.unqualified`,
 `channel.direction.changed`, `channel.direction.widened` and
 `numeric.underlying.widened`. They carry `old`, `new` or `member` only when
@@ -91,13 +100,13 @@ findings, `old` and `new` give the member's type on each side that has it.
 
 ## Version advice
 
-For a stable v1 or later module, `minimumApiBump` is `major` for a breaking
-change, `minor` for a compatible change and `none` otherwise. It covers the
-API only: a bug fix can still need a patch release when the bump is `none`.
+For a stable module at v1 or later, `minimumApiBump` is `major` for a
+breaking change, `minor` for a compatible change and `none` otherwise.
+A bug fix can still warrant a patch release when the API bump is `none`.
 
-`minimumApiBump` is `unknown` when the analysis is incomplete, when the
-selection is not whole modules, or when the baseline version is `v0` or a
-prerelease, where semantic versioning leaves the decision to you.
+`minimumApiBump` is `unknown` if the check is incomplete or you selected
+only part of a module. If the baseline is `v0` or a prerelease, you decide
+how to version the change, so the report leaves the bump unknown too.
 
 `versionAdvice` explains the advice: its `basis` (`api-only-stable-v1-plus`),
 the `baselineVersion` from the [mapping file](../README.md#modules-and-replace-directives)
@@ -125,11 +134,12 @@ the `baselineVersion` from the [mapping file](../README.md#modules-and-replace-d
 
 ## Request files
 
-`gsfc --request request.json` reads a whole comparison from a file that
-contains the JSON form of
+`gsfc --request request.json` reads the comparison settings from a JSON
+file in the same format as
 [`surface.Request`](https://pkg.go.dev/github.com/dariuszporowski/go-surface/surface#Request).
-Unknown fields are rejected, and comparison flags cannot be combined with
-`--request`; output flags such as `--format` and `--output` still apply.
+The CLI rejects unknown fields. You can't combine comparison flags with
+`--request`, but you can still use output flags such as `--format` and
+`--output`.
 
 Set both sources, `mode`, `load.scope.kind` and `policy.failOn`. File scope
 also requires `load.scope.fileMode`. The library can fill in those mode and

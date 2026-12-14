@@ -197,6 +197,26 @@ func TestDependencyInventoryExcludesCommands(t *testing.T) {
 	}
 }
 
+func TestDependencyFirstExposed(t *testing.T) {
+	old, current := t.TempDir(), t.TempDir()
+	for _, root := range []string{old, current} {
+		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/box\"\nfunc Keep(){ _ = box.T{} }\n")
+	}
+	testutil.Write(t, old, "internal/box/box.go", "package box\ntype T struct{}\nfunc(T) Close(){}\n")
+	testutil.Write(t, current, "internal/box/box.go", "package box\ntype T struct{}\n")
+	testutil.Write(t, current, "new.go", "package api\nimport \"example.com/api/internal/box\"\nfunc Added() box.T { return box.T{} }\n")
+	for _, inventory := range []bool{false, true} {
+		r := analyzeFixturePair(t, old, current, LoadOptions{Scope: Scope{Kind: "module"}}, inventory)
+		if r.APIChange != Additive || r.Modules[0].MinimumAPIBump != "minor" || r.Summary != (Counts{Compatible: 1}) {
+			t.Fatalf("previously private dependency counted as public: %+v", r.Changes)
+		}
+		if (r.DependencySummary.Breaking == 1) != inventory || (r.ExitCode() == 1) != inventory {
+			t.Fatalf("inventory=%t: %+v", inventory, r)
+		}
+	}
+}
+
 // Moving a constraint from a dependency to the standard library changes no
 // type argument a caller can pass, so the dependency the API stops using and
 // the package it starts using are not API changes.
@@ -319,5 +339,14 @@ func TestFileSelectionFollowsDeclarations(t *testing.T) {
 		module(map[string]string{"types.go": types, "keep.go": "package api\nfunc (T) Keep(int) {}\n"}), scope("keep.go"), false)
 	if result.APIChange != Breaking || len(result.Changes) != 1 || *result.Changes[0].Details.Member != "Keep" {
 		t.Fatalf("selected method change: %+v", result.Changes)
+	}
+	for _, files := range []map[string]string{
+		{"types.go": "package api\n"},
+		{"types.go": "package api\n", "keep.go": "package api\n"},
+	} {
+		result = analyzeFixturePair(t, module(map[string]string{"types.go": types, "keep.go": keep}), module(files), scope("keep.go"), false)
+		if result.ExitCode() != 1 || len(result.Changes) != 1 || result.Changes[0].RuleID != "declaration.removed" {
+			t.Fatalf("lost receiver of selected method: %+v", result.Changes)
+		}
 	}
 }

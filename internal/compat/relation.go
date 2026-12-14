@@ -365,6 +365,10 @@ func (c comparison) witnesses(concrete, iface relationSide, oldIface *types.Inte
 			c.bind(method.Type(), found.Type(), params, inferred)
 		}
 	}
+	return c.combinations(params, inferred)
+}
+
+func (c comparison) combinations(params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) func(yield func([]types.Type, []types.Type) bool) {
 	candidates := make([][][2]types.Type, len(params))
 	for i, param := range params {
 		candidates[i] = c.argumentCandidates(param, inferred[param])
