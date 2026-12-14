@@ -294,6 +294,7 @@ func TestGitHubPublicationAndCaps(t *testing.T) {
 	second := result.Modules[0]
 	second.Key = "other"
 	result.Modules = append(result.Modules, second)
+	result.Coverage.Requested, result.Coverage.Analyzed = 2, 2
 	result.Canonicalize()
 	data, _ = json.Marshal(result)
 	testutil.Write(t, root, "report.json", string(data))
@@ -312,8 +313,9 @@ func TestGitHubPublishesIncompleteAnalysis(t *testing.T) {
 	}
 	// One of two requested build contexts could not be analyzed.
 	result.Status, result.Modules[0].Status = diff.Incomplete, diff.Incomplete
+	result.Contexts = append(result.Contexts, diff.BuildContext{ID: "cgo", GoVersion: "go1.27.0", GOOS: "windows", GOARCH: "amd64", Cgo: true, Tags: []string{}})
 	result.Coverage.Requested, result.Coverage.Unavailable, result.Coverage.CompleteForSelection = 2, 1, false
-	result.Diagnostics = []diff.Diagnostic{{Code: "analysis.unavailable", Message: "missing C compiler", Context: new("host")}}
+	result.Diagnostics = []diff.Diagnostic{{Code: "analysis.unavailable", Message: "missing C compiler", Context: new("cgo")}}
 	result.Canonicalize()
 	data, err := json.Marshal(result)
 	if err != nil {

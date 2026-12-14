@@ -22,7 +22,7 @@
     "dependencySummary": {"$ref":"#/$defs/counts"}
   },
   "allOf": [
-    {"if":{"properties":{"status":{"const":"complete"}}},"then":{"properties":{"modules":{"items":{"properties":{"status":{"const":"complete"}}}},"coverage":{"properties":{"completeForSelection":{"const":true},"unavailable":{"const":0}}}}},"else":{"properties":{"apiChange":{"const":"unknown"},"coverage":{"properties":{"completeForSelection":{"const":false}}},"modules":{"items":{"properties":{"apiChange":{"const":"unknown"},"minimumApiBump":{"const":"unknown"}}}}}}}
+    {"if":{"properties":{"status":{"const":"complete"}}},"then":{"properties":{"contexts":{"minItems":1},"modules":{"minItems":1,"items":{"properties":{"status":{"const":"complete"}}}},"coverage":{"properties":{"requested":{"minimum":1},"analyzed":{"minimum":1},"completeForSelection":{"const":true},"unavailable":{"const":0}}}}},"else":{"properties":{"apiChange":{"const":"unknown"},"coverage":{"properties":{"completeForSelection":{"const":false}}},"modules":{"items":{"properties":{"apiChange":{"const":"unknown"},"minimumApiBump":{"const":"unknown"}}}}}}}
   ],
   "$defs": {
     "status":{"enum":["complete","incomplete","error"]},

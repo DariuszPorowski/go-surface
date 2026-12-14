@@ -10,7 +10,8 @@ import (
 
 // comparison holds the two package snapshots being compared.
 type comparison struct {
-	old, new *types.Package
+	old, new           *types.Package
+	ignoreImportedArgs bool
 }
 
 // declarationKindChange matches the upstream "changed from <kind> to <kind>" object-kind message.

@@ -108,6 +108,7 @@ func presentationFixture(t *testing.T) diff.Result {
 		t.Fatal(err)
 	}
 	result.Contexts = append(result.Contexts, diff.BuildContext{ID: "linux-386-cgofalse", GoVersion: "go1.27.0", GOOS: "linux", GOARCH: "386", Tags: []string{}})
+	result.Coverage.Requested, result.Coverage.Analyzed = 2, 2
 	result.Modules[0].NewPath = new("example.com/api")
 	change := func(rule string, class diff.Compatibility, pkg, symbol, member *string, origin diff.Origin, reason string, contexts ...string) diff.Change {
 		return diff.Change{RuleID: rule, Compatibility: class, Module: ".", Package: pkg, Symbol: symbol, Origin: origin,

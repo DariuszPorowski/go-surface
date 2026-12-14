@@ -304,7 +304,9 @@ func main(){
    if err:=exec.Command("/bin/kill","-STOP",owner).Run();err!=nil {panic(err)}
    defer func(){if err:=exec.Command("/bin/kill","-CONT",owner).Run();err!=nil {fmt.Fprintln(os.Stderr,err)}}()
   }
-  if err:=os.WriteFile(filepath.Join(root,"groups"),[]byte(strings.TrimSpace(string(driverGroup))+" "+strings.TrimSpace(string(workerGroup))),0600);err!=nil {panic(err)}
+  groups:=filepath.Join(root,"groups")
+  if err:=os.WriteFile(groups+".tmp",[]byte(strings.TrimSpace(string(driverGroup))+" "+strings.TrimSpace(string(workerGroup))),0600);err!=nil {panic(err)}
+  if err:=os.Rename(groups+".tmp",groups);err!=nil {panic(err)}
   deadline:=time.Now().Add(time.Minute)
   for time.Now().Before(deadline) {
    if _,err:=os.Stat(root);os.IsNotExist(err) {return}
@@ -715,6 +717,27 @@ func TestNativeInterruptCleanup(t *testing.T) {
 			if err := command.Start(); err != nil {
 				t.Fatal(err)
 			}
+			done := make(chan error, 1)
+			go func() {
+				done <- command.Wait()
+				close(done)
+			}()
+			t.Cleanup(func() {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				// If setup fails before we send the signal, give gsfc a
+				// chance to stop its worker and child processes.
+				_ = command.Process.Signal(os.Interrupt)
+				select {
+				case <-done:
+				case <-time.After(scenario.bound):
+					_ = command.Process.Kill()
+					<-done
+				}
+			})
 			heartbeat := filepath.Join(spyRoot, "heartbeat")
 			deadline := time.Now().Add(15 * time.Second)
 			for {
@@ -728,17 +751,13 @@ func TestNativeInterruptCleanup(t *testing.T) {
 					}
 				}
 				if time.Now().After(deadline) {
-					killErr := command.Process.Kill()
-					waitErr := command.Wait()
-					t.Fatalf("Go-driver descendant did not start: %v %v %s", killErr, waitErr, output.String())
+					t.Fatal("Go-driver descendant did not start within 15 seconds")
 				}
 				time.Sleep(20 * time.Millisecond)
 			}
 			if err := command.Process.Signal(scenario.signal); err != nil {
 				t.Fatal(err)
 			}
-			done := make(chan error, 1)
-			go func() { done <- command.Wait() }()
 			select {
 			case err := <-done:
 				if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 130 {

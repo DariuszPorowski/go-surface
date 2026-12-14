@@ -153,6 +153,16 @@ func TestResultContract(t *testing.T) {
 
 func TestResultRejectsContradictoryEvidence(t *testing.T) {
 	r := contractResult(t)
+	r.Coverage.Requested, r.Coverage.Analyzed = 0, 0
+	if r.Validate() == nil || r.ExitCode() != 2 {
+		t.Fatal("a complete report cannot omit the requested module/context pair")
+	}
+	r.Status, r.Coverage.Requested, r.Coverage.CompleteForSelection = Incomplete, 1, false
+	r.Canonicalize()
+	if r.Validate() == nil {
+		t.Fatal("a requested pair must be analyzed or unavailable even in an incomplete report")
+	}
+	r = contractResult(t)
 	r.Modules[0].Status = Incomplete
 	r.Canonicalize()
 	if r.Validate() == nil || r.ExitCode() != 2 {
@@ -275,6 +285,11 @@ func TestPublishedSchema(t *testing.T) {
 	}
 	if err := schema.Validate(valid); err != nil {
 		t.Fatalf("valid result rejected by shipped schema: %v", err)
+	}
+	empty := maps.Clone(valid)
+	empty["coverage"] = map[string]any{"requested": 0, "analyzed": 0, "unavailable": 0, "completeForSelection": true, "wholeModules": true}
+	if schema.Validate(empty) == nil {
+		t.Fatal("schema accepted a complete report with no analyzed pairs")
 	}
 	for _, field := range []string{"tool", "contexts", "scope", "coverage", "changes", "diagnostics", "summary"} {
 		malformed := map[string]any{}
