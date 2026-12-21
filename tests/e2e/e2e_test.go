@@ -706,6 +706,25 @@ func TestNativeInterruptCleanup(t *testing.T) {
 					t.Errorf("unrelated session was not preserved: %v %v", killErr, waitErr)
 				}
 			})
+			unrelatedHeartbeat := filepath.Join(unrelatedRoot, "heartbeat")
+			waitForUnrelatedHeartbeat := func() {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					info, err := os.Stat(unrelatedHeartbeat)
+					if err == nil && info.Size() > 0 {
+						return
+					}
+					if err != nil && !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("unrelated session did not write a heartbeat within 5 seconds")
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+			waitForUnrelatedHeartbeat()
 			command := exec.Command(binary, "--old-dir", old, "--new-dir", new, "--offline")
 			command.Env = append(os.Environ(), "GOTOOLCHAIN=local", "TMPDIR="+temp, "TEMP="+temp, "TMP="+temp,
 				"PATH="+spyRoot+string(os.PathListSeparator)+os.Getenv("PATH"), "GO_SURFACE_TEST_REAL_GO="+realGo,
@@ -778,16 +797,12 @@ func TestNativeInterruptCleanup(t *testing.T) {
 			if err != nil || !bytes.Equal(before, after) {
 				t.Fatal("separate Go-driver-group descendant survived cancellation")
 			}
-			unrelatedHeartbeat := filepath.Join(unrelatedRoot, "heartbeat")
-			before, err = os.ReadFile(unrelatedHeartbeat)
-			if err != nil {
+			// Require a fresh write after cancellation, not two samples taken
+			// on a fixed schedule that the unrelated process might miss.
+			if err := os.Remove(unrelatedHeartbeat); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(100 * time.Millisecond)
-			after, err = os.ReadFile(unrelatedHeartbeat)
-			if err != nil || bytes.Equal(before, after) {
-				t.Fatal("cancellation affected an unrelated session")
-			}
+			waitForUnrelatedHeartbeat()
 			owned, err := filepath.Glob(filepath.Join(temp, "go-surface-*"))
 			if err != nil || len(owned) != 0 {
 				t.Fatalf("owned snapshots remain: %v %v", owned, err)
