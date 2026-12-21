@@ -3,22 +3,15 @@
 [![CI](https://github.com/dariuszporowski/go-surface/actions/workflows/ci.yml/badge.svg)](https://github.com/dariuszporowski/go-surface/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/dariuszporowski/go-surface/surface.svg)](https://pkg.go.dev/github.com/dariuszporowski/go-surface/surface)
 
-go-surface compares two versions of a Go module and flags API changes
+go-surface compares two versions of a Go module and flags public API changes
 that could break a caller's build.
 
-Run `gsfc v1.2.3` to compare a release tag with `HEAD`. To include
-uncommitted edits, run `gsfc --old-ref v1.2.3 --new-dir .` instead.
-Replace `v1.2.3` with a tag from your repository.
+[Install the CLI](#installation) | [Quick start](#quick-start) |
+[Check a pull request](#github-action) | [Run with Docker](#docker) |
+[Use the Go library](#go-library)
 
-[Install the CLI](#installation) | [Run with Docker](#docker) |
-[Check a pull request](#github-action) | [Use the Go library](#go-library)
-
-If you installed a release, read the README at its tag. The `main` branch
-may include fixes you don't have yet. For example,
-the default check in [v0.2.0](https://github.com/dariuszporowski/go-surface/tree/v0.2.0)
-can pass even when the old module is missing or a change to a generic type
-or function breaks callers. Keep building the projects that depend on your
-module.
+`gsfc v1.2.3` compares a release tag with `HEAD`. Here, `Hello` now
+requires a second argument, so calls like `Hello("Sam")` no longer compile.
 
 ```console
 $ gsfc v1.2.3
@@ -36,29 +29,36 @@ gsfc: the API changes fail --fail-on breaking
 
 ## Installation
 
-Install a stable release of Go 1.26.0 or newer and put `go` on `PATH`.
-Even a prebuilt `gsfc` needs Go to load packages. If you prefer to skip
-the local Go installation, use the [Docker image](#docker).
+Even a prebuilt `gsfc` runs `go` to load packages. Put stable Go 1.26.0 or
+newer on `PATH`, or use the [Docker image](#docker), which includes Go.
 
-To install the latest stable CLI:
+Install the latest stable CLI:
 
 ```sh
 go install github.com/dariuszporowski/go-surface/cmd/gsfc@latest
 ```
 
-From a go-surface checkout, run `go install ./cmd/gsfc`. If your shell
-can't find `gsfc`, add Go's binary directory to `PATH`. Go uses `GOBIN`
-if set. Otherwise, it uses the `bin` directory under `go env GOPATH`.
+> [!IMPORTANT]
+> The default check in [v0.2.0](https://github.com/dariuszporowski/go-surface/tree/v0.2.0)
+> can pass even when the old module is missing or a change to a generic
+> type or function breaks callers. For both fixes, run `go install ./cmd/gsfc`
+> from a go-surface checkout on `main`. Keep building the projects that
+> depend on your module.
 
-Prebuilt binaries for Linux, macOS and Windows on x64 or ARM64 are on the
-[releases page](https://github.com/dariuszporowski/go-surface/releases). [Verify the archive](SECURITY.md#verifying-a-release)
-before extracting `gsfc` (`gsfc.exe` on Windows). The archive also contains
-the report schema, license and third-party notices. Each release includes
-checksums and an SPDX software bill of materials for each archive.
+If your shell can't find `gsfc`, add Go's binary directory to `PATH`.
+That's `GOBIN` if set, otherwise the `bin` directory under `go env GOPATH`.
+
+The [releases page](https://github.com/dariuszporowski/go-surface/releases)
+has Linux, macOS and Windows binaries for x64 and ARM64. Read the README
+at your release tag and [verify the archive](SECURITY.md#verifying-a-release)
+before extracting `gsfc` (`gsfc.exe` on Windows). Each archive includes
+the report schema, license and third-party notices. Releases include
+checksums and an SPDX software bill of materials per archive.
 
 ## Quick start
 
-Run these commands in the repository you want to check:
+Run these commands in your repository. Replace `v1.2.3` with your release
+tag and use your own branch names.
 
 ```sh
 # Compare a release tag with HEAD
@@ -73,23 +73,26 @@ gsfc main my-feature --mode merge-base
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | The check finished and the changes pass your policy. |
-| `1` | The check finished and found changes your policy rejects. |
-| `2` | The check failed or could not finish. Read the error or report diagnostics before relying on the result. |
+| `0` | The check finished and the changes passed your policy. |
+| `1` | The check finished and your policy rejected a change. |
+| `2` | The check failed or didn't finish. Read the error or report diagnostics. |
 | `130` | The run was interrupted. |
 
-The default is `--fail-on breaking`. Choose `--fail-on any` to flag
-additions and informational changes too, such as a higher minimum Go
-version. With `--fail-on never`, you can review API changes without
-failing CI. Errors and incomplete checks always exit with `2`.
+The default, `--fail-on breaking`, rejects only breaking changes.
+`--fail-on any` also rejects additions and informational changes, such as
+a higher minimum Go version. Use `--fail-on never` to review changes without
+blocking CI. Errors and incomplete checks still exit with `2`.
 
 ## Usage
 
-Run `gsfc --help` for every flag.
+Run `gsfc --help` for the full list of flags.
+
+<details>
+<summary>Git revisions, local directories, remote repositories and offline use</summary>
 
 ### Choose the versions
 
-A Git revision includes only committed code. A directory also includes
+Git revisions include only committed files. Directories also include
 local edits, untracked files and generated code.
 
 | Old | New | Example |
@@ -99,29 +102,26 @@ local edits, untracked files and generated code.
 | Directory | Git revision | `gsfc --old-dir ../candidate --new-ref main` |
 | Directory | Directory | `gsfc --old-dir ./before --new-dir ./after` |
 
-- Git revisions can be tags, branches or commit IDs. Local repositories also
-  accept abbreviated IDs and expressions such as `HEAD~1`. In
-  `gsfc OLD_REF [NEW_REF]`, `NEW_REF` defaults to `HEAD`.
-- Each side needs a `go.mod` or `go.work` at its root unless you select its
-  modules with `--module`. Otherwise `gsfc` exits with `2`, so a wrong
-  directory or an empty checkout cannot pass the check.
-- `--repo-path` (default `.`) selects the Git repository for both sides, and
-  `--old-root` and `--new-root` select one per side. The sides can come from
-  different repositories, even without shared history.
-- `--mode merge-base` shows what changed on the new branch since it diverged
-  from the old one. The two revisions must have a single best common ancestor
-  (the merge base). Use direct comparison if the branches have no merge base
-  or have more than one.
+- `gsfc OLD_REF [NEW_REF]` accepts tags, branches and commit IDs. `NEW_REF`
+  defaults to `HEAD`. Local repositories also accept abbreviated IDs and
+  expressions such as `HEAD~1`.
+- Each side needs a `go.mod` or `go.work` at its root unless you select
+  modules with `--module`. Otherwise `gsfc` exits with `2`.
+- `--repo-path` (default `.`) sets the repository for both sides. Use
+  `--old-root` and `--new-root` for different repositories, even if they
+  share no history.
+- `--mode merge-base` shows changes since the new branch diverged from
+  the old one. Use direct comparison unless the branches have exactly
+  one best common ancestor.
 
-go-surface reads local Git history without fetching. If a revision is
-missing in CI, check out the full history (`fetch-depth: 0`). Reading Git
-sources does not need a `git` executable; the Go command may still need one
-to download dependencies directly from version control.
+go-surface reads local history without fetching or running `git`. If CI
+can't find a revision, check out the full history (`fetch-depth: 0`).
+Go may still need Git to download dependencies directly from version control.
 
 #### Remote repositories
 
-A repository can also be a Git URL. go-surface then fetches only the requested
-revisions and their history into a temporary repository:
+For Git URLs, go-surface fetches only the requested revisions and their
+history into a temporary repository:
 
 ```sh
 gsfc v1.2.3 v1.3.0 --repo-path https://github.com/owner/repo.git
@@ -134,22 +134,34 @@ gsfc --old-root https://github.com/owner/repo.git --old-ref v1.2.3 --new-dir .
 - Revisions can be `HEAD`, a branch, a tag, a full ref such as
   `refs/pull/42/head`, or a full commit ID. Expressions such as `HEAD~1` and
   abbreviated commit IDs need a local repository.
-- HTTPS access is anonymous. For private repositories, use SSH, with your key
-  loaded in an SSH agent and the server in `known_hosts`, or a local clone.
+- HTTPS access is anonymous. For private repositories, use a local clone
+  or SSH with your key in an SSH agent and the server in `known_hosts`.
+
+### Network use
+
+By default, `go` downloads missing dependencies using your `GOPROXY`,
+`GOPRIVATE` and authentication settings. `--offline` rejects Git URLs and
+disables module downloads. Dependencies must already be cached or vendored.
+Workspaces use `vendor` beside `go.work`; individual modules use `vendor`
+beside `go.mod`. To block network access from build tools too, run the
+check in an environment without networking.
+
+</details>
+
+<details>
+<summary>Module mappings, package and file selection, platforms and build tags</summary>
 
 ### Choose what to analyze
 
 By default, go-surface checks the modules listed in each version's `go.work`.
-If there's no workspace, it checks the root module.
+If there's no workspace, it checks the root module. `--module path/to/module`
+replaces that selection. List every module you want to check, for example
+`--module . --module tools` for the root and the nested tools module.
 
-With `--module path/to/module`, go-surface checks only the modules you
-list. For example, `--module . --module tools` checks the root module and
-the nested tools module. In a workspace, list every member you want to check.
-
-go-surface skips `main` and test-only packages. To check `internal`
-packages directly, pass `--include-internal`. Internal types that callers
-can reach through your public API always count. If neither version of a
-module has an importable package, the check exits with `2`.
+go-surface skips `main` and test-only packages. Use `--include-internal`
+to check `internal` packages directly. Internal types exposed through the
+public API always count. If neither version of a module has an importable
+package, the check exits with `2`.
 
 To analyze part of a module:
 
@@ -164,32 +176,29 @@ gsfc v1.2.3 --scope file --file api/client.go
 gsfc --old-dir ./before --new-dir ./after --scope file --file-mode isolated --old-file api/old.go --new-file api/new.go
 ```
 
-In each selected module, every package or file selector must match at least
-one of the two versions. Use `--module` to narrow the comparison.
+Each package or file selector must match at least one version in every
+selected module. Use `--module` to narrow the comparison.
 
-When you check a file with the rest of its package, moving a method to
-another file in that package doesn't count as a removal. Deleting the
-receiver type does, because callers lose the method too.
+When you load a file with its package, moving a method between files in
+that package doesn't count as a removal. Deleting its receiver type does.
 
-A partial check can find breaking changes. Only a whole-module check can
+Partial checks can find breaking changes. Only a whole-module check can
 tell you the minimum version bump.
 
 ### Choose platforms and build tags
 
-By default, `gsfc` uses the current `GOOS` and `GOARCH`, no extra build tags,
-and cgo only if `CGO_ENABLED=1`. For example, to check two targets:
+`gsfc` defaults to the current `GOOS` and `GOARCH`, no extra build tags
+and cgo only if `CGO_ENABLED=1`. To check two targets:
 
 ```sh
 gsfc v1.2.3 --target linux/amd64 --target windows/arm64 --tags integration
 ```
 
-`--cgo` enables cgo, which needs a C compiler for every target, usually set
-with `CC`. Go settings such as `GOAMD64=v3` also apply, because they select
-files with tags such as `amd64.v3`. A non-default setting shows in the context
-ID of the report, for example `linux-amd64.v3-cgofalse`.
+`--cgo` requires a C compiler for each target, usually set with `CC`.
+Settings such as `GOAMD64=v3` select files tagged `amd64.v3` and appear
+in the report's context ID, for example `linux-amd64.v3-cgofalse`.
 
-For different settings per build context, list the contexts in a JSON file and
-pass it with `--contexts contexts.json`:
+To vary settings by build context, pass a JSON file with `--contexts contexts.json`:
 
 ```json
 [
@@ -198,15 +207,15 @@ pass it with `--contexts contexts.json`:
 ]
 ```
 
-If Go cannot load a target, `gsfc` exits with `2`. Check the diagnostic for
-a missing dependency, generated file or C compiler. Run any trusted
-generation step yourself; go-surface never runs `go generate`.
+If Go can't load a target, `gsfc` exits with `2`. Check the diagnostic for
+a missing dependency, generated file or C compiler. Run trusted generation
+steps yourself. go-surface never runs `go generate`.
 
 ### Modules and replace directives
 
-Use `--mapping mapping.json` to pair modules that moved between directories
-or to supply the old release version for version advice. You also need a
-mapping if `go.mod` has a local `replace` path outside the repository:
+Use `--mapping mapping.json` when a module moves or you want version advice
+based on a specific release. A mapping is required for a local `replace`
+path in `go.mod` that points outside the repository:
 
 ```json
 {
@@ -219,70 +228,57 @@ mapping if `go.mod` has a local `replace` path outside the repository:
 }
 ```
 
-- `modules` lists module directories relative to the root of each version.
-  `key` names the pair in reports. `baselineVersion` lets the version advice
-  take `v0` and prerelease versions into account. Module mappings cannot be
-  combined with `--module`.
-- `replacements` maps each `replace` path, as written in the old and the new
-  `go.mod`, to a directory on your machine. In a workspace, Go uses `replace`
-  directives from every member. Map external paths even when another member
-  declares them and you are checking only one module.
+- `modules` pairs directories relative to each version's root. `key` names
+  the pair in reports. Set `baselineVersion` so the advice accounts for
+  `v0` and prereleases. Don't combine module mappings with `--module`.
+- `replacements` maps each `replace` path in the old and new `go.mod` to a
+  local directory. Go uses `replace` directives from every workspace member,
+  so map all external paths even when checking just one module.
 - A local `replace` in `go.work` must point inside the source tree. An
   external directory mapping applies to `go.mod`, not `go.work`.
 
-A changed module path is reported as a breaking change; go-surface does not
-guess renames.
+go-surface treats a module path change as breaking. It doesn't infer renames.
+
+</details>
 
 ### Read the results
 
-Each finding names the rule and explains what changed. Removing a public
-function is `breaking`; adding one is usually `compatible`. A higher `go`
-directive is `informational`. An `unknown` finding means go-surface could
-not classify the change. See the [compatibility policy](docs/compatibility.md)
-for the rules and exceptions.
+Each finding explains what changed and names the rule from the
+[compatibility policy](docs/compatibility.md). Removing a public function
+is `breaking`; adding one is usually `compatible`. Raising the `go`
+directive is `informational`. An `unknown` finding means go-surface
+couldn't classify the change.
 
-If an exported function already returns a dependency's type, removing a
-method from that type can break your callers. `--compare-imports` also
-lists changes that affect only dependencies. Those changes count for
-`--fail-on` but don't affect version advice.
+Changes to types your API exposes count even if a dependency defines them.
+`--compare-imports` also lists changes that affect only dependencies.
+Those count for `--fail-on` but don't affect version advice.
 
-For a complete, whole-module check, the usual minimum bump is `major` for
-breaking changes, `minor` for compatible changes, and `none` otherwise.
-See [version advice](docs/report.md#version-advice) for v0, prereleases and
-other cases where the answer is `unknown`.
+After a full module check, the usual minimum bump is `major` for breaking
+changes, `minor` for compatible changes and `none` otherwise.
+See [version advice](docs/report.md#version-advice) for v0, prereleases
+and other cases where the answer is `unknown`.
 
 ### Reports
 
-- `--format` selects `text` (the default), `markdown` or `json`. JSON includes
-  all findings, even when the check is incomplete; see the
-  [JSON report reference](docs/report.md).
-- `--output report.json` writes the report to a file outside the analyzed
-  sources instead of standard output. Its parent directory must exist, and any
-  existing file is replaced atomically.
-- `--print-compatible` also lists compatible changes in text and Markdown
-  reports. JSON reports always list every change.
-- `--timeout 10m` stops an analysis that takes longer, with exit code `2`.
-- `--request request.json` reads the whole comparison from a JSON file; see
-  [request files](docs/report.md#request-files).
-
-### Network use
-
-The `go` command normally downloads missing dependencies using your
-`GOPROXY`, `GOPRIVATE` and authentication settings. `--offline` rejects Git
-URLs and disables Go module downloads. Dependencies must already be cached
-or vendored. Workspaces use `vendor` beside `go.work`; other modules use
-`vendor` beside `go.mod`. To block all network access from build tools, run
-the check in an environment without network access.
+- `--format` selects `text` (default), `markdown` or `json`. [JSON reports](docs/report.md)
+  include every finding, even if the check stops early.
+- `--print-compatible` includes compatible changes in text and Markdown.
+- `--output report.json` writes to a file outside the analyzed sources
+  instead of standard output. The parent directory must exist. `gsfc`
+  replaces an existing file atomically.
+- `--timeout 10m` stops the check after ten minutes with exit code `2`.
+- `--request request.json` reads all comparison settings from a
+  [request file](docs/report.md#request-files).
 
 ## GitHub Action
 
 The Action checks pull requests and merge queues and writes the result to
-the job summary. Even if you pin the Action to a commit, it still needs a
-published release to download and verify the binary.
+the job summary. Replace `<commit-sha>` with the full commit SHA of a
+published release and `vX.Y.Z` with its tag. Pinning the Action alone
+doesn't pin the `gsfc` binary it downloads and verifies.
 
-In the example, replace `<commit-sha>` with the full commit SHA for the
-Action release and `vX.Y.Z` with its tag. For fork pull requests, use a
-fresh runner without secrets; see [Security](#security).
+For pull requests from forks, use a fresh runner without secrets.
+See [Security](#security).
 
 ```yaml
 name: API compatibility
@@ -315,8 +311,11 @@ jobs:
           path: ${{ steps.api.outputs.report-path }}
 ```
 
-Omit `version` to install the latest stable `gsfc` on each run. To introduce
-the check without blocking on API changes, set `fail-on: never`.
+Omit `version` to install the latest stable `gsfc` on each run. Set
+`fail-on: never` to report API changes without blocking a merge.
+
+<details>
+<summary>Action reference: revisions, install-only mode, inputs, outputs and runners</summary>
 
 ### Compared revisions
 
@@ -328,7 +327,7 @@ the check without blocking on API changes, set `fail-on: never`.
 
 On pull requests, `mode: direct` compares the two branch tips.
 `mode: merge-result` compares the base with GitHub's test merge commit.
-If either side is a directory, give the revision for the Git side explicitly:
+When comparing a Git revision with a directory, specify the revision:
 
 ```yaml
       - uses: dariuszporowski/go-surface@<commit-sha> # vX.Y.Z
@@ -339,8 +338,8 @@ If either side is a directory, give the revision for the Git side explicitly:
 
 ### Install only
 
-Set `install-only: true` to put the verified `gsfc` on `PATH`. Later steps
-in the same job can choose their own comparisons:
+Set `install-only: true` to put the verified `gsfc` on `PATH` and run
+your own comparisons later in the job:
 
 ```yaml
       - uses: dariuszporowski/go-surface@<commit-sha> # vX.Y.Z
@@ -350,22 +349,20 @@ in the same job can choose their own comparisons:
       - run: gsfc --old-ref v1.2.3 --new-dir . --format markdown >> "$GITHUB_STEP_SUMMARY"
 ```
 
-In this mode, the Action reads only `version` and `token` and sets only
-the `version` and `revision` outputs. If the Action can't install `gsfc`,
-the step fails without adding anything to `PATH`.
+This mode reads only `version` and `token` and sets only the `version` and
+`revision` outputs. If installation fails, the step leaves `PATH` unchanged.
 
 ### Inputs
 
-For pull requests and merge groups, the default inputs are enough. Other
-events need explicit sources. List inputs take JSON arrays, such as
-`'["./api/...", "./client"]'`, and boolean inputs take `true` or `false`
-(`True` and `TRUE` also work).
+Only pull requests and merge groups have default sources. For lists, use
+JSON arrays such as `'["./api/...", "./client"]'`. For booleans, use
+`true` or `false` (`True` and `TRUE` also work).
 
 | Input | Description |
 | --- | --- |
 | `version` | `gsfc` release to install: `latest` (default) or an exact version, such as `v0.2.0`. |
-| `token` | github.com token that downloads and verifies the release. Defaults to the job token on github.com; jobs elsewhere, such as on GitHub Enterprise, must pass a github.com token. |
-| `install-only` | `true` to only install `gsfc` and add it to `PATH` for later steps, without an analysis; see [Install only](#install-only). Default: `false`. |
+| `token` | Token for downloading and verifying the release. Defaults to the job token on github.com. Elsewhere, including GitHub Enterprise Server, supply a github.com token. |
+| `install-only` | `true` to add `gsfc` to `PATH` without running a check. See [Install only](#install-only). Default: `false`. |
 | `base-ref`, `head-ref` | Old and new Git revisions. |
 | `mode` | `direct`, `merge-base` or `merge-result`. Pull requests default to `merge-base`, other events to `direct`. |
 | `repo-path` | Git repository path or URL for both sides. Default: `.` |
@@ -373,7 +370,7 @@ events need explicit sources. List inputs take JSON arrays, such as
 | `old-dir`, `new-dir` | Local directory for one side, instead of a Git revision. |
 | `scope` | `module` (default), `package` or `file`. |
 | `modules`, `packages`, `files` | Module directories, package patterns or files to analyze, as for `--module`, `--package` and `--file`. |
-| `file-mode`, `old-files`, `new-files` | File mode (`package` or `isolated`) and the files of `isolated` mode, as for the CLI. |
+| `file-mode`, `old-files`, `new-files` | File mode (`package` or `isolated`) and the files to compare in `isolated` mode. |
 | `targets`, `tags`, `cgo` | `GOOS/GOARCH` targets, build tags, and `true` to enable cgo. |
 | `contexts`, `contexts-file` | Build contexts as JSON or a file path, instead of `targets`, `tags` and `cgo`. |
 | `mapping`, `mapping-file` | [Mapping](#modules-and-replace-directives) as JSON or a file path. |
@@ -390,57 +387,57 @@ events need explicit sources. List inputs take JSON arrays, such as
 | --- | --- |
 | `status` | `complete`, `incomplete` or `error`. |
 | `api-change` | `none`, `compatible`, `breaking` or `unknown`. |
-| `analysis-complete` | `true` only when the analysis is complete and its report and outputs were written successfully. Breaking changes can still fail the step. |
+| `analysis-complete` | `true` only if the analysis finished and the Action wrote the report and outputs successfully. |
 | `breaking`, `compatible`, `informational`, `unknown` | Number of public API changes of each class. |
 | `dependency-breaking`, `dependency-compatible`, `dependency-informational`, `dependency-unknown` | Number of dependency-only changes of each class. |
 | `report-path` | Path of the JSON report. |
-| `semver-type` | `major`, `minor` or `patch` (no API change) when one whole module was analyzed completely and its advice is known; otherwise empty. This is API-only advice, not a release recommendation. |
+| `semver-type` | `major`, `minor` or `patch` (no API change) for a complete check of one whole module with known version advice. Empty otherwise. This is API-only advice, not a release recommendation. |
 | `output` | The text report, truncated to 32 KiB. |
 | `output-truncated`, `summary-truncated` | `true` when `output` or the job summary (128 KiB) was truncated. |
 | `version`, `revision` | The installed `gsfc` release and its verified source commit. |
 
-Use the step result to decide whether to proceed. Even with
-`analysis-complete: true`, a breaking change can fail the step. The example
-uses `if: always()` to upload the report even when the check fails.
+Use the step result to decide whether to proceed. A breaking change can
+fail the step even with `analysis-complete: true`. The example uses
+`if: always()` to upload the report even on failure.
 
 `output` contains text from the analyzed code, such as constant values. Pass
 it to a script through `env:` rather than writing `${{ }}` inside `run:`.
 
 ### Runners
 
-- Linux, macOS and Windows runners on x64 or ARM64. Analysis targets do not
-  need to match the runner.
+- Linux, macOS or Windows on x64 or ARM64. You can check other targets.
 - Go 1.26.0 or newer, for example from `actions/setup-go`.
 - The GitHub CLI (`gh`) and `tar`, which GitHub-hosted runners include.
   Self-hosted runners also need runner version 2.327.1 or later.
 - Only `contents: read` permission.
 
+</details>
+
 ## Docker
 
-The image `ghcr.io/dariuszporowski/go-surface` includes `gsfc` and Go for
-Linux on x64 and ARM64. In CI, pin an exact version such as `0.2.0`.
-
-The minor tag `0.2` tracks the newest stable release in that series.
-The `latest` tag tracks the newest stable release overall. The workflow
-updates these tags only after the published image and Action pass their
-checks. Prereleases get only their version tag.
-
-Mount the repository at `/src` and pass `gsfc` arguments after the image
-name:
+`ghcr.io/dariuszporowski/go-surface` includes `gsfc` and Go for Linux on
+x64 and ARM64. [Verify the image](SECURITY.md#verifying-a-release), mount
+your repository at `/src` and pass `gsfc` arguments after the image name:
 
 ```sh
 docker run --rm -v "$PWD:/src:ro" ghcr.io/dariuszporowski/go-surface:latest v1.2.3
 ```
 
-The container runs as an unprivileged user and only reads the repository.
-To save a report, redirect standard output on the host, for example
-`--format json > report.json`. The container user cannot write to your
-directories.
+In CI, pin an exact version such as `0.2.0`. The container runs as an
+unprivileged user and can't write to the read-only mount. To save a report,
+redirect output on the host with `--format json > report.json`.
 
-To run `gsfc` as if it were installed, add this function to your shell
-profile on Linux or macOS. It mounts the current directory at the same path.
-In a [linked worktree](https://git-scm.com/docs/git-worktree), it also
-mounts the main repository's `.git` directory, which the worktree points to:
+<details>
+<summary>Image tags, worktrees, dependency caching and offline use</summary>
+
+`0.2` tracks the newest stable release in that series and `latest` tracks
+the newest stable release overall. Both tags move only after the published
+image and Action pass their checks. Prereleases get only their version tag.
+
+On Linux or macOS, add this function to your shell profile to run `gsfc`
+through Docker. It mounts the current directory at the same path and, for
+a [linked worktree](https://git-scm.com/docs/git-worktree), also mounts
+the main repository's `.git` directory:
 
 ```sh
 gsfc() {
@@ -454,25 +451,25 @@ gsfc() {
 On Windows, mount the main checkout and compare branch names, or create
 worktrees with `git worktree add --relative-paths` (Git 2.48 or newer).
 
-To avoid downloading dependencies on every run, mount a volume at `/go`.
-That's the image's `GOPATH`, where Go keeps the module cache:
+To reuse the module cache between runs, mount a volume at `/go`, the
+image's `GOPATH`:
 
 ```sh
 docker run --rm -v gsfc-go:/go -v "$PWD:/src:ro" ghcr.io/dariuszporowski/go-surface:latest v1.2.3
 ```
 
-Once the volume holds the dependencies of both versions, or if the module
-is vendored, you can also cut off the network: add `--network none` before
-the image name and `--offline` after it.
+Once both versions' dependencies are cached or vendored, you can run
+offline. Add `--network none` before the image name and `--offline` after it.
 
-- To check which version of Go the image uses, run
+- Check the image's Go version with
   `docker run --rm --entrypoint go ghcr.io/dariuszporowski/go-surface:latest version`
-  before the comparison. If your module requires a newer Go release, the
-  check will fail. Use a newer image or the binary.
-- `--cgo` works; the image includes GCC.
-- Private modules need `GOPRIVATE` and credentials passed into the
-  container, and Git URLs over SSH need your SSH agent.
-- [Verify the image](SECURITY.md#verifying-a-release) like a release archive.
+  before comparing. If your module requires a newer Go release, use a
+  newer image or the binary.
+- The image includes GCC for `--cgo`.
+- For private modules, pass `GOPRIVATE` and credentials to the container.
+  Git URLs over SSH also need your SSH agent.
+
+</details>
 
 ## Go library
 
@@ -499,18 +496,17 @@ if err := surface.Render(os.Stdout, *result, surface.RenderOptions{Format: surfa
 os.Exit(result.ExitCode()) // 0, 1 or 2, as for gsfc
 ```
 
-- Empty `Request` fields take the CLI defaults: `ModeDirect`, `ScopeModule`,
-  `FailOnBreaking`, and one build context for this machine with cgo disabled.
-  The library does not read `CGO_ENABLED`.
+- `Request` defaults to `ModeDirect`, `ScopeModule`, `FailOnBreaking` and
+  one build context for this machine with cgo disabled. Unlike the CLI,
+  the library ignores `CGO_ENABLED`.
 - `Compare` can return both a result and an error. An `incomplete` or `error`
-  result keeps the changes found so far and records what failed in
-  `Diagnostics`. A nil result means no report was produced; errors that reject
-  the request wrap `surface.ErrInvalidRequest`.
-- `Compare` never modifies the request or the sources and is safe for
-  concurrent use.
-- By default, the analysis runs in the calling process. `surface.WithWorker`
-  runs it in a child process instead, and a program that uses it must call
-  `surface.RunWorker` at the start of `main`:
+  result keeps the findings so far and explains the failure in `Diagnostics`.
+  A nil result means there's no report. Invalid requests return errors that
+  wrap `surface.ErrInvalidRequest`.
+- `Compare` is safe for concurrent use and never modifies the request or
+  sources.
+- Analysis runs in the calling process by default. To use a child process
+  with `surface.WithWorker`, call `surface.RunWorker` at the start of `main`:
 
   ```go
   func main() {
@@ -525,16 +521,16 @@ Until v1.0.0, minor releases may change the library API.
 
 ## Security
 
-Treat untrusted pull requests as untrusted builds. Run them on a fresh,
-low-privilege runner without secrets. In GitHub Actions, use `pull_request`
-with `contents: read` and `persist-credentials: false`. Do not build fork
+Run untrusted pull requests on a fresh, low-privilege runner without
+secrets, just as you would for a build. In GitHub Actions, use `pull_request`
+with `contents: read` and `persist-credentials: false`. Never build fork
 code with `pull_request_target` or on a persistent self-hosted runner.
 
-Private temporary copies protect your checkout from routine changes. They
-are not a sandbox: Go can download modules and run other tools, including a
-C compiler if you enable cgo. go-surface uses the installed Go
-(`GOTOOLCHAIN=local`), rejects settings such as `GOFLAGS` that could change
-the check, and reports cleanup failures. Keep Go patched. For stronger
+Private temporary copies protect your checkout from routine changes.
+They aren't a sandbox. Go can download modules and run other tools,
+including a C compiler if you enable cgo. Keep Go patched. go-surface uses
+the installed Go (`GOTOOLCHAIN=local`), rejects settings such as `GOFLAGS`
+that could change the check, and reports cleanup failures. For stronger
 isolation, run the [Docker image](#docker) with a read-only mount and
 `--network none`.
 
@@ -544,12 +540,14 @@ and ignores Git credential helpers and `GIT_SSH_COMMAND` for these inputs.
 Use `GIT_ALLOW_PROTOCOL` to restrict the allowed schemes.
 
 The Action checks the archive's SHA-256 checksum and verifies that this
-repository's release workflow built it from the requested tag and commit on
-a GitHub-hosted runner. It removes its token, Actions runtime and OIDC
-variables, and workflow command-file variables from the analysis environment.
-This prevents accidental leaks but is not isolation: other processes of the
-job can still read them. Other variables you supply can still reach build
-tools. With `install-only`, your later steps control the environment.
+repository's release workflow built it from the requested tag and commit
+on a GitHub-hosted runner.
+
+Before analysis, the Action removes its token, Actions runtime and OIDC
+variables, and workflow command-file variables from the environment.
+This guards against accidental leaks, but other processes in the job can
+still read them. Build tools can see other variables you supply. With
+`install-only`, your later steps control the environment.
 
 Text and JSON reports escape nonprinting characters and workflow-command
 markers. Markdown reports also escape formatting from the analyzed sources.
@@ -558,18 +556,17 @@ Report vulnerabilities as described in the [security policy](SECURITY.md).
 
 ## Limitations
 
-- go-surface compares source APIs. It does not detect changes in behavior,
-  performance, serialization or binary compatibility, and it follows
-  [conventional exceptions](docs/compatibility.md#exceptions), such as
-  treating an added struct field as compatible.
-- Only the selected modules, packages, platforms and build tags are checked.
-- Git revisions cannot be read from partial clones, or when the tree contains
-  submodules, `.go` files stored in Git LFS, broken or escaping symlinks, or
-  file names invalid on your OS (even outside your `--package` or `--file`
-  selection). For submodules or Git LFS, check out the files and compare the
-  directory instead.
-- A directory fails if it contains a symlink that is broken or points outside
-  it, or a special file such as a socket.
+- go-surface checks only the source API for the modules, packages, platforms
+  and build tags you select. It doesn't check behavior, performance,
+  serialization or binary compatibility. The [compatibility exceptions](docs/compatibility.md#exceptions)
+  include treating an added struct field as compatible.
+- Git comparisons don't support partial clones, submodules, `.go` files
+  in Git LFS, broken symlinks, symlinks outside the tree or file names
+  invalid on your OS. These limits apply even outside your `--package` or
+  `--file` selection. For submodules or Git LFS, check out the files and
+  compare the directory instead.
+- Directory comparisons reject broken symlinks, symlinks pointing outside
+  the directory and special files such as sockets.
 
 ## Contributing
 
