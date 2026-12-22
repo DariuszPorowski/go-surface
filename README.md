@@ -39,11 +39,12 @@ go install github.com/dariuszporowski/go-surface/cmd/gsfc@latest
 ```
 
 > [!IMPORTANT]
-> The default check in [v0.2.0](https://github.com/dariuszporowski/go-surface/tree/v0.2.0)
-> can pass even when the old module is missing or a change to a generic
-> type or function breaks callers. For both fixes, run `go install ./cmd/gsfc`
-> from a go-surface checkout on `main`. Keep building the projects that
-> depend on your module.
+> The default check in [v0.3.0](https://github.com/dariuszporowski/go-surface/tree/v0.3.0)
+> and earlier can pass even when an interface loses methods because it stops
+> embedding another one, or a field changes from a generic type to a basic
+> type such as `int`. `--compare-imports` fails for most modules. For the
+> fixes, run `go install ./cmd/gsfc` from a go-surface checkout on `main`.
+> Keep building the projects that depend on your module.
 
 If your shell can't find `gsfc`, add Go's binary directory to `PATH`.
 That's `GOBIN` if set, otherwise the `bin` directory under `go env GOPATH`.
@@ -505,8 +506,9 @@ os.Exit(result.ExitCode()) // 0, 1 or 2, as for gsfc
   wrap `surface.ErrInvalidRequest`.
 - `Compare` is safe for concurrent use and never modifies the request or
   sources.
-- Analysis runs in the calling process by default. To use a child process
-  with `surface.WithWorker`, call `surface.RunWorker` at the start of `main`:
+- Analysis runs in the calling process by default and can print debugging
+  lines to standard output. To use a child process with `surface.WithWorker`,
+  call `surface.RunWorker` at the start of `main`:
 
   ```go
   func main() {

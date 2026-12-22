@@ -161,8 +161,9 @@ func (c comparison) genericImplementations(names []string, reported []Event) []E
 //   - Otherwise a concrete witness is searched among type arguments inferred
 //     from the method signatures and a small fixed candidate set. A witness
 //     that implemented before and not after is a demonstrated loss. When none
-//     is found and the new symbolic instance still implements, the relation
-//     holds for every instantiation; anything else is reported as unknown.
+//     is found, the relation holds if the signatures allowed no other type
+//     arguments or the new symbolic instance still implements; anything else
+//     is reported as unknown.
 func (c comparison) relation(typeName, interfaceName string, oldConcrete, newConcrete, oldInterface, newInterface relationSide) (Event, bool) {
 	if len(oldConcrete.params) != len(newConcrete.params) || len(oldInterface.params) != len(newInterface.params) {
 		return Event{}, false // Arity changes are reported by the parameter supplement.
@@ -192,7 +193,8 @@ func (c comparison) relation(typeName, interfaceName string, oldConcrete, newCon
 		}
 		return Event{}, false
 	}
-	for oldArgs, newArgs := range c.witnesses(oldConcrete, oldInterface, oldIface, oldBase) {
+	witnesses, exhaustive := c.witnesses(oldConcrete, oldInterface, oldIface, oldBase)
+	for oldArgs, newArgs := range witnesses {
 		concreteCount := len(oldConcrete.params)
 		oldInstance, newInstance := oldConcrete.instantiate(oldArgs[:concreteCount], true), newConcrete.instantiate(newArgs[:concreteCount], true)
 		oldTarget := interfaceOf(oldInterface.instantiate(oldArgs[concreteCount:], true))
@@ -203,6 +205,9 @@ func (c comparison) relation(typeName, interfaceName string, oldConcrete, newCon
 		if event, lost := c.lostAt(base, oldInstance, newInstance, oldTarget, newTarget); lost {
 			return event, true
 		}
+	}
+	if exhaustive {
+		return Event{}, false
 	}
 	// The new symbolic instance implementing the interface proves it for every
 	// instantiation. A pointer-only implementation suffices when no old
@@ -354,8 +359,9 @@ func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
 
 // witnesses yields corresponding old and new type-argument lists (concrete
 // parameters first, then interface parameters) in a deterministic order,
-// bounded by maxWitnessCombinations.
-func (c comparison) witnesses(concrete, iface relationSide, oldIface *types.Interface, oldBase types.Type) func(yield func([]types.Type, []types.Type) bool) {
+// bounded by maxWitnessCombinations. The list is exhaustive if the method
+// signatures determine every argument: no other instance implemented iface.
+func (c comparison) witnesses(concrete, iface relationSide, oldIface *types.Interface, oldBase types.Type) (args func(yield func([]types.Type, []types.Type) bool), exhaustive bool) {
 	params := append(slices.Clone(concrete.params), iface.params...)
 	inferred := map[*types.TypeParam][]types.Type{}
 	methods := methodSetOf(oldBase)
@@ -365,7 +371,13 @@ func (c comparison) witnesses(concrete, iface relationSide, oldIface *types.Inte
 			c.bind(method.Type(), found.Type(), params, inferred)
 		}
 	}
-	return c.combinations(params, inferred)
+	undetermined := slices.ContainsFunc(params, func(param *types.TypeParam) bool {
+		return len(inferred[param]) == 0 || slices.ContainsFunc(inferred[param], func(t types.Type) bool {
+			_, ok := c.counterpart(t)
+			return !ok
+		})
+	})
+	return c.combinations(params, inferred), !undetermined
 }
 
 func (c comparison) combinations(params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) func(yield func([]types.Type, []types.Type) bool) {

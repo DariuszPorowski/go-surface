@@ -85,16 +85,16 @@ go-surface and the JSON Schema reject reports missing a required field:
 | `field.added`, `field.removed`, `member.added`, `member.removed`, `method.added`, `method.value.removed`, `method.pointer.removed` | `member` |
 
 For all other rules, every detail field is optional. These include
-`apidiff.unclassified`, `declaration.added`,
+`apidiff.failed`, `apidiff.unclassified`, `declaration.added`,
 `declaration.removed`, `declaration.kind.changed`,
 `declaration.function-to-variable`, `type.changed`,
 `type.comparability.lost`, `type.comparability.unqualified`,
 `interface.method.added`, `interface.sealed`,
 `interface.implementation.lost`, `interface.implementation.unqualified`,
 `channel.direction.changed`, `channel.direction.widened` and
-`numeric.underlying.widened`. They carry `old`, `new` or `member` only when
-the subject is declared in the compared package. For field and method
-findings, `old` and `new` give the member's type on each side that has it.
+`numeric.underlying.widened`. They carry `old`, `new` or `member` where it
+applies. For field and method findings, `old` and `new` give the member's
+type on each side that has it.
 
 ## Version advice
 

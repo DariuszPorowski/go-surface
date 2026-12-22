@@ -144,9 +144,8 @@ type Details struct {
 
 // RuleDetails lists the typed details each known rule always carries, so
 // consumers never recover them from the reason text. Rules not listed, such as
-// the apidiff.unclassified fallback and rules whose upstream subject may lie in
-// another package, carry optional details. The published schema encodes the
-// same table.
+// the apidiff.unclassified fallback, carry optional details. The published
+// schema encodes the same table.
 var RuleDetails = map[string][]string{
 	"package.added":                      {"new"},
 	"package.removed":                    {"old"},

@@ -15,7 +15,19 @@ type Exposure map[string]map[string]bool
 // exported and embedded fields, exported methods, interface methods, type
 // arguments and constraints. A nil include accepts exported declarations.
 func Expose(roots []*types.Package, include func(types.Object) bool) Exposure {
+	return newExposer().expose(roots, include)
+}
+
+// reachedByApidiff returns the names of the types in pkg that apidiff compares.
+// It doesn't look into types of other packages, even if their type arguments
+// are types of pkg.
+func reachedByApidiff(pkg *types.Package) map[string]bool {
 	e := newExposer()
+	e.only = pkg
+	return e.expose([]*types.Package{pkg}, nil).Held(pkg)
+}
+
+func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool) Exposure {
 	for _, pkg := range roots {
 		if pkg == nil {
 			continue
@@ -44,6 +56,8 @@ type exposer struct {
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
+	// If only is set, types of other packages are not visited.
+	only *types.Package
 }
 
 func newExposer() *exposer {
@@ -91,6 +105,9 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		}
 		e.visitAs(t.Rhs(), self, members)
 	case *types.Named:
+		if e.only != nil && t.Obj().Pkg() != e.only {
+			return
+		}
 		e.record(t.Obj(), self)
 		e.constraints(t.TypeParams())
 		for argument := range t.TypeArgs().Types() {

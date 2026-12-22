@@ -98,9 +98,9 @@ func TestCompare(t *testing.T) {
 }
 
 func TestWorkerReportSurvivesStrayStdout(t *testing.T) {
-	// apidiff prints a debugging line to stdout for these instantiations.
-	old := module(t, "type S[T any] struct{ F T }\n\nvar A S[int]\nvar B S[string]\n")
-	new := module(t, "type S[T any] struct{ F []T }\n\nvar A S[int]\nvar B S[string]\n")
+	// apidiff prints debugging lines to stdout if a type changes in two ways.
+	old := module(t, "type I interface{ M() }\n\ntype T struct{}\n\nfunc (T) M() {}\n")
+	new := module(t, "type I interface{ M() }\n\ntype T int\n")
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

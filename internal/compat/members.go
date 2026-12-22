@@ -1,19 +1,28 @@
 package compat
 
-import "go/types"
+import (
+	"go/types"
+	"reflect"
+	"slices"
+)
 
-// apidiff matches imported types by package and name, so it can miss a
-// change from Box[int] to Box[string]. If ignoring the arguments makes the
-// types match, the arguments explain the difference.
-func (c comparison) changedImportedArgs(a, b types.Type) bool {
+// overlooked reports whether a and b differ only in ways that apidiff doesn't
+// notice. It matches types of other packages by package and name, so Box[int]
+// is Box[string], and an instance of a generic type, such as ID[User], with the
+// basic type it is defined as.
+func (c comparison) overlooked(a, b types.Type) bool {
 	if c.same(a, b) {
 		return false
 	}
-	c.ignoreImportedArgs = true
+	c.likeApidiff = true
 	return c.same(a, b)
 }
 
-func (c comparison) useChanges(old, current types.Object, wholeTypeChanged bool) []Event {
+// missedChanges reports what apidiff misses in the declaration old, or reports
+// for another type, as of x/exp b60be12c2001. For example, it misses methods
+// that an interface loses with an embedded one. If compared is false, apidiff
+// has not compared the fields and methods of old at all.
+func (c comparison) missedChanges(old, current types.Object, compared bool) []Event {
 	var events []Event
 	changed := func(member string, a, b types.Object) {
 		before, after := typeText(a, c.old), typeText(b, c.new)
@@ -29,7 +38,7 @@ func (c comparison) useChanges(old, current types.Object, wholeTypeChanged bool)
 	}
 	a, b := defined(old), defined(current)
 	if a == nil || b == nil {
-		if c.changedImportedArgs(old.Type(), current.Type()) {
+		if c.overlooked(old.Type(), current.Type()) {
 			changed("", old, current)
 		}
 		return events
@@ -37,11 +46,38 @@ func (c comparison) useChanges(old, current types.Object, wholeTypeChanged bool)
 	if a.TypeParams().Len() != b.TypeParams().Len() {
 		return nil
 	}
+	whole := func(rule, reason string) {
+		events = append(events, Event{RuleID: rule, Compatibility: Breaking, Symbol: old.Name(), OldObject: old, NewObject: current,
+			Old: typeText(old, c.old), New: typeText(current, c.new), Reason: reason})
+	}
+	definition := func(t *types.Named, pkg *types.Package) string {
+		return types.TypeString(t.Underlying(), types.RelativeTo(pkg))
+	}
+	// apidiff keeps only one message for a type, so a lost implementation can
+	// replace the ones about its definition.
+	if reflect.TypeOf(a.Underlying()) != reflect.TypeOf(b.Underlying()) {
+		whole("type.changed", "changed from "+definition(a, c.old)+" to "+definition(b, c.new))
+		return events
+	}
+	if a.TypeParams().Len() == 0 {
+		if types.Comparable(a) && !types.Comparable(b) {
+			whole("type.comparability.lost", "old is comparable, new is not")
+		}
+	} else if !old.Exported() {
+		events = append(events, c.comparabilityChange(a.Obj(), b.Obj())...)
+	}
+	removed := func(member types.Object) {
+		event := Event{RuleID: removedRule(member), Compatibility: Breaking, Symbol: old.Name(), Member: member.Name(),
+			OldObject: member, NewObject: current, Old: typeText(member, c.old), Reason: "removed"}
+		// The name can still exist: a method hides a promoted field or makes it
+		// ambiguous, and one with a pointer receiver replaces a value method.
+		if next, _, _ := types.LookupFieldOrMethod(b, true, nil, member.Name()); next != nil {
+			event.NewObject, event.New = next, typeText(next, c.new)
+		}
+		events = append(events, event)
+	}
 	switch a.Underlying().(type) {
 	case *types.Struct:
-		if _, ok := b.Underlying().(*types.Struct); !ok {
-			return nil
-		}
 		for name := range exportedFieldNames(a) {
 			previous, _, _ := types.LookupFieldOrMethod(a, true, nil, name)
 			field, ok := previous.(*types.Var)
@@ -50,53 +86,99 @@ func (c comparison) useChanges(old, current types.Object, wholeTypeChanged bool)
 			}
 			next, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
 			if _, ok := next.(*types.Var); !ok {
-				// A promoted method can hide a field or make its name ambiguous
-				// even if the embedded struct hasn't changed.
-				events = append(events, Event{RuleID: "field.removed", Compatibility: Breaking, Symbol: old.Name(),
-					Member: name, OldObject: field, NewObject: current, Old: typeText(field, c.old), Reason: "removed"})
-			} else if c.changedImportedArgs(field.Type(), next.Type()) {
+				removed(field)
+			} else if c.overlooked(field.Type(), next.Type()) || (!compared && !c.same(field.Type(), next.Type())) {
 				changed(name, field, next)
 			}
 		}
 	case *types.Interface:
 		// The method sets below include embedded interfaces.
 	default:
-		if c.changedImportedArgs(a.Underlying(), b.Underlying()) {
-			before := types.TypeString(a.Underlying(), types.RelativeTo(c.old))
-			after := types.TypeString(b.Underlying(), types.RelativeTo(c.new))
+		if c.overlooked(a.Underlying(), b.Underlying()) || (!compared && !c.same(a.Underlying(), b.Underlying())) {
+			before, after := definition(a, c.old), definition(b, c.new)
 			events = append(events, Event{RuleID: "type.changed", Compatibility: Breaking, Symbol: old.Name(),
 				OldObject: old, NewObject: current, Old: &before, New: &after, Reason: "changed from " + before + " to " + after})
 		}
 	}
 
-	// apidiff can skip methods when the receiver's constraints change.
 	// Check T before *T: moving a method to a pointer receiver removes it
 	// from T's method set but leaves it in *T's.
-	recheck := wholeTypeChanged && a.TypeParams().Len() > 0
 	seen := map[string]bool{}
 	for _, receiver := range []types.Type{a, types.NewPointer(a)} {
 		for method := range types.NewMethodSet(receiver).Methods() {
-			m := method.Obj()
+			m := method.Obj().(*types.Func)
 			if !m.Exported() || seen[m.Name()] {
 				continue
 			}
 			seen[m.Name()] = true
+			// translate can't tie a change to a method that an interface
+			// literal or another package declares to the types that promote it.
+			declaring := receiverName(m)
+			foreign := declaring == nil || declaring.Pkg() != c.old
 			next, _, _ := types.LookupFieldOrMethod(b, receiver != a, nil, m.Name())
-			if _, ok := next.(*types.Func); ok {
-				if (recheck && !c.same(m.Type(), next.Type())) || (!recheck && c.changedImportedArgs(m.Type(), next.Type())) {
-					changed(m.Name(), m, next)
-				}
-			} else if recheck {
-				rule := "method.value.removed"
-				if receiver != a {
-					rule = "method.pointer.removed"
-				}
-				events = append(events, Event{RuleID: rule, Compatibility: Breaking, Symbol: old.Name(), Member: m.Name(),
-					OldObject: m, NewObject: current, Old: typeText(m, c.old), Reason: "removed"})
+			current, ok := next.(*types.Func)
+			if !ok {
+				removed(m)
+				continue
+			}
+			if c.overlooked(m.Type(), current.Type()) || ((!compared || foreign) && !c.same(m.Type(), current.Type())) {
+				changed(m.Name(), m, current)
+			}
+			if before, after := m.Signature().TypeParams(), current.Signature().TypeParams(); before.Len() == after.Len() {
+				constraints, _ := c.parameters(Event{Symbol: old.Name(), Member: m.Name(), OldObject: m, NewObject: current}, before, after)
+				events = append(events, constraints...)
 			}
 		}
 	}
+	return append(events, c.addedMethods(old, a, b, compared)...)
+}
+
+// addedMethods reports the methods that type b has in addition to a's. apidiff
+// reports a promoted one for the type that declares it. If compared is true,
+// it is left to apidiff unless that type didn't change or belongs to another
+// package.
+func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared bool) []Event {
+	rule, class := "method.added", Compatible
+	if iface, ok := a.Underlying().(*types.Interface); ok &&
+		!slices.ContainsFunc(slices.Collect(iface.Methods()), func(m *types.Func) bool { return !m.Exported() }) {
+		rule, class = "interface.method.added", Breaking
+	}
+	hasMethod := func(t types.Type, name string) bool {
+		member, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
+		_, ok := member.(*types.Func)
+		return ok
+	}
+	var events []Event
+	seen := map[string]bool{}
+	for _, receiver := range []types.Type{b, types.NewPointer(b)} {
+		for method := range types.NewMethodSet(receiver).Methods() {
+			m := method.Obj().(*types.Func)
+			if !m.Exported() || seen[m.Name()] || hasMethod(a, m.Name()) {
+				continue
+			}
+			seen[m.Name()] = true
+			if declaring := receiverName(m); compared && declaring != nil && declaring.Pkg() == c.new {
+				if before := c.old.Scope().Lookup(declaring.Name()); before != nil && !hasMethod(before.Type(), m.Name()) {
+					continue
+				}
+			}
+			events = append(events, Event{RuleID: rule, Compatibility: class, Symbol: old.Name(), Member: m.Name(),
+				OldObject: old, NewObject: m, New: typeText(m, c.new), Reason: "added"})
+		}
+	}
 	return events
+}
+
+// receiverName returns the type that declares m, or nil for an interface literal.
+func receiverName(m *types.Func) *types.TypeName {
+	t := types.Unalias(m.Signature().Recv().Type())
+	if pointer, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(pointer.Elem())
+	}
+	if named, ok := t.(*types.Named); ok {
+		return named.Obj()
+	}
+	return nil
 }
 
 // Collect field names and let Go resolve shadowing and ambiguity across

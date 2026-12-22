@@ -362,8 +362,15 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		oldPackage, newPackage := a.Types, b.Types
 		public := map[string]bool{}
 		// If only the new API exposes a type, report changes to that type
-		// only when the caller asks to compare imports.
-		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, nil)
+		// only when the caller asks to compare imports. An unexported type
+		// that the old package lacks can be one with a new name, though.
+		renamed := map[string]bool{}
+		for name, held := range newExposure[newPackage.Path()] {
+			if !token.IsExported(name) && oldPackage.Scope().Lookup(name) == nil {
+				renamed[name] = held
+			}
+		}
+		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, compat.Exposure{newPackage.Path(): renamed})
 		for _, event := range events {
 			public[eventIdentity(event)] = true
 		}

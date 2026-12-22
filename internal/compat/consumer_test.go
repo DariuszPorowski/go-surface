@@ -38,6 +38,11 @@ func (u universe) Import(path string) (*types.Package, error) {
 // separately loaded snapshot would see it.
 func checkSnapshot(t testing.TB, source string, support map[string]string) *types.Package {
 	t.Helper()
+	return checkVersion(t, "go1.26", source, support)
+}
+
+func checkVersion(t testing.TB, language, source string, support map[string]string) *types.Package {
+	t.Helper()
 	snapshot := universe{packages: map[string]*types.Package{}, std: importer.Default()}
 	check := func(path, name, source string) *types.Package {
 		if !strings.HasPrefix(source, "package ") {
@@ -48,7 +53,7 @@ func checkSnapshot(t testing.TB, source string, support map[string]string) *type
 		if err != nil {
 			t.Fatal(err)
 		}
-		config := types.Config{GoVersion: "go1.26", Importer: snapshot}
+		config := types.Config{GoVersion: language, Importer: snapshot}
 		pkg, err := config.Check(path, fset, []*ast.File{file}, nil)
 		if err != nil {
 			t.Fatalf("invalid API fixture: %v\n%s", err, source)
