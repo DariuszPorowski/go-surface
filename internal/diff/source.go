@@ -23,6 +23,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/storage"
+	"github.com/go-git/go-git/v6/storage/filesystem"
 )
 
 type Source struct {
@@ -64,6 +65,21 @@ func openGitRepository(root string) (*git.Repository, error) {
 	return repository, nil
 }
 
+// objectIDs returns the IDs of the objects that start with an abbreviated ID.
+func objectIDs(store storage.Storer, abbreviated string) ([]plumbing.Hash, error) {
+	index, ok := store.(*filesystem.Storage)
+	if !ok {
+		return nil, errors.New("this repository does not support abbreviated commit IDs")
+	}
+	// The indexes look up whole bytes, so check a final odd digit here.
+	prefix, err := hex.DecodeString(abbreviated[:len(abbreviated)&^1])
+	if err != nil {
+		return nil, err
+	}
+	ids, err := index.HashesWithPrefix(prefix)
+	return slices.DeleteFunc(ids, func(id plumbing.Hash) bool { return !strings.HasPrefix(id.String(), strings.ToLower(abbreviated)) }), err
+}
+
 func resolveCommit(ctx context.Context, repository *git.Repository, ref string) (*object.Commit, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -93,26 +109,23 @@ func resolveCommit(ctx context.Context, repository *git.Repository, ref string) 
 	// go-git chooses the first hash/ref match. Our source policy rejects
 	// ambiguous names and abbreviated object IDs instead.
 	hexPrefix := len(base) >= 4 && len(base) <= 64 && strings.Trim(base, "0123456789abcdefABCDEF") == ""
+	var abbreviated []plumbing.Hash
 	if hexPrefix && !plumbing.IsHash(base) {
-		objects, err := repository.Storer.IterEncodedObjects(plumbing.AnyObject)
-		if err != nil {
+		var err error
+		if abbreviated, err = objectIDs(repository.Storer, base); err != nil {
 			return nil, err
 		}
-		err = objects.ForEach(func(o plumbing.EncodedObject) error {
-			if strings.HasPrefix(o.Hash().String(), strings.ToLower(base)) {
-				matches++
-			}
-			return ctx.Err()
-		})
-		if err != nil {
-			return nil, err
-		}
+		matches += len(abbreviated)
 	}
 	if matches > 1 || (matches > 0 && plumbing.IsHash(base)) {
 		return nil, fmt.Errorf("resolve revision %q: ambiguous revision; use a fully qualified ref or commit identity", ref)
 	}
 	if matches == 0 && !plumbing.IsHash(base) {
 		return nil, fmt.Errorf("resolve revision %q: reference or commit not found (required history may need fetch-depth: 0)", ref)
+	}
+	if len(abbreviated) == 1 {
+		// go-git would read every object to expand the ID again.
+		base = abbreviated[0].String()
 	}
 	reader := &git.Repository{Storer: gitReadStorage{repository.Storer, ctx}}
 	id, err := reader.ResolveRevision(plumbing.Revision(base))
