@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/types"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"golang.org/x/exp/apidiff"
@@ -24,6 +25,11 @@ func runApidiff(old, new *types.Package) (changes []apidiff.Change, err error) {
 	if old == new {
 		return nil, nil // Only unsafe is shared; apidiff doesn't support it.
 	}
+	// Windows puts the exception for a nil dereference on the goroutine's
+	// stack. If it doesn't fit, Go ends the process instead of panicking. A
+	// frame this large means a stack of at least 128 KiB, with enough room.
+	var reserve [64 << 10]byte
+	defer runtime.KeepAlive(&reserve)
 	defer func() {
 		if cause := recover(); cause != nil {
 			err = fmt.Errorf("apidiff failed: %v", cause)
