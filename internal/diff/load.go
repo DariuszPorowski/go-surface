@@ -9,12 +9,15 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -201,7 +204,8 @@ func logicalRoot(root, selector string) (string, error) {
 }
 
 // DiscoverModules pairs the modules of the two snapshots. Request.Validate
-// has already checked module selectors and mappings.
+// has already checked module selectors and mappings. A release tag as the old
+// revision gives a module its baseline version unless the mapping has one.
 func DiscoverModules(old, new Snapshot, options LoadOptions) ([]ModuleMapping, error) {
 	mappings := slices.Clone(options.Mapping.Modules)
 	if selectors := slices.Clone(options.Scope.Selectors.Modules); len(selectors) > 0 {
@@ -240,7 +244,27 @@ func DiscoverModules(old, new Snapshot, options LoadOptions) ([]ModuleMapping, e
 			mappings = append(mappings, members[key])
 		}
 	}
+	// In merge-base mode, the baseline can be older than the requested tag.
+	if anchor := old.Input.AnchorID; anchor != nil && *anchor == old.Input.ID {
+		for i := range mappings {
+			if mappings[i].BaselineVersion == nil && mappings[i].Old != "" {
+				mappings[i].BaselineVersion = taggedVersion(old.Input.Requested.Ref, mappings[i].Old)
+			}
+		}
+	}
 	return mappings, nil
+}
+
+// taggedVersion returns the version that a release tag gives the module in
+// directory dir, or nil if ref is not such a tag. The tags of a nested module
+// start with its directory, without a major version suffix such as /v2.
+func taggedVersion(ref, dir string) *string {
+	tagDir, release := path.Split(strings.TrimPrefix(ref, "refs/tags/"))
+	moduleDir, _, _ := module.SplitPathVersion(path.Join("/", dir))
+	if release == "" || semver.Canonical(release) != release || path.Join("/", tagDir) != path.Join("/", moduleDir) {
+		return nil
+	}
+	return &release
 }
 
 // Discover each side independently: one can have a root module while the

@@ -20,7 +20,7 @@ Public changes: 1 breaking, 2 compatible, 0 informational, 0 unknown
 
 Module . (example.com/greet)
   Minimum API bump: major (whole-module)
-  Caveats: api-only-not-behavioral-or-numerical, baseline-version-unverified
+  Caveats: api-only-not-behavioral-or-numerical
 
 example.com/greet
   breaking: Hello: changed from func(string) string to func(string, Options) string [type.changed]
@@ -214,9 +214,9 @@ steps yourself. go-surface never runs `go generate`.
 
 ### Modules and replace directives
 
-Use `--mapping mapping.json` when a module moves or you want version advice
-based on a specific release. A mapping is required for a local `replace`
-path in `go.mod` that points outside the repository:
+Use `--mapping mapping.json` when a module moves or the old revision isn't
+the release tag that version advice should start from. A mapping is required
+for a local `replace` path in `go.mod` that points outside the repository:
 
 ```json
 {
@@ -230,8 +230,10 @@ path in `go.mod` that points outside the repository:
 ```
 
 - `modules` pairs directories relative to each version's root. `key` names
-  the pair in reports. Set `baselineVersion` so the advice accounts for
-  `v0` and prereleases. Don't combine module mappings with `--module`.
+  the pair in reports. Don't combine module mappings with `--module`.
+- `baselineVersion` lets the advice account for `v0` and prereleases. You
+  don't need it if the old revision is a release tag such as `v0.3.0` or,
+  for the module in `tools`, `tools/v0.3.0`.
 - `replacements` maps each `replace` path in the old and new `go.mod` to a
   local directory. Go uses `replace` directives from every workspace member,
   so map all external paths even when checking just one module.

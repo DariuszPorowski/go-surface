@@ -151,7 +151,8 @@ const (
 type VersionAdvice struct {
 	// Basis names the advice convention.
 	Basis string `json:"basis"`
-	// BaselineVersion is the declared released version of the old module.
+	// BaselineVersion is the released version of the old module, from the
+	// mapping or else from a release tag given as the old revision.
 	BaselineVersion *string `json:"baselineVersion"`
 	// Scope tells whether the advice covers the whole module.
 	Scope AdviceScope `json:"scope"`

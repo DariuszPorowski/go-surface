@@ -107,13 +107,15 @@ It's also `unknown` for a `v0` or prerelease baseline, where you decide
 how to version the change.
 
 `versionAdvice` records the `basis` (`api-only-stable-v1-plus`),
-`baselineVersion` from the [mapping file](../README.md#modules-and-replace-directives)
-(or `null`), `scope` (`whole-module` or `selection`) and `caveats`:
+`baselineVersion`, `scope` (`whole-module` or `selection`) and `caveats`.
+The baseline version comes from the [mapping file](../README.md#modules-and-replace-directives)
+or from the old revision if that's a release tag, such as `v1.2.3` for the
+root module or `tools/v1.2.3` for the module in `tools`. Otherwise it's `null`.
 
 | Caveat | Meaning |
 | --- | --- |
 | `api-only-not-behavioral-or-numerical` | Always present: the advice considers only the API. |
-| `baseline-version-unverified` | No baseline version was given, so the advice assumes a stable v1+ release. |
+| `baseline-version-unverified` | The baseline version is unknown, so the advice assumes a stable v1+ release. |
 | `incomplete-analysis` | The analysis is incomplete, so the advice is `unknown`. |
 | `partial-module-coverage` | Only part of the module was selected, so the advice is `unknown`. |
 | `unstable-version-policy-caller-owned` | The baseline is `v0` or a prerelease, so the advice is `unknown`. |

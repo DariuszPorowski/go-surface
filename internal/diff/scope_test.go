@@ -111,6 +111,42 @@ func TestModuleDiscovery(t *testing.T) {
 	}
 }
 
+func TestBaselineVersionFromTag(t *testing.T) {
+	baseline := func(ref, module, id string, mapping Mapping) string {
+		anchor := "commit"
+		old := Snapshot{Input: Input{Kind: "git", Requested: SourceRequest{Ref: ref}, AnchorID: &anchor, ID: id}}
+		options := LoadOptions{Mapping: mapping}
+		if len(mapping.Modules) == 0 {
+			options.Scope.Selectors.Modules = []string{module}
+		}
+		mappings, err := DiscoverModules(old, Snapshot{}, options)
+		if err != nil || len(mappings) != 1 {
+			t.Fatalf("%s: %+v %v", ref, mappings, err)
+		}
+		if mappings[0].BaselineVersion == nil {
+			return ""
+		}
+		return *mappings[0].BaselineVersion
+	}
+	for _, tc := range []struct{ ref, module, want string }{
+		{"v0.3.0", ".", "v0.3.0"}, {"refs/tags/v1.2.3", ".", "v1.2.3"}, {"v2.0.0-rc.1", ".", "v2.0.0-rc.1"},
+		{"tools/v0.4.0", "tools", "v0.4.0"}, {"api/v2.1.0", "api/v2", "v2.1.0"}, {"v2.1.0", "v2", "v2.1.0"},
+		// Branches, moving tags and tags of another module are no baseline.
+		{"main", ".", ""}, {"v1", ".", ""}, {"release/v1.2.3", ".", ""}, {"v1.2.3", "tools", ""}, {"tools/v0.4.0", ".", ""},
+	} {
+		if got := baseline(tc.ref, tc.module, "commit", Mapping{}); got != tc.want {
+			t.Errorf("%s gives module %s the baseline %q, want %q", tc.ref, tc.module, got, tc.want)
+		}
+	}
+	if got := baseline("v1.2.3", ".", "older merge base", Mapping{}); got != "" {
+		t.Errorf("merge base got the version %q of a later tag", got)
+	}
+	mapped := Mapping{Modules: []ModuleMapping{{Key: ".", Old: ".", New: ".", BaselineVersion: new("v1.4.0")}}}
+	if got := baseline("v1.2.3", ".", "commit", mapped); got != "v1.4.0" {
+		t.Errorf("tag replaced the mapped baseline: %q", got)
+	}
+}
+
 // A new module path is a single finding. The module's types stay comparable,
 // so the other changes remain visible.
 func TestModulePathChange(t *testing.T) {
