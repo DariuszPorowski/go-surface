@@ -253,8 +253,12 @@ func TestWorkspaceLoadingAndRequirements(t *testing.T) {
 	if err != nil || module.All["example.com/dep"] == nil {
 		t.Fatalf("workspace dependency: %v", err)
 	}
-	if err := ValidateSelection(module, module, LoadOptions{Scope: Scope{Kind: "package", Selectors: Selectors{Packages: []string{"does-not-exist"}}}}); err == nil {
-		t.Fatal("zero explicit selector accepted")
+	// If no selector matches, nothing is loaded at all.
+	for _, loaded := range []*LoadedModule{module, {}} {
+		err := ValidateSelection(loaded, loaded, LoadOptions{Scope: Scope{Kind: "package", Selectors: Selectors{Packages: []string{"does-not-exist"}}}})
+		if err == nil || !strings.Contains(err.Error(), `"does-not-exist"`) {
+			t.Fatalf("error does not name the unmatched selector: %v", err)
+		}
 	}
 	newRoot := t.TempDir()
 	testutil.Write(t, newRoot, "go.mod", "module example.com/api\n\ngo 1.26.0\nreplace example.com/unused => ./unused\n")

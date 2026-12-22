@@ -723,15 +723,6 @@ func ValidateSelection(old, new *LoadedModule, options LoadOptions) error {
 	if old == nil && new == nil {
 		return errors.New("found no go.mod file on either side")
 	}
-	count := 0
-	for _, module := range []*LoadedModule{old, new} {
-		if module != nil {
-			count += len(module.Packages)
-		}
-	}
-	if count == 0 {
-		return errors.New("found no packages to analyze on either side; main, test-only and internal packages are skipped by default")
-	}
 	if options.Scope.Kind == "package" {
 		for _, selector := range options.Scope.Selectors.Packages {
 			found := false
@@ -744,7 +735,7 @@ func ValidateSelection(old, new *LoadedModule, options LoadOptions) error {
 				}
 			}
 			if !found {
-				return fmt.Errorf("package selector %q matches neither side", selector)
+				return fmt.Errorf("package selector %q matches no package to analyze on either side; main, test-only and internal packages are skipped by default", selector)
 			}
 		}
 	}
@@ -763,6 +754,15 @@ func ValidateSelection(old, new *LoadedModule, options LoadOptions) error {
 				return fmt.Errorf("file selector %q is missing or build-excluded on both sides", selector)
 			}
 		}
+	}
+	count := 0
+	for _, module := range []*LoadedModule{old, new} {
+		if module != nil {
+			count += len(module.Packages)
+		}
+	}
+	if count == 0 {
+		return errors.New("found no packages to analyze on either side; main, test-only and internal packages are skipped by default")
 	}
 	return nil
 }

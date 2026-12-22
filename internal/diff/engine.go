@@ -131,7 +131,12 @@ func Compare(ctx context.Context, request Request, executable string) (*Result, 
 		return nil, errors.Join(ctx.Err(), workerErr, cleanupErr)
 	}
 	if len(output) == 0 {
-		return nil, errors.Join(fmt.Errorf("analysis worker failed without a report: %s", safeDiagnostic(string(stderr))), workerErr, cleanupErr)
+		// The start of a crash dump names the cause; the rest lists goroutines.
+		message, limit := safeDiagnostic(string(stderr)), 2048
+		if len(message) > limit {
+			message = strings.ToValidUTF8(message[:limit], "") + " [truncated]"
+		}
+		return nil, errors.Join(fmt.Errorf("analysis worker failed without a report: %s", message), workerErr, cleanupErr)
 	}
 	var result Result
 	decoder := json.NewDecoder(strings.NewReader(string(output)))
