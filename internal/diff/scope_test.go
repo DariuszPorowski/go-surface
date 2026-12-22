@@ -147,6 +147,25 @@ func TestBaselineVersionFromTag(t *testing.T) {
 	}
 }
 
+func TestNestedModulesDiagnostic(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"", "tools/", "testdata/ignored/", "_ignored/", "vendor/ignored/"} {
+		testutil.Write(t, root, dir+"go.mod", "module example.com/api/"+dir+"m\n\ngo 1.26.0\n")
+	}
+	testutil.Write(t, root, "api.go", "package api\n")
+	result := analyzeFixturePair(t, root, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != NestedModules || !strings.HasSuffix(result.Diagnostics[0].Message, ": tools") ||
+		result.Status != Complete || result.ExitCode() != 0 {
+		t.Fatalf("nested module skipped silently: %+v", result.Diagnostics)
+	}
+	selected := analyzeFixturePair(t, root, root, LoadOptions{Scope: Scope{Kind: "module", Selectors: Selectors{Modules: []string{"."}}}}, false)
+	testutil.Write(t, root, "go.work", "go 1.26.0\nuse .\n")
+	workspace := analyzeFixturePair(t, root, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
+	if len(selected.Diagnostics)+len(workspace.Diagnostics) != 0 {
+		t.Fatalf("deliberate selection questioned: %+v %+v", selected.Diagnostics, workspace.Diagnostics)
+	}
+}
+
 // A new module path is a single finding. The module's types stay comparable,
 // so the other changes remain visible.
 func TestModulePathChange(t *testing.T) {

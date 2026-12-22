@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"go/version"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -265,6 +266,38 @@ func taggedVersion(ref, dir string) *string {
 		return nil
 	}
 	return &release
+}
+
+// NestedModules is the code of the diagnostic about modules that the default
+// selection leaves out. Unlike the others, it does not explain a failure.
+const NestedModules = "selection.nested-modules"
+
+// nestedModules lists the directories of the modules below root, which the
+// default selection leaves out without a go.work file. Like go, it ignores
+// vendor, testdata and names that start with "." or "_".
+func nestedModules(root string) ([]string, error) {
+	if _, err := os.Stat(filepath.Join(root, "go.work")); err == nil {
+		return nil, nil
+	}
+	var nested []string
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || name == root {
+			return err
+		}
+		if entry.IsDir() {
+			if base := entry.Name(); base == "vendor" || base == "testdata" || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if dir := filepath.Dir(name); entry.Name() == "go.mod" && dir != root {
+			relative, err := filepath.Rel(root, dir)
+			nested = append(nested, filepath.ToSlash(relative))
+			return err
+		}
+		return nil
+	})
+	return nested, err
 }
 
 // Discover each side independently: one can have a root module while the

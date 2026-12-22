@@ -218,6 +218,20 @@ func AnalyzeSnapshots(ctx context.Context, old, new Snapshot, request Request) (
 	}
 	result.Scope.Selectors.OldFiles = slices.Clone(request.Load.IsolatedOld)
 	result.Scope.Selectors.NewFiles = slices.Clone(request.Load.IsolatedNew)
+	if request.Load.Scope.Kind == "module" && len(request.Load.Scope.Selectors.Modules)+len(request.Load.Mapping.Modules) == 0 {
+		nested, err := nestedModules(new.Root)
+		if err != nil {
+			return nil, err
+		}
+		if len(nested) > 0 {
+			names := strings.Join(nested[:min(3, len(nested))], ", ")
+			if len(nested) > 3 {
+				names += fmt.Sprintf(" and %d more", len(nested)-3)
+			}
+			result.Diagnostics = append(result.Diagnostics, Diagnostic{Code: NestedModules,
+				Message: safeDiagnostic("Only the root module was checked. Use --module to select nested modules: " + names)})
+		}
+	}
 	var failures []error
 	for _, build := range request.Contexts {
 		for i, mapping := range mappings {

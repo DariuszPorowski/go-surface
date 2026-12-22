@@ -33,7 +33,8 @@ type Result struct {
 	Modules []ModuleResult `json:"modules"`
 	// Changes lists every classified change in a stable order.
 	Changes []Change `json:"changes"`
-	// Diagnostics explains incomplete analysis and operational failures.
+	// Diagnostics explains incomplete analysis and operational failures, and
+	// names modules that the default selection left out.
 	Diagnostics []Diagnostic `json:"diagnostics"`
 	// Summary counts direct and exposed-dependency changes.
 	Summary Counts `json:"summary"`
@@ -246,7 +247,8 @@ type Location struct {
 	Column int    `json:"column"`
 }
 
-// Diagnostic explains incomplete analysis or an operational failure.
+// Diagnostic explains incomplete analysis or an operational failure, or names
+// modules that the default selection left out.
 type Diagnostic struct {
 	// Code is a stable identifier, such as "analysis.unavailable".
 	Code string `json:"code"`

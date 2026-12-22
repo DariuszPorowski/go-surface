@@ -42,7 +42,7 @@ dependencies.
 | `coverage` | Counts each module and build context pair in `requested` and either `analyzed` or `unavailable`. `completeForSelection` means the check covered everything you selected. `wholeModules` means you selected entire modules. |
 | `modules` | For each module: `key`, `oldPath`, `newPath`, `status`, `apiChange`, `minimumApiBump` and `versionAdvice`. |
 | `changes` | The findings, in a stable order. |
-| `diagnostics` | Why the analysis is incomplete or failed: `code`, `message`, and the affected build `context`, if any. |
+| `diagnostics` | Why the analysis is incomplete or failed, or which modules the default selection left out: `code`, `message`, and the affected build `context`, if any. |
 | `summary`, `dependencySummary` | Counts of `breaking`, `compatible`, `informational` and `unknown` findings. |
 
 `coverage.requested` is the number of modules times the number of build
@@ -124,6 +124,7 @@ root module or `tools/v1.2.3` for the module in `tools`. Otherwise it's `null`.
 
 | Code | Meaning |
 | --- | --- |
+| `selection.nested-modules` | There's no `go.work`, so only the root module was checked. The message names nested modules that `--module` can select. The check can still be complete. To check only the root without this notice, use `--module .`. |
 | `analysis.unavailable` | A module could not be analyzed in a build context, for example because of a missing dependency, generated file or C compiler. |
 | `execution.worker` | The analysis process failed after it reported. |
 | `execution.lifecycle` | go-surface could not confirm that analysis processes had stopped, so it kept their temporary files. |

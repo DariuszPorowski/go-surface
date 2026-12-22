@@ -288,11 +288,17 @@ func reportError(result surface.Result, err error) error {
 		lines[0] = "the analysis failed:"
 	}
 	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Code == diff.NestedModules {
+			continue
+		}
 		line := "  " + diagnostic.Code + ": " + diagnostic.Message
 		if diagnostic.Context != nil {
 			line += " [" + *diagnostic.Context + "]"
 		}
 		lines = append(lines, line)
+	}
+	if len(lines) == 1 {
+		return err
 	}
 	return errors.New(strings.Join(lines, "\n"))
 }

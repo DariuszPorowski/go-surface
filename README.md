@@ -155,9 +155,10 @@ check in an environment without networking.
 ### Choose what to analyze
 
 By default, go-surface checks the modules listed in each version's `go.work`.
-If there's no workspace, it checks the root module. `--module path/to/module`
-replaces that selection. List every module you want to check, for example
-`--module . --module tools` for the root and the nested tools module.
+If there's no workspace, it checks the root module and names any nested
+modules it skipped. `--module path/to/module` replaces that selection. List
+every module you want to check, for example `--module . --module tools` for
+the root and the nested tools module.
 
 go-surface skips `main` and test-only packages. Use `--include-internal`
 to check `internal` packages directly. Internal types exposed through the
