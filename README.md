@@ -16,6 +16,8 @@ requires a second argument, so calls like `Hello("Sam")` no longer compile.
 ```console
 $ gsfc v1.2.3
 Status: complete; public API: breaking; scope: module
+Compared: v1.2.3 (3aaf9d894548) with HEAD (c3265d143558)
+Build contexts: linux-amd64-cgofalse
 Public changes: 1 breaking, 2 compatible, 0 informational, 0 unknown
 
 Module . (example.com/greet)
