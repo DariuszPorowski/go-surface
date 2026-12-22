@@ -58,16 +58,21 @@ func prepare(ctx context.Context, request Request) (Request, Snapshot, Snapshot,
 	if err := request.Validate(); err != nil {
 		return request, Snapshot{}, Snapshot{}, nil, err
 	}
-	contexts := slices.Clone(request.Contexts)
-	if len(contexts) == 0 {
-		contexts = []BuildContext{{}}
+	requested := request.Contexts
+	if len(requested) == 0 {
+		requested = []BuildContext{{}}
 	}
-	for i := range contexts {
-		resolved, err := ResolveContext(ctx, contexts[i], request.Policy.Offline)
+	var contexts []BuildContext
+	for _, build := range requested {
+		resolved, err := ResolveContext(ctx, build, request.Policy.Offline)
 		if err != nil {
 			return request, Snapshot{}, Snapshot{}, nil, err
 		}
-		contexts[i] = resolved
+		// Analyze a context once even if it is requested twice, for example by
+		// name and as the default.
+		if !slices.ContainsFunc(contexts, func(c BuildContext) bool { return c.ID == resolved.ID }) {
+			contexts = append(contexts, resolved)
+		}
 	}
 	request.Contexts = contexts
 	old, new, cleanup, err := resolveSources(ctx, request.Old, request.New, request.Mode)

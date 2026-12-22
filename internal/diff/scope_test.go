@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -163,6 +164,19 @@ func TestNestedModulesDiagnostic(t *testing.T) {
 	workspace := analyzeFixturePair(t, root, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
 	if len(selected.Diagnostics)+len(workspace.Diagnostics) != 0 {
 		t.Fatalf("deliberate selection questioned: %+v %+v", selected.Diagnostics, workspace.Diagnostics)
+	}
+}
+
+func TestRepeatedContexts(t *testing.T) {
+	root := t.TempDir()
+	testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+	testutil.Write(t, root, "api.go", "package api\n")
+	source := Source{Kind: "directory", Root: root}
+	result, err := CompareInProcess(t.Context(), Request{Old: source, New: source, Mode: "direct",
+		Load: LoadOptions{Scope: Scope{Kind: "module"}}, Contexts: []BuildContext{{}, {GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}},
+		Policy: Policy{FailOn: "breaking", Offline: true}, Tool: Tool{"test", "fixture", EngineID, PolicyID}})
+	if err != nil || len(result.Contexts) != 1 || result.Status != Complete {
+		t.Fatalf("repeated context: %+v %v", result, err)
 	}
 }
 
