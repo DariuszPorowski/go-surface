@@ -562,7 +562,7 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 // newPackage finds the new-snapshot package corresponding to an old one: the
 // compared package itself, or the import with the same path.
 func (c comparison) newPackage(old *types.Package) *types.Package {
-	if old == c.old || old.Path() == c.new.Path() {
+	if old == c.old || c.modules.samePackage(old.Path(), c.new.Path()) {
 		return c.new
 	}
 	seen := map[*types.Package]bool{}
@@ -572,7 +572,7 @@ func (c comparison) newPackage(old *types.Package) *types.Package {
 			return nil
 		}
 		seen[pkg] = true
-		if pkg.Path() == old.Path() {
+		if c.modules.samePackage(old.Path(), pkg.Path()) {
 			return pkg
 		}
 		for _, imported := range pkg.Imports() {

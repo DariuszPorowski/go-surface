@@ -64,6 +64,9 @@ go-surface matches declarations by name and Go type identity. An unexported
 field or method belongs to the package that declares it. Two packages can
 both declare `seal()` without sharing that method.
 
+If the module path changes, for example to `/v2`, packages match by their
+place in the module. The new path is one finding (`module.path.changed`).
+
 Adding an interface method usually breaks implementations that lack it.
 Like apidiff, go-surface treats the addition as compatible if the interface
 already has an unexported method declared in its own package. Other

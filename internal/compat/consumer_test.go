@@ -143,7 +143,7 @@ func TestCompilerBackedConformance(t *testing.T) {
 			if (fixture.Expected == "none" || fixture.Expected == "compatible") && fixture.Exception == "" && consumerErr != nil {
 				t.Fatalf("positive consumer invalid: %v", consumerErr)
 			}
-			events := Changes(old, new)
+			events := Changes(old, new, Modules{})
 			// An incomplete case is a relation the checker cannot qualify; it
 			// must be reported as unknown, never as clean or compatible.
 			want := fixture.Expected
@@ -156,7 +156,7 @@ func TestCompilerBackedConformance(t *testing.T) {
 			// The selected-root path used for file selections and exposed API
 			// must reach the same classification as the direct path.
 			oldExposure, newExposure := Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil)
-			if selected := ChangesSelected(old, new, oldExposure, newExposure); classification(selected) != want {
+			if selected := ChangesSelected(old, new, oldExposure, newExposure, Modules{}); classification(selected) != want {
 				t.Fatalf("selected path class=%s want=%s events=%+v", classification(selected), want, selected)
 			}
 			if fixture.Rule != "" {

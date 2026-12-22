@@ -12,6 +12,7 @@ import (
 // comparison holds the two package snapshots being compared.
 type comparison struct {
 	old, new *types.Package
+	modules  Modules
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
 }

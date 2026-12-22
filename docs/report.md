@@ -78,7 +78,7 @@ go-surface and the JSON Schema reject reports missing a required field:
 | --- | --- |
 | `package.added`, `module.added` | `new` |
 | `package.removed`, `module.removed` | `old` |
-| `package.name.changed`, `package.path.changed`, `module.path.changed`, `constant.value.changed`, `requirement.*` | `old`, `new` |
+| `package.name.changed`, `module.path.changed`, `constant.value.changed`, `requirement.*` | `old`, `new` |
 | `type.parameter.arity.changed` | `old`, `new` (decimal counts) |
 | `type.parameter.constraint.narrowed`, `type.parameter.constraint.widened` | `typeParameter`, `oldConstraint`, `newConstraint` |
 | `type.constraint.narrowed`, `type.constraint.widened`, `type.constraint.changed` | `oldConstraint`, `newConstraint` |

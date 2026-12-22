@@ -303,26 +303,30 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		moduleChange("module.path.changed", Incompatible, Pointer(old.Path), Pointer(new.Path),
 			fmt.Sprintf("The module path changed from %s to %s.", old.Path, new.Path))
 	}
+	var modules compat.Modules
+	if old != nil && new != nil {
+		modules = compat.Modules{Old: old.Path, New: new.Path}
+	}
 	oldExposure, oldMethods := exposureForSelection(old, options)
 	newExposure, newMethods := exposureForSelection(new, options)
 	for _, relative := range unionKeys(before, after) {
 		a, b := before[relative], after[relative]
 		var oldPackage, newPackage *types.Package
-		path := ""
+		var oldPath, newPath string
 		if a != nil {
-			oldPackage, path = a.Types, a.PkgPath
+			oldPackage, oldPath = a.Types, a.PkgPath
 		}
 		if b != nil {
-			newPackage, path = b.Types, b.PkgPath
+			newPackage, newPath = b.Types, b.PkgPath
 		}
 		var events []compat.Event
 		if options.Scope.Kind == "file" {
-			events = compat.ChangesSelected(oldPackage, newPackage, oldExposure, newExposure)
+			events = compat.ChangesSelected(oldPackage, newPackage, oldExposure, newExposure, modules)
 			events = slices.DeleteFunc(events, func(event compat.Event) bool {
-				return outsideSelection(event, path, oldExposure, newExposure, oldMethods, newMethods)
+				return outsideSelection(event, oldPath, newPath, oldExposure, newExposure, oldMethods, newMethods)
 			})
 		} else {
-			events = compat.Changes(oldPackage, newPackage)
+			events = compat.Changes(oldPackage, newPackage, modules)
 		}
 		changes = append(changes, translateEvents(events, a, b, key, context, Direct, old, new)...)
 	}
@@ -331,7 +335,13 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		oldAll = old.All
 	}
 	if new != nil {
-		newAll = new.All
+		// A new major version can also import the old one. Its own packages
+		// are the ones to compare.
+		for path, pkg := range new.All {
+			if key := modules.OldPath(path); key != path || newAll[key] == nil {
+				newAll[key] = pkg
+			}
+		}
 	}
 	directPaths := map[string]bool{}
 	for _, group := range []map[string]*packages.Package{before, after} {
@@ -344,6 +354,7 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 	if options.Scope.Kind == "file" && old != nil {
 		baseline := PublicExposure(before)
 		for path, names := range newExposure {
+			path = modules.OldPath(path)
 			for name := range names {
 				if held, ok := baseline[path][name]; ok {
 					oldExposure.Add(compat.Exposure{path: {name: held}})
@@ -370,14 +381,14 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 				renamed[name] = held
 			}
 		}
-		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, compat.Exposure{newPackage.Path(): renamed})
+		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, compat.Exposure{newPackage.Path(): renamed}, modules)
 		for _, event := range events {
 			public[eventIdentity(event)] = true
 		}
 		changes = append(changes, translateEvents(events, a, b, key, context, Exposed, old, new)...)
 		if compareImports {
 			var inventory []compat.Event
-			for _, event := range compat.Changes(oldPackage, newPackage) {
+			for _, event := range compat.Changes(oldPackage, newPackage, modules) {
 				if !public[eventIdentity(event)] {
 					inventory = append(inventory, event)
 				}
@@ -472,10 +483,9 @@ func exposureForSelection(module *LoadedModule, options LoadOptions) (compat.Exp
 
 // outsideSelection reports whether event concerns a member of a receiver
 // that neither side exposes beyond its selected methods.
-func outsideSelection(event compat.Event, path string, oldExposure, newExposure compat.Exposure, oldMethods, newMethods receiverMethods) bool {
-	key := [2]string{path, event.Symbol}
-	oldSelected, inOld := oldMethods[key]
-	newSelected, inNew := newMethods[key]
+func outsideSelection(event compat.Event, oldPath, newPath string, oldExposure, newExposure compat.Exposure, oldMethods, newMethods receiverMethods) bool {
+	oldSelected, inOld := oldMethods[[2]string{oldPath, event.Symbol}]
+	newSelected, inNew := newMethods[[2]string{newPath, event.Symbol}]
 	if inOld && (event.RuleID == "declaration.removed" || event.RuleID == "declaration.kind.changed") {
 		return false // Losing the receiver also removes its selected methods.
 	}
@@ -483,10 +493,10 @@ func outsideSelection(event compat.Event, path string, oldExposure, newExposure 
 		return false
 	}
 	// A side that exposes the receiver otherwise exposes all of it.
-	if _, exposed := oldExposure[path][event.Symbol]; !inOld && exposed {
+	if _, exposed := oldExposure[oldPath][event.Symbol]; !inOld && exposed {
 		return false
 	}
-	if _, exposed := newExposure[path][event.Symbol]; !inNew && exposed {
+	if _, exposed := newExposure[newPath][event.Symbol]; !inNew && exposed {
 		return false
 	}
 	return !oldSelected[event.Member] && !newSelected[event.Member]

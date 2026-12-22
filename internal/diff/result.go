@@ -150,7 +150,6 @@ var RuleDetails = map[string][]string{
 	"package.added":                      {"new"},
 	"package.removed":                    {"old"},
 	"package.name.changed":               {"old", "new"},
-	"package.path.changed":               {"old", "new"},
 	"module.added":                       {"new"},
 	"module.removed":                     {"old"},
 	"module.path.changed":                {"old", "new"},

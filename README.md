@@ -238,7 +238,9 @@ path in `go.mod` that points outside the repository:
 - A local `replace` in `go.work` must point inside the source tree. An
   external directory mapping applies to `go.mod`, not `go.work`.
 
-go-surface treats a module path change as breaking. It doesn't infer renames.
+go-surface reports a new module path, such as one that gains `/v2`, as one
+breaking change and compares the packages at the same place in the module.
+It doesn't infer other renames.
 
 </details>
 

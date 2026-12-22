@@ -3,6 +3,7 @@ package diff
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -107,6 +108,61 @@ func TestModuleDiscovery(t *testing.T) {
 	}
 	if mappings, err := DiscoverModules(empty, module, LoadOptions{Scope: Scope{Selectors: Selectors{Modules: []string{"."}}}}); err != nil || len(mappings) != 1 {
 		t.Fatalf("explicit module selection: %+v %v", mappings, err)
+	}
+}
+
+// A new module path is a single finding. The module's types stay comparable,
+// so the other changes remain visible.
+func TestModulePathChange(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	for _, side := range []struct{ root, path, field string }{{oldRoot, "example.com/api", "; Removed int"}, {newRoot, "example.com/api/v2", ""}} {
+		testutil.Write(t, side.root, "go.mod", "module "+side.path+"\n\ngo 1.26.0\n")
+		testutil.Write(t, side.root, "api.go", fmt.Sprintf(`package api
+import (
+	"fmt"
+	"%[1]s/internal/mark"
+	"%[1]s/store"
+)
+type Client struct { Store *store.Store }
+func (Client) Do(store.Option, interface{ mark.Sealed }) fmt.Stringer { return nil }
+`, side.path))
+		testutil.Write(t, side.root, "store/store.go", "package store\ntype Store struct { Path string"+side.field+" }\ntype Option func(*Store)\n")
+		testutil.Write(t, side.root, "internal/mark/mark.go", "package mark\ntype Sealed interface { seal() }\n")
+	}
+	for _, scope := range []Scope{{Kind: "module"}, {Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{"api.go"}}}} {
+		// Comparing imports adds the standard library, including unsafe.
+		result := analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: scope}, true)
+		var rules []string
+		for _, change := range result.Changes {
+			rules = append(rules, change.RuleID)
+		}
+		slices.Sort(rules)
+		if !slices.Equal(rules, []string{"field.removed", "module.path.changed"}) {
+			t.Errorf("%s scope: %+v", scope.Kind, result.Changes)
+		}
+	}
+}
+
+// A new major version can depend on the previous one, for example to share
+// types. The packages of the compared module take precedence.
+func TestModulePathChangeWithOldDependency(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	testutil.Write(t, oldRoot, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+	testutil.Write(t, newRoot, "v1/go.mod", "module example.com/api\n\ngo 1.26.0\n")
+	testutil.Write(t, newRoot, "go.mod", "module example.com/api/v2\n\ngo 1.26.0\nrequire example.com/api v1.0.0\nreplace example.com/api => ./v1\n")
+	for _, side := range []struct{ root, path, field string }{
+		{oldRoot, "example.com/api", "; Removed int"}, {filepath.Join(newRoot, "v1"), "example.com/api", "; Removed int"}, {newRoot, "example.com/api/v2", ""},
+	} {
+		testutil.Write(t, side.root, "api.go", "package api\nimport \""+side.path+"/internal/core\"\nfunc New() core.Core { return core.Core{} }\n")
+		testutil.Write(t, side.root, "internal/core/core.go", "package core\ntype Core struct { ID string"+side.field+" }\n")
+	}
+	testutil.Write(t, newRoot, "v1.go", "package api\nimport v1 \"example.com/api\"\nfunc Old() any { return v1.New() }\n")
+	load := LoadOptions{Scope: Scope{Kind: "module", Selectors: Selectors{Modules: []string{"."}}}}
+	for range 5 {
+		result := analyzeFixturePair(t, oldRoot, newRoot, load, false)
+		if !slices.ContainsFunc(result.Changes, func(c Change) bool { return c.RuleID == "field.removed" && *c.Symbol == "Core" }) {
+			t.Fatalf("compared the dependency instead of the module: %+v", result.Changes)
+		}
 	}
 }
 

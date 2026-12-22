@@ -17,7 +17,7 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 		old, new *types.Package
 		rule     string
 	}{{nil, empty, "package.added"}, {empty, nil, "package.removed"}} {
-		events := Changes(pair.old, pair.new)
+		events := Changes(pair.old, pair.new, Modules{})
 		if len(events) != 1 || events[0].RuleID != pair.rule || events[0].Symbol != "" {
 			t.Fatalf("lifecycle duplicated or missing: %+v", events)
 		}
@@ -27,7 +27,7 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	only := func(pkg *types.Package, name string) Exposure {
 		return Expose([]*types.Package{pkg}, func(object types.Object) bool { return object.Name() == name })
 	}
-	events := ChangesSelected(old, new, only(old, "hidden"), only(new, "hidden"))
+	events := ChangesSelected(old, new, only(old, "hidden"), only(new, "hidden"), Modules{})
 	if classification(events) != "breaking" {
 		t.Fatalf("forced reachable type lost: %+v", events)
 	}
@@ -36,18 +36,18 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			t.Fatal("unselected sibling leaked")
 		}
 	}
-	if events := ChangesSelected(old, old, nil, nil); len(events) != 0 {
+	if events := ChangesSelected(old, old, nil, nil, Modules{}); len(events) != 0 {
 		t.Fatal(events)
 	}
 	moved := checkAPI(t, "const Other=1;func New()hidden{return hidden{}};type hidden struct{X int}")
-	if events := ChangesSelected(old, moved, only(old, "New"), nil); len(events) != 0 {
+	if events := ChangesSelected(old, moved, only(old, "New"), nil, Modules{}); len(events) != 0 {
 		t.Fatal("declaration movement became removal", events)
 	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {
 	old, new := checkAPI(t, "type T int;func(T)M(int){}"), checkAPI(t, "type T int;func(T)M(string){}")
-	events := Changes(old, new)
+	events := Changes(old, new, Modules{})
 	for _, event := range events {
 		if event.Symbol != "T" || event.Member != "M" {
 			t.Fatalf("method lacks owning identity: %+v", event)
@@ -64,7 +64,7 @@ func TestMethodMemberIdentity(t *testing.T) {
 		{"type S struct{}", "type S struct{Y int}", "field.added", "<nil>", "int"},
 		{"type S struct{X int}", "type S struct{}", "field.removed", "int", "<nil>"},
 	} {
-		for _, event := range Changes(checkAPI(t, tc.old), checkAPI(t, tc.new)) {
+		for _, event := range Changes(checkAPI(t, tc.old), checkAPI(t, tc.new), Modules{}) {
 			if event.RuleID == tc.rule && (text(event.Old) != tc.wantOld || text(event.New) != tc.wantNew) {
 				t.Errorf("%s details: old=%s new=%s", tc.rule, text(event.Old), text(event.New))
 			}
@@ -80,7 +80,7 @@ func TestMethodMemberIdentity(t *testing.T) {
 		{"type G[A any] struct{};func(*G[A])M(A){};func New()*G[*int]{return nil}",
 			"type G[A any] struct{};func(*G[A])M(A,bool){};func New()*G[*int]{return nil}", "changed from func(A) to func(A, bool)"},
 	} {
-		if got := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new)); len(got) != 1 || got[0].Member != "M" || got[0].Reason != tc.reason {
+		if got := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new), Modules{}); len(got) != 1 || got[0].Member != "M" || got[0].Reason != tc.reason {
 			t.Fatalf("%q -> %q: got %+v", tc.old, tc.new, got)
 		}
 	}
@@ -158,7 +158,7 @@ func TestFindingSubjects(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			events := Changes(checkSnapshot(t, tc.old, tc.oldSupport), checkSnapshot(t, tc.new, tc.newSupport))
+			events := Changes(checkSnapshot(t, tc.old, tc.oldSupport), checkSnapshot(t, tc.new, tc.newSupport), Modules{})
 			if got, want := summarize(events), strings.Join(tc.want, "\n"); got != want {
 				t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 			}
@@ -184,7 +184,7 @@ func TestGenericMethodConstraints(t *testing.T) {
 		{narrow, wide, "compatible type.parameter.constraint.widened T.M: The permitted type arguments changed."},
 		{wide, narrow, "breaking type.parameter.constraint.narrowed T.M: The permitted type arguments changed."},
 	} {
-		if got := summarize(Changes(tc.old, tc.new)); got != tc.want {
+		if got := summarize(Changes(tc.old, tc.new, Modules{})); got != tc.want {
 			t.Errorf("got:\n%s\nwant:\n%s", got, tc.want)
 		}
 	}
@@ -220,7 +220,7 @@ func TestUpstreamMessageVocabulary(t *testing.T) {
 		{"type C chan int", "type C chan string", "type.changed", "C", ""},
 		{"type S struct{X int}", "type S struct{X string}", "type.changed", "S", "X"},
 	} {
-		events := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new))
+		events := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new), Modules{})
 		found := false
 		for _, event := range events {
 			if event.RuleID == "apidiff.unclassified" {
@@ -291,7 +291,7 @@ func FuzzAPIInvariants(f *testing.F) {
 		if err := checkConsumer(a, consumer); err != nil {
 			t.Fatal(err)
 		}
-		events := Changes(a, b)
+		events := Changes(a, b, Modules{})
 		if breaking {
 			if classification(events) != "breaking" || checkConsumer(b, consumer) == nil {
 				t.Fatalf("false clean: %+v", events)
@@ -299,7 +299,7 @@ func FuzzAPIInvariants(f *testing.F) {
 		} else if len(events) != 0 || checkConsumer(b, consumer) != nil {
 			t.Fatalf("equivalent valid API changed: %+v", events)
 		}
-		if events := Changes(a, a); len(events) != 0 {
+		if events := Changes(a, a, Modules{}); len(events) != 0 {
 			t.Fatal("identity changed", events)
 		}
 	})
@@ -316,7 +316,7 @@ func BenchmarkCompatibility(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				if len(Changes(old, new)) != 0 {
+				if len(Changes(old, new, Modules{})) != 0 {
 					b.Fatal("identity mismatch")
 				}
 			}

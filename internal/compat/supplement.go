@@ -98,9 +98,9 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 	implementers := slices.Sorted(maps.Keys(held))
 	added = append(added, c.implementations(implementers)...)
 	added = append(added, c.genericImplementations(implementers, reported)...)
-	// If the constraints of a generic type reject more types, apidiff also
-	// reports every use of that type.
-	reportsUses := slices.ContainsFunc(added, func(event Event) bool {
+	// If a module has a new path, or the constraints of a generic type reject
+	// more types, apidiff also reports every use of those types.
+	reportsUses := c.modules.Old != c.modules.New || slices.ContainsFunc(added, func(event Event) bool {
 		return event.RuleID == "type.parameter.constraint.narrowed"
 	})
 	superseded := func(event Event) bool {
@@ -492,7 +492,7 @@ func (c comparison) samePackage(a, b *types.Package) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.Path() == b.Path() || (a == c.old && b == c.new)
+	return c.modules.samePackage(a.Path(), b.Path()) || (a == c.old && b == c.new)
 }
 
 func (c comparison) sameList(a, b *types.TypeList) bool {
