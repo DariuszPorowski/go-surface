@@ -2,7 +2,9 @@ package compat
 
 import (
 	"fmt"
+	"go/build"
 	"go/types"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,7 +17,7 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 		old, new *types.Package
 		rule     string
 	}{{nil, empty, "package.added"}, {empty, nil, "package.removed"}} {
-		events := Changes(pair.old, pair.new)
+		events := Changes(pair.old, pair.new, Modules{})
 		if len(events) != 1 || events[0].RuleID != pair.rule || events[0].Symbol != "" {
 			t.Fatalf("lifecycle duplicated or missing: %+v", events)
 		}
@@ -25,7 +27,7 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	only := func(pkg *types.Package, name string) Exposure {
 		return Expose([]*types.Package{pkg}, func(object types.Object) bool { return object.Name() == name })
 	}
-	events := ChangesSelected(old, new, only(old, "hidden"), only(new, "hidden"))
+	events := ChangesSelected(old, new, only(old, "hidden"), only(new, "hidden"), Modules{})
 	if classification(events) != "breaking" {
 		t.Fatalf("forced reachable type lost: %+v", events)
 	}
@@ -34,18 +36,18 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			t.Fatal("unselected sibling leaked")
 		}
 	}
-	if events := ChangesSelected(old, old, nil, nil); len(events) != 0 {
+	if events := ChangesSelected(old, old, nil, nil, Modules{}); len(events) != 0 {
 		t.Fatal(events)
 	}
 	moved := checkAPI(t, "const Other=1;func New()hidden{return hidden{}};type hidden struct{X int}")
-	if events := ChangesSelected(old, moved, only(old, "New"), nil); len(events) != 0 {
+	if events := ChangesSelected(old, moved, only(old, "New"), nil, Modules{}); len(events) != 0 {
 		t.Fatal("declaration movement became removal", events)
 	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {
 	old, new := checkAPI(t, "type T int;func(T)M(int){}"), checkAPI(t, "type T int;func(T)M(string){}")
-	events := Changes(old, new)
+	events := Changes(old, new, Modules{})
 	for _, event := range events {
 		if event.Symbol != "T" || event.Member != "M" {
 			t.Fatalf("method lacks owning identity: %+v", event)
@@ -62,7 +64,7 @@ func TestMethodMemberIdentity(t *testing.T) {
 		{"type S struct{}", "type S struct{Y int}", "field.added", "<nil>", "int"},
 		{"type S struct{X int}", "type S struct{}", "field.removed", "int", "<nil>"},
 	} {
-		for _, event := range Changes(checkAPI(t, tc.old), checkAPI(t, tc.new)) {
+		for _, event := range Changes(checkAPI(t, tc.old), checkAPI(t, tc.new), Modules{}) {
 			if event.RuleID == tc.rule && (text(event.Old) != tc.wantOld || text(event.New) != tc.wantNew) {
 				t.Errorf("%s details: old=%s new=%s", tc.rule, text(event.Old), text(event.New))
 			}
@@ -78,8 +80,129 @@ func TestMethodMemberIdentity(t *testing.T) {
 		{"type G[A any] struct{};func(*G[A])M(A){};func New()*G[*int]{return nil}",
 			"type G[A any] struct{};func(*G[A])M(A,bool){};func New()*G[*int]{return nil}", "changed from func(A) to func(A, bool)"},
 	} {
-		if got := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new)); len(got) != 1 || got[0].Member != "M" || got[0].Reason != tc.reason {
+		if got := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new), Modules{}); len(got) != 1 || got[0].Member != "M" || got[0].Reason != tc.reason {
 			t.Fatalf("%q -> %q: got %+v", tc.old, tc.new, got)
+		}
+	}
+}
+
+func summarize(events []Event) string {
+	lines := make([]string, len(events))
+	for i, event := range events {
+		subject := event.Symbol
+		if event.Member != "" {
+			subject += "." + event.Member
+		}
+		lines[i] = fmt.Sprintf("%s %s %s: %s", event.Compatibility, event.RuleID, subject, event.Reason)
+	}
+	slices.Sort(lines)
+	return strings.Join(lines, "\n")
+}
+
+// Every change is reported, once, for the type that a reader has to look at.
+func TestFindingSubjects(t *testing.T) {
+	for name, tc := range map[string]struct {
+		old, new               string
+		oldSupport, newSupport map[string]string
+		want                   []string
+	}{
+		"type change keeps lost implementations": {
+			old:  "type A interface{M()};type B interface{M();N()};type T struct{};func(T)M(){};func(T)N(){}",
+			new:  "type A interface{M()};type B interface{M();N()};type T int",
+			want: []string{"breaking interface.implementation.lost T.A: no longer implements A", "breaking interface.implementation.lost T.B: no longer implements B", "breaking type.changed T: changed from struct{} to int"},
+		},
+		"method added to an embedded type": {
+			old:  "type base int;type A struct{base};type B struct{*base}",
+			new:  "type base int;func(base)M(){};type A struct{base};type B struct{*base}",
+			want: []string{"compatible method.added base.M: added"},
+		},
+		"method changed on an embedded generic type": {
+			old:  "type G[T any] int;func(G[T])M(T){};type A struct{G[int]}",
+			new:  "type G[T any] int;func(G[T])M([]T){};type A struct{G[int]}",
+			want: []string{"breaking type.changed G.M: changed from func(T) to func([]T)"},
+		},
+		"method added to an embedded interface": {
+			old:  "type R interface{Read()};type S struct{R};type RC interface{R;Close()}",
+			new:  "type R interface{Read();Peek()};type S struct{R};type RC interface{R;Close()}",
+			want: []string{"breaking interface.method.added R.Peek: added"},
+		},
+		"use of a type whose constraint narrowed": {
+			old:  "type S[T any] struct{};var V S[int]",
+			new:  "type S[T comparable] struct{};var V S[int]",
+			want: []string{"breaking type.parameter.constraint.narrowed S: The permitted type arguments changed."},
+		},
+		"new interface embedded": {
+			old:  "type I interface{M()}",
+			new:  "type C interface{Close()};type I interface{C;M()}",
+			want: []string{"breaking interface.method.added I.Close: added", "compatible declaration.added C: added"},
+		},
+		"method added in another package": {
+			old: `import "example.com/api/box";type T struct{box.B}`, oldSupport: map[string]string{"box": "type B int"},
+			new: `import "example.com/api/box";type T struct{box.B}`, newSupport: map[string]string{"box": "type B int;func(B)M(){}"},
+			want: []string{"compatible method.added T.M: added"},
+		},
+		"method added to a renamed unexported type": {
+			old:  "type t struct{};func F()t{return t{}}",
+			new:  "type u struct{};func(u)M(){};func F()u{return u{}}",
+			want: []string{"compatible method.added u.M: added"},
+		},
+		"promoted method hidden from values": {
+			old:  "type A struct{};func(*A)M(){};type T struct{*A}",
+			new:  "type A struct{};func(*A)M(){};type T struct{*A};func(*T)M(){}",
+			want: []string{"breaking method.value.removed T.M: removed"},
+		},
+		"another method promoted": {
+			old:  "type A struct{};func(A)M(int){};type B struct{A};type C struct{};type T struct{B;C}",
+			new:  "type A struct{};func(A)M(int){};type B struct{A};type C struct{};func(C)M(){};type T struct{B;C}",
+			want: []string{"breaking type.changed T.M: changed from func(int) to func()", "compatible method.added C.M: added"},
+		},
+		"use of an unexported type whose constraint narrowed": {
+			old: "type s[T any] struct{};var V s[int]",
+			new: "type s[T comparable] struct{};var V s[int]",
+		},
+		"field added to a type behind an alias": {
+			old:  "type T struct{}",
+			new:  "type t struct{F int};type T=t",
+			want: []string{"compatible field.added T.F: added"},
+		},
+		"alias of another type": {
+			old:  "type A int;type B int;type T=A;func F(T){}",
+			new:  "type A int;type B int;type T=B;func F(T){}",
+			want: []string{"breaking type.changed F: changed from func(T) to func(T), which now names a different type", "breaking type.changed T: changed from A to B"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			events := Changes(checkSnapshot(t, tc.old, tc.oldSupport), checkSnapshot(t, tc.new, tc.newSupport), Modules{})
+			if got, want := summarize(events), strings.Join(tc.want, "\n"); got != want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+			}
+			for _, event := range events {
+				if event.RuleID == "method.added" && (event.New == nil || *event.New != "func()") {
+					t.Fatalf("missing type of the added method: %+v", event)
+				}
+			}
+		})
+	}
+}
+
+func TestGenericMethods(t *testing.T) {
+	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
+		t.Skip("methods can have type parameters since Go 1.27")
+	}
+	const narrow, wide = "type T struct{};func(T)M[P int|string](P){}", "type T struct{};func(T)M[P int|string|bool](P){}"
+	for _, tc := range []struct{ old, new, want string }{
+		{narrow, wide, "compatible type.parameter.constraint.widened T.M: The permitted type arguments changed."},
+		{wide, narrow, "breaking type.parameter.constraint.narrowed T.M: The permitted type arguments changed."},
+		{"type T struct{};func(T)M[P any](){}", "type T struct{};func(T)M[P,Q any](){}", "breaking type.parameter.arity.changed T.M: The number of type parameters changed."},
+		// Both the receiver and the method have a type parameter with index 0.
+		{"type G[R any] struct{};func(G[R])M[P comparable](R,P){}", "type G[R any] struct{};func(G[R])M[P any](P,R){}",
+			"breaking type.changed G.M: changed from func[P comparable](R, P) to func[P any](P, R)\ncompatible type.parameter.constraint.widened G.M: The permitted type arguments changed."},
+		{"type G[R any] struct{};func(G[R])M[P any,Q ~[]R](Q){}", "type G[R any] struct{};func(G[R])M[P any,Q ~[]P](Q){}",
+			"breaking type.parameter.constraint.narrowed G.M: The permitted type arguments changed."},
+	} {
+		old, new := checkVersion(t, "go1.27", tc.old, nil), checkVersion(t, "go1.27", tc.new, nil)
+		if got := summarize(Changes(old, new, Modules{})); got != tc.want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, tc.want)
 		}
 	}
 }
@@ -114,7 +237,7 @@ func TestUpstreamMessageVocabulary(t *testing.T) {
 		{"type C chan int", "type C chan string", "type.changed", "C", ""},
 		{"type S struct{X int}", "type S struct{X string}", "type.changed", "S", "X"},
 	} {
-		events := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new))
+		events := Changes(checkAPI(t, tc.old), checkAPI(t, tc.new), Modules{})
 		found := false
 		for _, event := range events {
 			if event.RuleID == "apidiff.unclassified" {
@@ -185,7 +308,7 @@ func FuzzAPIInvariants(f *testing.F) {
 		if err := checkConsumer(a, consumer); err != nil {
 			t.Fatal(err)
 		}
-		events := Changes(a, b)
+		events := Changes(a, b, Modules{})
 		if breaking {
 			if classification(events) != "breaking" || checkConsumer(b, consumer) == nil {
 				t.Fatalf("false clean: %+v", events)
@@ -193,7 +316,7 @@ func FuzzAPIInvariants(f *testing.F) {
 		} else if len(events) != 0 || checkConsumer(b, consumer) != nil {
 			t.Fatalf("equivalent valid API changed: %+v", events)
 		}
-		if events := Changes(a, a); len(events) != 0 {
+		if events := Changes(a, a, Modules{}); len(events) != 0 {
 			t.Fatal("identity changed", events)
 		}
 	})
@@ -210,7 +333,7 @@ func BenchmarkCompatibility(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				if len(Changes(old, new)) != 0 {
+				if len(Changes(old, new, Modules{})) != 0 {
 					b.Fatal("identity mismatch")
 				}
 			}

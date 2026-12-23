@@ -197,21 +197,37 @@ func TestDependencyInventoryExcludesCommands(t *testing.T) {
 	}
 }
 
+func TestReplacedDependencyType(t *testing.T) {
+	for name, unused := range map[string]string{"new": "", "existing": "type source interface{ Read() }\n"} {
+		roots := make([]string, 2)
+		for i, source := range []string{"type reader interface{ Read() }\nfunc (Client) Use(reader) {}\n" + unused, "type source interface{ Read(); Close() }\nfunc (Client) Use(source) {}\n"} {
+			roots[i] = t.TempDir()
+			testutil.Write(t, roots[i], "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+			testutil.Write(t, roots[i], "api.go", "package api\nimport \"example.com/api/internal/dep\"\nfunc New() dep.Client { return dep.Client{} }\n")
+			testutil.Write(t, roots[i], "internal/dep/dep.go", "package dep\ntype Client struct{}\n"+source)
+		}
+		result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, false)
+		if len(result.Changes) != 1 || result.Changes[0].RuleID != "interface.method.added" || result.APIChange != Breaking {
+			t.Errorf("%s interface with another method: %+v", name, result.Changes)
+		}
+	}
+}
+
 func TestDependencyFirstExposed(t *testing.T) {
 	old, current := t.TempDir(), t.TempDir()
 	for _, root := range []string{old, current} {
 		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
 		testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/box\"\nfunc Keep(){ _ = box.T{} }\n")
 	}
-	testutil.Write(t, old, "internal/box/box.go", "package box\ntype T struct{}\nfunc(T) Close(){}\n")
-	testutil.Write(t, current, "internal/box/box.go", "package box\ntype T struct{}\n")
+	testutil.Write(t, old, "internal/box/box.go", "package box\ntype T struct{}\nfunc(T) Close(){}\ntype reader interface{ Read() }\nfunc(T) Use(reader){}\n")
+	testutil.Write(t, current, "internal/box/box.go", "package box\ntype T struct{}\ntype source interface{ Read(); Seek() }\nfunc(T) Use(source){}\n")
 	testutil.Write(t, current, "new.go", "package api\nimport \"example.com/api/internal/box\"\nfunc Added() box.T { return box.T{} }\n")
 	for _, inventory := range []bool{false, true} {
 		r := analyzeFixturePair(t, old, current, LoadOptions{Scope: Scope{Kind: "module"}}, inventory)
 		if r.APIChange != Additive || r.Modules[0].MinimumAPIBump != "minor" || r.Summary != (Counts{Compatible: 1}) {
 			t.Fatalf("previously private dependency counted as public: %+v", r.Changes)
 		}
-		if (r.DependencySummary.Breaking == 1) != inventory || (r.ExitCode() == 1) != inventory {
+		if (r.DependencySummary.Breaking == 2) != inventory || (r.ExitCode() == 1) != inventory {
 			t.Fatalf("inventory=%t: %+v", inventory, r)
 		}
 	}

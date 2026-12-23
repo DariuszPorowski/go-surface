@@ -38,6 +38,11 @@ func (u universe) Import(path string) (*types.Package, error) {
 // separately loaded snapshot would see it.
 func checkSnapshot(t testing.TB, source string, support map[string]string) *types.Package {
 	t.Helper()
+	return checkVersion(t, "go1.26", source, support)
+}
+
+func checkVersion(t testing.TB, language, source string, support map[string]string) *types.Package {
+	t.Helper()
 	snapshot := universe{packages: map[string]*types.Package{}, std: importer.Default()}
 	check := func(path, name, source string) *types.Package {
 		if !strings.HasPrefix(source, "package ") {
@@ -48,7 +53,7 @@ func checkSnapshot(t testing.TB, source string, support map[string]string) *type
 		if err != nil {
 			t.Fatal(err)
 		}
-		config := types.Config{GoVersion: "go1.26", Importer: snapshot}
+		config := types.Config{GoVersion: language, Importer: snapshot}
 		pkg, err := config.Check(path, fset, []*ast.File{file}, nil)
 		if err != nil {
 			t.Fatalf("invalid API fixture: %v\n%s", err, source)
@@ -138,7 +143,7 @@ func TestCompilerBackedConformance(t *testing.T) {
 			if (fixture.Expected == "none" || fixture.Expected == "compatible") && fixture.Exception == "" && consumerErr != nil {
 				t.Fatalf("positive consumer invalid: %v", consumerErr)
 			}
-			events := Changes(old, new)
+			events := Changes(old, new, Modules{})
 			// An incomplete case is a relation the checker cannot qualify; it
 			// must be reported as unknown, never as clean or compatible.
 			want := fixture.Expected
@@ -151,7 +156,7 @@ func TestCompilerBackedConformance(t *testing.T) {
 			// The selected-root path used for file selections and exposed API
 			// must reach the same classification as the direct path.
 			oldExposure, newExposure := Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil)
-			if selected := ChangesSelected(old, new, oldExposure, newExposure); classification(selected) != want {
+			if selected := ChangesSelected(old, new, oldExposure, newExposure, Modules{}); classification(selected) != want {
 				t.Fatalf("selected path class=%s want=%s events=%+v", classification(selected), want, selected)
 			}
 			if fixture.Rule != "" {

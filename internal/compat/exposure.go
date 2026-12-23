@@ -5,8 +5,10 @@ import "go/types"
 // Exposure records, by package path, the names of the package-level objects
 // that a selection of declarations exposes to clients, and whether clients can
 // hold values of each. An unexported type exposed only through an unexported
-// embedded field, an unexported interface method or a constraint offers
-// clients its promoted fields and methods, not values of its own.
+// embedded field, an embedded interface, an unexported interface method or a
+// constraint offers clients its promoted fields and methods, not values of its
+// own. If the embedding type has no name, it counts as held, because changes
+// can only be reported for the embedded one.
 type Exposure map[string]map[string]bool
 
 // Expose returns what the package-level declarations of roots accepted by
@@ -15,7 +17,19 @@ type Exposure map[string]map[string]bool
 // exported and embedded fields, exported methods, interface methods, type
 // arguments and constraints. A nil include accepts exported declarations.
 func Expose(roots []*types.Package, include func(types.Object) bool) Exposure {
+	return newExposer().expose(roots, include)
+}
+
+// reachedByApidiff returns the names of the types in pkg that apidiff compares.
+// It doesn't look into types of other packages, even if their type arguments
+// are types of pkg.
+func reachedByApidiff(pkg *types.Package) map[string]bool {
 	e := newExposer()
+	e.only = pkg
+	return e.expose([]*types.Package{pkg}, nil).Held(pkg)
+}
+
+func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool) Exposure {
 	for _, pkg := range roots {
 		if pkg == nil {
 			continue
@@ -41,9 +55,13 @@ func ExposeMethod(method *types.Func) Exposure {
 
 type exposer struct {
 	exposure Exposure
+	// unnamed holds the interfaces without a name whose values clients can hold.
+	unnamed []*types.Interface
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
+	// If only is set, types of other packages are not visited.
+	only *types.Package
 }
 
 func newExposer() *exposer {
@@ -86,17 +104,23 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Alias:
 		e.record(t.Obj(), self)
 		e.constraints(t.TypeParams())
-		for argument := range t.TypeArgs().Types() {
-			e.visit(argument, members)
+		// apidiff only looks at the type that the alias stands for.
+		if e.only == nil {
+			for argument := range t.TypeArgs().Types() {
+				e.visit(argument, members)
+			}
 		}
-		e.visitAs(t.Rhs(), self, members)
+		e.visitDefinition(t.Rhs(), self, members)
 	case *types.Named:
+		if e.only != nil && t.Obj().Pkg() != e.only {
+			return
+		}
 		e.record(t.Obj(), self)
 		e.constraints(t.TypeParams())
 		for argument := range t.TypeArgs().Types() {
 			e.visit(argument, members)
 		}
-		e.visit(t.Underlying(), members)
+		e.visitDefinition(t.Underlying(), members, members)
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
 				if method.Obj().Exported() {
@@ -131,17 +155,21 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			} else if field.Embedded() {
 				// Clients cannot select an unexported embedded field,
 				// only the fields and methods it promotes.
-				e.visitAs(field.Type(), false, members)
+				e.visitAs(field.Type(), self, members)
 			}
 		}
 	case *types.Interface:
+		if self {
+			e.unnamed = append(e.unnamed, t)
+		}
 		t.Complete()
 		for method := range t.Methods() {
 			// Clients cannot call an unexported method.
 			e.visit(method.Type(), members && method.Exported())
 		}
 		for etyp := range t.EmbeddedTypes() {
-			e.visit(etyp, members)
+			named, ok := etyp.(*types.Named)
+			e.visitAs(etyp, self || (members && (!ok || named.Obj().Exported())), members)
 		}
 	case *types.TypeParam:
 		e.visit(t.Constraint(), false)
@@ -150,6 +178,16 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			e.visit(term.Type(), members)
 		}
 	}
+}
+
+// visitDefinition visits what a type name or alias stands for. Clients can hold
+// a struct or interface only under that name.
+func (e *exposer) visitDefinition(t types.Type, self, members bool) {
+	switch t.(type) {
+	case *types.Struct, *types.Interface:
+		self = false
+	}
+	e.visitAs(t, self, members)
 }
 
 // Names returns the names exposed in pkg; a nil pkg exposes nothing.

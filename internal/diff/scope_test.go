@@ -3,8 +3,10 @@ package diff
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -110,6 +112,153 @@ func TestModuleDiscovery(t *testing.T) {
 	}
 }
 
+func TestBaselineVersionFromTag(t *testing.T) {
+	baseline := func(tag, dir, path string, mapping Mapping) string {
+		old := Snapshot{Root: t.TempDir(), Tag: tag}
+		testutil.Write(t, old.Root, dir+"/go.mod", "module example.com/api"+path+"\n")
+		options := LoadOptions{Mapping: mapping}
+		if len(mapping.Modules) == 0 {
+			options.Scope.Selectors.Modules = []string{dir}
+		}
+		mappings, err := DiscoverModules(old, Snapshot{}, options)
+		if err != nil || len(mappings) != 1 {
+			t.Fatalf("%s: %+v %v", tag, mappings, err)
+		}
+		if mappings[0].BaselineVersion == nil {
+			return ""
+		}
+		return *mappings[0].BaselineVersion
+	}
+	for _, tc := range []struct{ tag, dir, path, want string }{
+		{"v0.3.0", ".", "", "v0.3.0"}, {"v2.0.0-rc.1", ".", "/v2", "v2.0.0-rc.1"}, {"v2.1.0", "v2", "/v2", "v2.1.0"},
+		{"tools/v0.4.0", "tools", "/tools", "v0.4.0"}, {"tools/v2.1.0", "tools/v2", "/tools/v2", "v2.1.0"},
+		// Moving tags and tags of another module are no baseline.
+		{"", ".", "", ""}, {"v1", ".", "", ""}, {"release/v1.2.3", ".", "", ""}, {"v1.2.3", "tools", "/tools", ""},
+		{"tools/v0.4.0", ".", "", ""}, {"v1.5.0", "v2", "/v2", ""}, {"v2.0.0", ".", "", ""},
+	} {
+		if got := baseline(tc.tag, tc.dir, tc.path, Mapping{}); got != tc.want {
+			t.Errorf("%s gives module %s in %s the baseline %q, want %q", tc.tag, tc.path, tc.dir, got, tc.want)
+		}
+	}
+	mapped := Mapping{Modules: []ModuleMapping{{Key: ".", Old: ".", New: ".", BaselineVersion: new("v1.4.0")}}}
+	if got := baseline("v1.2.3", ".", "", mapped); got != "v1.4.0" {
+		t.Errorf("tag replaced the mapped baseline: %q", got)
+	}
+}
+
+func TestNestedModulesDiagnostic(t *testing.T) {
+	old, root := t.TempDir(), t.TempDir()
+	for _, dir := range []string{"", "tools/", "testdata/ignored/", "_ignored/", "vendor/ignored/"} {
+		testutil.Write(t, root, dir+"go.mod", "module example.com/api/"+dir+"m\n\ngo 1.26.0\n")
+	}
+	testutil.Write(t, root, "api.go", "package api\n")
+	for _, dir := range []string{"", "tools/", "legacy/"} {
+		testutil.Write(t, old, dir+"go.mod", "module example.com/api/"+dir+"m\n\ngo 1.26.0\n")
+	}
+	testutil.Write(t, old, "api.go", "package api\n")
+	result := analyzeFixturePair(t, old, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != NestedModules || !strings.HasSuffix(result.Diagnostics[0].Message, ": legacy, tools") ||
+		result.Status != Complete || result.ExitCode() != 0 {
+		t.Fatalf("nested module skipped silently: %+v", result.Diagnostics)
+	}
+	selected := analyzeFixturePair(t, root, root, LoadOptions{Scope: Scope{Kind: "module", Selectors: Selectors{Modules: []string{"."}}}}, false)
+	testutil.Write(t, root, "go.work", "go 1.26.0\nuse .\n")
+	workspace := analyzeFixturePair(t, root, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
+	if len(selected.Diagnostics)+len(workspace.Diagnostics) != 0 {
+		t.Fatalf("deliberate selection questioned: %+v %+v", selected.Diagnostics, workspace.Diagnostics)
+	}
+	// The old side still leaves out a module that the new workspace selects.
+	testutil.Write(t, root, "go.work", "go 1.26.0\nuse (\n .\n ./tools\n)\n")
+	testutil.Write(t, root, "tools/tools.go", "package tools\n")
+	mixed := analyzeFixturePair(t, old, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
+	if len(mixed.Diagnostics) != 1 || !strings.HasSuffix(mixed.Diagnostics[0].Message, ": legacy, tools") {
+		t.Fatalf("module skipped on one side: %+v", mixed.Diagnostics)
+	}
+}
+
+func TestRepeatedContexts(t *testing.T) {
+	root := t.TempDir()
+	testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+	testutil.Write(t, root, "api.go", "package api\n")
+	source := Source{Kind: "directory", Root: root}
+	request := Request{Old: source, New: source, Mode: "direct",
+		Load: LoadOptions{Scope: Scope{Kind: "module"}}, Contexts: []BuildContext{{}, {GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}},
+		Policy: Policy{FailOn: "breaking", Offline: true}, Tool: Tool{"test", "fixture", EngineID, PolicyID}}
+	result, err := CompareInProcess(t.Context(), request)
+	if err != nil || len(result.Contexts) != 1 || result.Status != Complete {
+		t.Fatalf("repeated context: %+v %v", result, err)
+	}
+	// These differ, although their IDs don't.
+	request.Contexts = []BuildContext{{Tags: []string{"a+b"}}, {Tags: []string{"a", "b"}}}
+	if result, err := CompareInProcess(t.Context(), request); err == nil {
+		t.Fatalf("skipped a context with other tags: %+v", result.Contexts)
+	}
+}
+
+// A new module path is a single finding. The module's types stay comparable,
+// so the other changes remain visible.
+func TestModulePathChange(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	for _, side := range []struct{ root, path, field string }{{oldRoot, "example.com/api", "; Removed int"}, {newRoot, "example.com/api/v2", ""}} {
+		testutil.Write(t, side.root, "go.mod", "module "+side.path+"\n\ngo 1.26.0\n")
+		testutil.Write(t, side.root, "api.go", fmt.Sprintf(`package api
+import (
+	"fmt"
+	"%[1]s/internal/mark"
+	"%[1]s/store"
+)
+type Client struct { Store *store.Store }
+func (Client) Do(store.Option, interface{ mark.Sealed }) fmt.Stringer { return nil }
+type Level int
+func (Level) seal() {}
+type Leveled interface { ~int; seal() }
+func Set[T interface { ~int; seal() }](T) {}
+`, side.path))
+		testutil.Write(t, side.root, "store/store.go", "package store\ntype Store struct { Path string"+side.field+" }\ntype Option func(*Store)\n")
+		testutil.Write(t, side.root, "internal/mark/mark.go", "package mark\ntype Sealed interface { seal() }\n")
+	}
+	for _, scope := range []Scope{{Kind: "module"}, {Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{"api.go"}}}} {
+		// Comparing imports adds the standard library, including unsafe.
+		result := analyzeFixturePair(t, oldRoot, newRoot, LoadOptions{Scope: scope}, true)
+		var rules []string
+		for _, change := range result.Changes {
+			rules = append(rules, change.RuleID)
+		}
+		slices.Sort(rules)
+		if !slices.Equal(rules, []string{"field.removed", "module.path.changed"}) {
+			t.Errorf("%s scope: %+v", scope.Kind, result.Changes)
+		}
+	}
+}
+
+// A new major version can depend on the previous one, for example to share
+// types. The packages of the compared module take precedence.
+func TestModulePathChangeWithOldDependency(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	testutil.Write(t, oldRoot, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+	testutil.Write(t, newRoot, "v1/go.mod", "module example.com/api\n\ngo 1.26.0\n")
+	testutil.Write(t, newRoot, "go.mod", "module example.com/api/v2\n\ngo 1.26.0\nrequire example.com/api v1.0.0\nreplace example.com/api => ./v1\n")
+	for _, side := range []struct{ root, path, field string }{
+		{oldRoot, "example.com/api", "; Removed int"}, {filepath.Join(newRoot, "v1"), "example.com/api", "; Removed int"}, {newRoot, "example.com/api/v2", ""},
+	} {
+		testutil.Write(t, side.root, "api.go", "package api\nimport \""+side.path+"/internal/core\"\nfunc New() core.Core { return core.Core{} }\n")
+		testutil.Write(t, side.root, "internal/core/core.go", "package core\ntype Core struct { ID string"+side.field+" }\n")
+	}
+	for _, root := range []string{oldRoot, filepath.Join(newRoot, "v1")} {
+		testutil.Write(t, root, "use.go", "package api\ntype T struct{}\nfunc Use(T) {}\n")
+	}
+	testutil.Write(t, newRoot, "use.go", "package api\nimport v1 \"example.com/api\"\ntype T struct{}\nfunc Use(v1.T) {}\n")
+	load := LoadOptions{Scope: Scope{Kind: "module", Selectors: Selectors{Modules: []string{"."}}}}
+	for range 5 {
+		result := analyzeFixturePair(t, oldRoot, newRoot, load, false)
+		for rule, symbol := range map[string]string{"field.removed": "Core", "type.changed": "Use"} {
+			if !slices.ContainsFunc(result.Changes, func(c Change) bool { return c.RuleID == rule && *c.Symbol == symbol }) {
+				t.Fatalf("compared the dependency instead of the module: %+v", result.Changes)
+			}
+		}
+	}
+}
+
 func TestRootModuleToWorkspace(t *testing.T) {
 	old, current := t.TempDir(), t.TempDir()
 	testutil.Write(t, old, "go.mod", "module example.com/original\n\ngo 1.26.0\n")
@@ -142,8 +291,12 @@ func TestWorkspaceLoadingAndRequirements(t *testing.T) {
 	if err != nil || module.All["example.com/dep"] == nil {
 		t.Fatalf("workspace dependency: %v", err)
 	}
-	if err := ValidateSelection(module, module, LoadOptions{Scope: Scope{Kind: "package", Selectors: Selectors{Packages: []string{"does-not-exist"}}}}); err == nil {
-		t.Fatal("zero explicit selector accepted")
+	// If no selector matches, nothing is loaded at all.
+	for _, loaded := range []*LoadedModule{module, {}} {
+		err := ValidateSelection(loaded, loaded, LoadOptions{Scope: Scope{Kind: "package", Selectors: Selectors{Packages: []string{"does-not-exist"}}}})
+		if err == nil || !strings.Contains(err.Error(), `"does-not-exist"`) {
+			t.Fatalf("error does not name the unmatched selector: %v", err)
+		}
 	}
 	newRoot := t.TempDir()
 	testutil.Write(t, newRoot, "go.mod", "module example.com/api\n\ngo 1.26.0\nreplace example.com/unused => ./unused\n")

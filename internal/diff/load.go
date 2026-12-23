@@ -6,15 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"go/version"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -201,7 +205,8 @@ func logicalRoot(root, selector string) (string, error) {
 }
 
 // DiscoverModules pairs the modules of the two snapshots. Request.Validate
-// has already checked module selectors and mappings.
+// has already checked module selectors and mappings. A release tag as the old
+// revision gives a module its baseline version unless the mapping has one.
 func DiscoverModules(old, new Snapshot, options LoadOptions) ([]ModuleMapping, error) {
 	mappings := slices.Clone(options.Mapping.Modules)
 	if selectors := slices.Clone(options.Scope.Selectors.Modules); len(selectors) > 0 {
@@ -240,7 +245,64 @@ func DiscoverModules(old, new Snapshot, options LoadOptions) ([]ModuleMapping, e
 			mappings = append(mappings, members[key])
 		}
 	}
+	for i := range mappings {
+		if mappings[i].BaselineVersion == nil && mappings[i].Old != "" {
+			mappings[i].BaselineVersion = taggedVersion(old, mappings[i].Old)
+		}
+	}
 	return mappings, nil
+}
+
+// taggedVersion returns the version that the snapshot's tag gives the module in
+// directory dir, or nil if it is not a release tag of that module. The tags of
+// a nested module start with its directory, without a major version suffix such
+// as /v2.
+func taggedVersion(snapshot Snapshot, dir string) *string {
+	tagDir, release := path.Split(snapshot.Tag)
+	moduleDir, _, _ := module.SplitPathVersion(path.Join("/", dir))
+	if release == "" || semver.Canonical(release) != release || path.Join("/", tagDir) != path.Join("/", moduleDir) {
+		return nil
+	}
+	// The tag can belong to a module with another major version. LoadModule
+	// reports a go.mod file that can't be read.
+	manifest, _ := os.ReadFile(filepath.Join(snapshot.Root, filepath.FromSlash(dir), "go.mod"))
+	_, major, _ := module.SplitPathVersion(modfile.ModulePath(manifest))
+	if module.CheckPathMajor(release, major) != nil {
+		return nil
+	}
+	return &release
+}
+
+// NestedModules is the code of the diagnostic about modules that the default
+// selection leaves out. Unlike the others, it does not explain a failure.
+const NestedModules = "selection.nested-modules"
+
+// nestedModules lists the directories of the modules below root, which the
+// default selection leaves out without a go.work file. Like go, it ignores
+// vendor, testdata and names that start with "." or "_".
+func nestedModules(root string) ([]string, error) {
+	if _, err := os.Stat(filepath.Join(root, "go.work")); err == nil {
+		return nil, nil
+	}
+	var nested []string
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || name == root {
+			return err
+		}
+		if entry.IsDir() {
+			if base := entry.Name(); base == "vendor" || base == "testdata" || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if dir := filepath.Dir(name); entry.Name() == "go.mod" && dir != root {
+			relative, err := filepath.Rel(root, dir)
+			nested = append(nested, filepath.ToSlash(relative))
+			return err
+		}
+		return nil
+	})
+	return nested, err
 }
 
 // Discover each side independently: one can have a root module while the
@@ -666,15 +728,6 @@ func ValidateSelection(old, new *LoadedModule, options LoadOptions) error {
 	if old == nil && new == nil {
 		return errors.New("found no go.mod file on either side")
 	}
-	count := 0
-	for _, module := range []*LoadedModule{old, new} {
-		if module != nil {
-			count += len(module.Packages)
-		}
-	}
-	if count == 0 {
-		return errors.New("found no packages to analyze on either side; main, test-only and internal packages are skipped by default")
-	}
 	if options.Scope.Kind == "package" {
 		for _, selector := range options.Scope.Selectors.Packages {
 			found := false
@@ -687,7 +740,7 @@ func ValidateSelection(old, new *LoadedModule, options LoadOptions) error {
 				}
 			}
 			if !found {
-				return fmt.Errorf("package selector %q matches neither side", selector)
+				return fmt.Errorf("package selector %q matches no package to analyze on either side; main, test-only and internal packages are skipped by default", selector)
 			}
 		}
 	}
@@ -706,6 +759,15 @@ func ValidateSelection(old, new *LoadedModule, options LoadOptions) error {
 				return fmt.Errorf("file selector %q is missing or build-excluded on both sides", selector)
 			}
 		}
+	}
+	count := 0
+	for _, module := range []*LoadedModule{old, new} {
+		if module != nil {
+			count += len(module.Packages)
+		}
+	}
+	if count == 0 {
+		return errors.New("found no packages to analyze on either side; main, test-only and internal packages are skipped by default")
 	}
 	return nil
 }

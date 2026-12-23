@@ -1,8 +1,10 @@
 package compat
 
 import (
+	"fmt"
 	"go/types"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"golang.org/x/exp/apidiff"
@@ -10,8 +12,44 @@ import (
 
 // comparison holds the two package snapshots being compared.
 type comparison struct {
-	old, new           *types.Package
-	ignoreImportedArgs bool
+	old, new *types.Package
+	modules  Modules
+	// public returns what the whole old package exposes to clients.
+	public func() *exposer
+	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
+	likeApidiff bool
+	// declared holds the type parameters of the functions or methods whose
+	// types same compares. A receiver has separate ones, which also start at
+	// index 0.
+	declared [2]*types.TypeParamList
+	// comparing lists the unfinished interface comparisons of same. A method
+	// can mention an unnamed interface that embeds the method's own one.
+	comparing *interfacePair
+}
+
+type interfacePair struct {
+	old, new *types.Interface
+	outer    *interfacePair
+}
+
+// runApidiff returns the changes that apidiff reports, or an error if it
+// panics. As of x/exp b60be12c2001, it does if a type starts or a struct stops
+// embedding the predeclared error, for example.
+func runApidiff(old, new *types.Package) (changes []apidiff.Change, err error) {
+	if old == new {
+		return nil, nil // Only unsafe is shared; apidiff doesn't support it.
+	}
+	// Windows puts the exception for a nil dereference on the goroutine's
+	// stack. If it doesn't fit, Go ends the process instead of panicking. A
+	// frame this large means a stack of at least 128 KiB, with enough room.
+	var reserve [64 << 10]byte
+	defer runtime.KeepAlive(&reserve)
+	defer func() {
+		if cause := recover(); cause != nil {
+			err = fmt.Errorf("apidiff failed: %v", cause)
+		}
+	}()
+	return apidiff.Changes(old, new).Changes, nil
 }
 
 // declarationKindChange matches the upstream "changed from <kind> to <kind>" object-kind message.
@@ -21,16 +59,17 @@ var declarationKindChange = regexp.MustCompile(`^changed from (const|var|func|ty
 // upstream report exposes only "subject: message" text and a compatibility
 // flag, so rule identity comes from its fixed message vocabulary. An entry
 // outside that vocabulary keeps upstream's classification under
-// apidiff.unclassified rather than being dropped. resolved reports whether
-// the subject names an object in the compared package.
-func (c comparison) translate(change apidiff.Change) (Event, bool) {
+// apidiff.unclassified rather than being dropped. ok is false if supplement
+// reports the change instead: constraints, and methods that types of the
+// compared package promote from another package.
+func (c comparison) translate(change apidiff.Change) (event Event, ok bool) {
 	class := Breaking
 	if change.Compatible {
 		class = Compatible
 	}
 	subject, message, _ := strings.Cut(change.Message, ": ")
 	base, qualifier, _ := splitDepthZero(subject, ", ")
-	event := Event{Compatibility: class, Reason: message, Symbol: base}
+	event = Event{Compatibility: class, Reason: message, Symbol: base}
 	symbol, member, resolved := c.resolve(base)
 	// A promoted method that a type lost with an embedded field is reported as
 	// "E.M, method set of *T"; T lost the method, while E may still have it.
@@ -62,16 +101,7 @@ func (c comparison) translate(change apidiff.Change) (Event, bool) {
 	case message == "removed" && member == "":
 		event.RuleID = "declaration.removed"
 	case message == "removed":
-		event.RuleID = "member.removed"
-		switch removed := event.OldObject.(type) {
-		case *types.Var:
-			event.RuleID = "field.removed"
-		case *types.Func:
-			event.RuleID = "method.value.removed"
-			if pointerReceiver(removed) {
-				event.RuleID = "method.pointer.removed"
-			}
-		}
+		event.RuleID = removedRule(event.OldObject)
 	case message == "added" && !change.Compatible:
 		event.RuleID = "interface.method.added"
 	case message == "added" && member == "":
@@ -111,14 +141,33 @@ func (c comparison) translate(change apidiff.Change) (Event, bool) {
 		event.RuleID = "channel.direction.changed"
 	case message == "removed direction":
 		event.RuleID = "channel.direction.widened"
+	case qualifier == "type parameters", qualifier == "type set", message == "changed constraint breaks type inference":
+		return event, false
 	case strings.HasPrefix(message, "changed from ") && change.Compatible:
 		event.RuleID = "numeric.underlying.widened"
+		if name, isType := event.OldObject.(*types.TypeName); !isType || name.IsAlias() {
+			return event, false // The constraints of a function, method or alias.
+		}
 	case strings.HasPrefix(message, "changed from "):
 		event.RuleID = "type.changed"
 	default:
 		event.RuleID = "apidiff.unclassified"
 	}
 	return event, resolved
+}
+
+// removedRule returns the rule for a removed member.
+func removedRule(member types.Object) string {
+	switch member := member.(type) {
+	case *types.Var:
+		return "field.removed"
+	case *types.Func:
+		if pointerReceiver(member) {
+			return "method.pointer.removed"
+		}
+		return "method.value.removed"
+	}
+	return "member.removed"
 }
 
 // resolve maps an upstream subject such as "T", "T.X", "(*T).M", "T[A, B].M"

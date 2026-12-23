@@ -11,8 +11,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
-
-	"golang.org/x/exp/apidiff"
+	"sync"
 )
 
 // Compatibility is the classification of a single semantic event.
@@ -39,26 +38,52 @@ type Event struct {
 	NewObject     types.Object
 }
 
+// Modules holds the path of the compared module on each side. Its packages
+// correspond by their path within the module, so a new module path, such as
+// one that gains /v2, does not make every type of the module a different one.
+type Modules struct {
+	Old, New string
+	// Kept holds the paths of old packages that the new version still imports
+	// although it has its own version of them, such as api next to api/v2.
+	// The own packages are the ones that correspond to the old ones.
+	Kept map[string]bool
+}
+
+// OldPath returns the import path in the old version of the package that has
+// path in the new one.
+func (m Modules) OldPath(path string) string {
+	if rest, ok := strings.CutPrefix(path, m.New); ok && m.New != "" && (rest == "" || rest[0] == '/') {
+		return m.Old + rest
+	}
+	return path
+}
+
+func (m Modules) samePackage(a, b string) bool {
+	if a == b {
+		return !m.Kept[a]
+	}
+	return a == m.OldPath(b) || b == m.OldPath(a)
+}
+
 // Changes classifies the public API of old against new: the exported
 // declarations and the unexported types they expose (see [Expose]). A nil
 // side means the package is absent on that side.
-func Changes(old, new *types.Package) []Event {
-	return changes(old, new, Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil), false)
+func Changes(old, new *types.Package, modules Modules) []Event {
+	return changes(old, new, Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil), false, modules)
 }
 
 // ChangesSelected classifies only what oldExposure and newExposure, computed
 // by [Expose] for selected declarations, expose in old and new.
-func ChangesSelected(old, new *types.Package, oldExposure, newExposure Exposure) []Event {
-	return changes(old, new, oldExposure, newExposure, true)
+func ChangesSelected(old, new *types.Package, oldExposure, newExposure Exposure, modules Modules) []Event {
+	return changes(old, new, oldExposure, newExposure, true, modules)
 }
 
-func changes(old, new *types.Package, oldExposure, newExposure Exposure, restricted bool) []Event {
+func changes(old, new *types.Package, oldExposure, newExposure Exposure, restricted bool, modules Modules) []Event {
 	if old == nil && new == nil {
 		return nil
 	}
 	selected, held := oldExposure.Names(old), oldExposure.Held(old)
 	maps.Copy(selected, newExposure.Names(new))
-	maps.Copy(held, newExposure.Held(new))
 	if restricted && len(selected) == 0 {
 		return nil
 	}
@@ -68,24 +93,34 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 	if new == nil {
 		return []Event{{RuleID: "package.removed", Compatibility: Breaking, Old: pointer(old.Path()), Reason: "An importable package was removed."}}
 	}
-	c := comparison{old: old, new: new}
+	// Clients can't have used a type that only the new version exposes. If a
+	// selection only includes it there, check what the old version exposes.
+	public := sync.OnceValue(func() *exposer {
+		e := newExposer()
+		e.expose([]*types.Package{old}, nil)
+		return e
+	})
+	for name := range newExposure.Held(new) {
+		if !held[name] && old.Scope().Lookup(name) != nil && public().exposure[old.Path()][name] {
+			held[name] = true
+		}
+	}
+	c := comparison{old: old, new: new, modules: modules, public: public}
 	var events []Event
 	if old.Name() != new.Name() {
 		events = append(events, Event{RuleID: "package.name.changed", Compatibility: Breaking,
 			Old: pointer(old.Name()), New: pointer(new.Name()), Reason: "The package clause changed."})
 	}
-	if old.Path() != new.Path() {
-		events = append(events, Event{RuleID: "package.path.changed", Compatibility: Breaking,
-			Old: pointer(old.Path()), New: pointer(new.Path()), Reason: "The package import identity changed."})
+	differences, err := runApidiff(old, new)
+	if err != nil {
+		events = append(events, Event{RuleID: "apidiff.failed", Compatibility: Unknown,
+			Reason: "Some changes in this package may be missing: " + err.Error()})
 	}
 	var reported []Event
-	for _, change := range apidiff.Changes(old, new).Changes {
-		event, resolved := c.translate(change)
+	for _, change := range differences {
 		// Upstream also compares types that clients reach only through
 		// unexported fields of unnamed structs; the exposure leaves them out.
-		// Changes the report attributes to another package cannot be tied to a
-		// selected root, so they are kept rather than silently dropped.
-		if !resolved || selected[event.Symbol] {
+		if event, ok := c.translate(change); ok && selected[event.Symbol] {
 			reported = append(reported, event)
 		}
 	}

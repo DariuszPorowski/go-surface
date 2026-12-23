@@ -42,7 +42,7 @@ dependencies.
 | `coverage` | Counts each module and build context pair in `requested` and either `analyzed` or `unavailable`. `completeForSelection` means the check covered everything you selected. `wholeModules` means you selected entire modules. |
 | `modules` | For each module: `key`, `oldPath`, `newPath`, `status`, `apiChange`, `minimumApiBump` and `versionAdvice`. |
 | `changes` | The findings, in a stable order. |
-| `diagnostics` | Why the analysis is incomplete or failed: `code`, `message`, and the affected build `context`, if any. |
+| `diagnostics` | Why the analysis is incomplete or failed, or which modules the default selection left out: `code`, `message`, and the affected build `context`, if any. |
 | `summary`, `dependencySummary` | Counts of `breaking`, `compatible`, `informational` and `unknown` findings. |
 
 `coverage.requested` is the number of modules times the number of build
@@ -78,23 +78,23 @@ go-surface and the JSON Schema reject reports missing a required field:
 | --- | --- |
 | `package.added`, `module.added` | `new` |
 | `package.removed`, `module.removed` | `old` |
-| `package.name.changed`, `package.path.changed`, `module.path.changed`, `constant.value.changed`, `requirement.*` | `old`, `new` |
+| `package.name.changed`, `module.path.changed`, `constant.value.changed`, `requirement.*` | `old`, `new` |
 | `type.parameter.arity.changed` | `old`, `new` (decimal counts) |
 | `type.parameter.constraint.narrowed`, `type.parameter.constraint.widened` | `typeParameter`, `oldConstraint`, `newConstraint` |
 | `type.constraint.narrowed`, `type.constraint.widened`, `type.constraint.changed` | `oldConstraint`, `newConstraint` |
 | `field.added`, `field.removed`, `member.added`, `member.removed`, `method.added`, `method.value.removed`, `method.pointer.removed` | `member` |
 
 For all other rules, every detail field is optional. These include
-`apidiff.unclassified`, `declaration.added`,
+`apidiff.failed`, `apidiff.unclassified`, `declaration.added`,
 `declaration.removed`, `declaration.kind.changed`,
 `declaration.function-to-variable`, `type.changed`,
 `type.comparability.lost`, `type.comparability.unqualified`,
 `interface.method.added`, `interface.sealed`,
 `interface.implementation.lost`, `interface.implementation.unqualified`,
 `channel.direction.changed`, `channel.direction.widened` and
-`numeric.underlying.widened`. They carry `old`, `new` or `member` only when
-the subject is declared in the compared package. For field and method
-findings, `old` and `new` give the member's type on each side that has it.
+`numeric.underlying.widened`. They carry `old`, `new` or `member` where it
+applies. For field and method findings, `old` and `new` give the member's
+type on each side that has it.
 
 ## Version advice
 
@@ -107,13 +107,15 @@ It's also `unknown` for a `v0` or prerelease baseline, where you decide
 how to version the change.
 
 `versionAdvice` records the `basis` (`api-only-stable-v1-plus`),
-`baselineVersion` from the [mapping file](../README.md#modules-and-replace-directives)
-(or `null`), `scope` (`whole-module` or `selection`) and `caveats`:
+`baselineVersion`, `scope` (`whole-module` or `selection`) and `caveats`.
+The baseline version comes from the [mapping file](../README.md#modules-and-replace-directives)
+or from the old revision if that's a release tag, such as `v1.2.3` for the
+root module or `tools/v1.2.3` for the module in `tools`. Otherwise it's `null`.
 
 | Caveat | Meaning |
 | --- | --- |
 | `api-only-not-behavioral-or-numerical` | Always present: the advice considers only the API. |
-| `baseline-version-unverified` | No baseline version was given, so the advice assumes a stable v1+ release. |
+| `baseline-version-unverified` | The baseline version is unknown, so the advice assumes a stable v1+ release. |
 | `incomplete-analysis` | The analysis is incomplete, so the advice is `unknown`. |
 | `partial-module-coverage` | Only part of the module was selected, so the advice is `unknown`. |
 | `unstable-version-policy-caller-owned` | The baseline is `v0` or a prerelease, so the advice is `unknown`. |
@@ -122,6 +124,7 @@ how to version the change.
 
 | Code | Meaning |
 | --- | --- |
+| `selection.nested-modules` | There's no `go.work`, so only the root module was checked. The message names nested modules that `--module` can select. The check can still be complete. To check only the root without this notice, use `--module .`. |
 | `analysis.unavailable` | A module could not be analyzed in a build context, for example because of a missing dependency, generated file or C compiler. |
 | `execution.worker` | The analysis process failed after it reported. |
 | `execution.lifecycle` | go-surface could not confirm that analysis processes had stopped, so it kept their temporary files. |

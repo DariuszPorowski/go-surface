@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -58,16 +59,21 @@ func prepare(ctx context.Context, request Request) (Request, Snapshot, Snapshot,
 	if err := request.Validate(); err != nil {
 		return request, Snapshot{}, Snapshot{}, nil, err
 	}
-	contexts := slices.Clone(request.Contexts)
-	if len(contexts) == 0 {
-		contexts = []BuildContext{{}}
+	requested := request.Contexts
+	if len(requested) == 0 {
+		requested = []BuildContext{{}}
 	}
-	for i := range contexts {
-		resolved, err := ResolveContext(ctx, contexts[i], request.Policy.Offline)
+	var contexts []BuildContext
+	for _, build := range requested {
+		resolved, err := ResolveContext(ctx, build, request.Policy.Offline)
 		if err != nil {
 			return request, Snapshot{}, Snapshot{}, nil, err
 		}
-		contexts[i] = resolved
+		// Analyze a context once even if it is requested twice, for example by
+		// name and as the default.
+		if !slices.ContainsFunc(contexts, func(c BuildContext) bool { return c.ID == resolved.ID && slices.Equal(c.Tags, resolved.Tags) }) {
+			contexts = append(contexts, resolved)
+		}
 	}
 	request.Contexts = contexts
 	old, new, cleanup, err := resolveSources(ctx, request.Old, request.New, request.Mode)
@@ -131,7 +137,12 @@ func Compare(ctx context.Context, request Request, executable string) (*Result, 
 		return nil, errors.Join(ctx.Err(), workerErr, cleanupErr)
 	}
 	if len(output) == 0 {
-		return nil, errors.Join(fmt.Errorf("analysis worker failed without a report: %s", safeDiagnostic(string(stderr))), workerErr, cleanupErr)
+		// The start of a crash dump names the cause; the rest lists goroutines.
+		message, limit := safeDiagnostic(string(stderr)), 2048
+		if len(message) > limit {
+			message = strings.ToValidUTF8(message[:limit], "") + " [truncated]"
+		}
+		return nil, errors.Join(fmt.Errorf("analysis worker failed without a report: %s", message), workerErr, cleanupErr)
 	}
 	var result Result
 	decoder := json.NewDecoder(strings.NewReader(string(output)))
@@ -218,6 +229,26 @@ func AnalyzeSnapshots(ctx context.Context, old, new Snapshot, request Request) (
 	}
 	result.Scope.Selectors.OldFiles = slices.Clone(request.Load.IsolatedOld)
 	result.Scope.Selectors.NewFiles = slices.Clone(request.Load.IsolatedNew)
+	if request.Load.Scope.Kind == "module" && len(request.Load.Scope.Selectors.Modules)+len(request.Load.Mapping.Modules) == 0 {
+		var nested []string
+		for _, snapshot := range []Snapshot{old, new} {
+			dirs, err := nestedModules(snapshot.Root)
+			if err != nil {
+				return nil, err
+			}
+			nested = append(nested, dirs...)
+		}
+		slices.Sort(nested)
+		nested = slices.Compact(nested)
+		if len(nested) > 0 {
+			names := strings.Join(nested[:min(3, len(nested))], ", ")
+			if len(nested) > 3 {
+				names += fmt.Sprintf(" and %d more", len(nested)-3)
+			}
+			result.Diagnostics = append(result.Diagnostics, Diagnostic{Code: NestedModules,
+				Message: safeDiagnostic("Only the root module was checked. Use --module to select nested modules: " + names)})
+		}
+	}
 	var failures []error
 	for _, build := range request.Contexts {
 		for i, mapping := range mappings {
@@ -303,26 +334,35 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		moduleChange("module.path.changed", Incompatible, Pointer(old.Path), Pointer(new.Path),
 			fmt.Sprintf("The module path changed from %s to %s.", old.Path, new.Path))
 	}
+	var modules compat.Modules
+	if old != nil && new != nil {
+		modules = compat.Modules{Old: old.Path, New: new.Path, Kept: map[string]bool{}}
+		for path := range new.All {
+			if oldPath := modules.OldPath(path); oldPath != path && new.All[oldPath] != nil {
+				modules.Kept[oldPath] = true
+			}
+		}
+	}
 	oldExposure, oldMethods := exposureForSelection(old, options)
 	newExposure, newMethods := exposureForSelection(new, options)
 	for _, relative := range unionKeys(before, after) {
 		a, b := before[relative], after[relative]
 		var oldPackage, newPackage *types.Package
-		path := ""
+		var oldPath, newPath string
 		if a != nil {
-			oldPackage, path = a.Types, a.PkgPath
+			oldPackage, oldPath = a.Types, a.PkgPath
 		}
 		if b != nil {
-			newPackage, path = b.Types, b.PkgPath
+			newPackage, newPath = b.Types, b.PkgPath
 		}
 		var events []compat.Event
 		if options.Scope.Kind == "file" {
-			events = compat.ChangesSelected(oldPackage, newPackage, oldExposure, newExposure)
+			events = compat.ChangesSelected(oldPackage, newPackage, oldExposure, newExposure, modules)
 			events = slices.DeleteFunc(events, func(event compat.Event) bool {
-				return outsideSelection(event, path, oldExposure, newExposure, oldMethods, newMethods)
+				return outsideSelection(event, oldPath, newPath, oldExposure, newExposure, oldMethods, newMethods)
 			})
 		} else {
-			events = compat.Changes(oldPackage, newPackage)
+			events = compat.Changes(oldPackage, newPackage, modules)
 		}
 		changes = append(changes, translateEvents(events, a, b, key, context, Direct, old, new)...)
 	}
@@ -331,7 +371,11 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		oldAll = old.All
 	}
 	if new != nil {
-		newAll = new.All
+		for path, pkg := range new.All {
+			if !modules.Kept[path] {
+				newAll[modules.OldPath(path)] = pkg
+			}
+		}
 	}
 	directPaths := map[string]bool{}
 	for _, group := range []map[string]*packages.Package{before, after} {
@@ -344,6 +388,7 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 	if options.Scope.Kind == "file" && old != nil {
 		baseline := PublicExposure(before)
 		for path, names := range newExposure {
+			path = modules.OldPath(path)
 			for name := range names {
 				if held, ok := baseline[path][name]; ok {
 					oldExposure.Add(compat.Exposure{path: {name: held}})
@@ -362,15 +407,29 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		oldPackage, newPackage := a.Types, b.Types
 		public := map[string]bool{}
 		// If only the new API exposes a type, report changes to that type
-		// only when the caller asks to compare imports.
-		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, nil)
+		// only when the caller asks to compare imports. An unexported one can
+		// replace a type that the old API exposes, though.
+		exposed, replacements := oldExposure[oldPackage.Path()], maps.Clone(newExposure[newPackage.Path()])
+		maps.DeleteFunc(replacements, func(name string, _ bool) bool {
+			_, known := exposed[name]
+			return known || token.IsExported(name)
+		})
+		if len(replacements) > 0 {
+			used := compat.Expose([]*types.Package{newPackage}, func(object types.Object) bool {
+				_, ok := exposed[object.Name()]
+				return ok
+			}).Names(newPackage)
+			replaced := slices.ContainsFunc(slices.Collect(maps.Keys(exposed)), func(name string) bool { return !token.IsExported(name) && !used[name] })
+			maps.DeleteFunc(replacements, func(name string, _ bool) bool { return !replaced || !used[name] })
+		}
+		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, compat.Exposure{newPackage.Path(): replacements}, modules)
 		for _, event := range events {
 			public[eventIdentity(event)] = true
 		}
 		changes = append(changes, translateEvents(events, a, b, key, context, Exposed, old, new)...)
 		if compareImports {
 			var inventory []compat.Event
-			for _, event := range compat.Changes(oldPackage, newPackage) {
+			for _, event := range compat.Changes(oldPackage, newPackage, modules) {
 				if !public[eventIdentity(event)] {
 					inventory = append(inventory, event)
 				}
@@ -465,10 +524,9 @@ func exposureForSelection(module *LoadedModule, options LoadOptions) (compat.Exp
 
 // outsideSelection reports whether event concerns a member of a receiver
 // that neither side exposes beyond its selected methods.
-func outsideSelection(event compat.Event, path string, oldExposure, newExposure compat.Exposure, oldMethods, newMethods receiverMethods) bool {
-	key := [2]string{path, event.Symbol}
-	oldSelected, inOld := oldMethods[key]
-	newSelected, inNew := newMethods[key]
+func outsideSelection(event compat.Event, oldPath, newPath string, oldExposure, newExposure compat.Exposure, oldMethods, newMethods receiverMethods) bool {
+	oldSelected, inOld := oldMethods[[2]string{oldPath, event.Symbol}]
+	newSelected, inNew := newMethods[[2]string{newPath, event.Symbol}]
 	if inOld && (event.RuleID == "declaration.removed" || event.RuleID == "declaration.kind.changed") {
 		return false // Losing the receiver also removes its selected methods.
 	}
@@ -476,10 +534,10 @@ func outsideSelection(event compat.Event, path string, oldExposure, newExposure 
 		return false
 	}
 	// A side that exposes the receiver otherwise exposes all of it.
-	if _, exposed := oldExposure[path][event.Symbol]; !inOld && exposed {
+	if _, exposed := oldExposure[oldPath][event.Symbol]; !inOld && exposed {
 		return false
 	}
-	if _, exposed := newExposure[path][event.Symbol]; !inNew && exposed {
+	if _, exposed := newExposure[newPath][event.Symbol]; !inNew && exposed {
 		return false
 	}
 	return !oldSelected[event.Member] && !newSelected[event.Member]

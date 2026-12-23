@@ -213,6 +213,15 @@ func TestErrorAfterReport(t *testing.T) {
 	}
 }
 
+func TestUnknownFindingsExplained(t *testing.T) {
+	result := surface.Result{Status: surface.StatusIncomplete, Summary: surface.Counts{Unknown: 2},
+		Diagnostics: []surface.Diagnostic{{Code: diff.NestedModules, Message: "Only the root module was checked."}}}
+	message := reportError(result, errors.New("exit status 2")).Error()
+	if !strings.Contains(message, "unclassified API changes: 2") || strings.Contains(message, "exit status") || strings.Contains(message, diff.NestedModules) {
+		t.Fatalf("misleading cause: %s", message)
+	}
+}
+
 func TestSelectorValidationAndStructuredRequest(t *testing.T) {
 	for _, args := range [][]string{
 		{"--old-dir=a", "--new-dir=b", "--old-ref=x"},

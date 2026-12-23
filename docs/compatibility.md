@@ -51,6 +51,11 @@ Each change has a stable rule ID, such as `declaration.removed`, and a class:
 | `informational` | Something outside the API changed, such as the minimum Go version in the `go` directive. |
 | `unknown` | go-surface couldn't classify the change. The check is incomplete and exits with code 2. |
 
+go-surface builds on [`apidiff`](https://pkg.go.dev/golang.org/x/exp/apidiff).
+If that crashes on a package, the report contains an `unknown` finding for
+the package, `apidiff.failed`, along with the changes go-surface found itself.
+A known cause is a type that starts to embed `error`, or a struct that stops.
+
 See the [JSON report reference](report.md) for the details each rule reports.
 
 ## How changes are matched
@@ -59,10 +64,15 @@ go-surface matches declarations by name and Go type identity. An unexported
 field or method belongs to the package that declares it. Two packages can
 both declare `seal()` without sharing that method.
 
+If the module path changes, for example to `/v2`, packages match by their
+place in the module. The new path is one finding (`module.path.changed`).
+
 Adding an interface method usually breaks implementations that lack it.
 Like apidiff, go-surface treats the addition as compatible if the interface
 already has an unexported method declared in its own package. Other
-packages can't declare that method themselves.
+packages can't declare that method themselves. The same goes for an interface
+used as a constraint, as long as every type of the package that has the
+unexported method has the new one, too.
 
 If all the unexported methods come from other packages, that exception
 doesn't apply. For example, with `type I interface{ other.Sealed }`, types
@@ -114,9 +124,9 @@ and marks the check incomplete.
 
 ## Exceptions
 
-Like [`apidiff`](https://pkg.go.dev/golang.org/x/exp/apidiff) and the
-[Go 1 compatibility promise](https://go.dev/doc/go1compat), the policy treats
-these changes as compatible, although they can break unusual client code:
+Like `apidiff` and the [Go 1 compatibility promise](https://go.dev/doc/go1compat),
+the policy treats these changes as compatible, although they can break
+unusual client code:
 
 - Adding a struct field, which breaks unkeyed struct literals in other
   packages, and changing struct tags.
