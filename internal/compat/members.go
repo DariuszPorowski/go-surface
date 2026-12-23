@@ -111,17 +111,13 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 				continue
 			}
 			seen[m.Name()] = true
-			// translate can't tie a change to a method that an interface
-			// literal or another package declares to the types that promote it.
-			declaring := receiverName(m)
-			foreign := declaring == nil || declaring.Pkg() != c.old
 			next, _, _ := types.LookupFieldOrMethod(b, receiver != a, nil, m.Name())
 			current, ok := next.(*types.Func)
 			if !ok {
 				removed(m)
 				continue
 			}
-			if c.overlooked(m.Type(), current.Type()) || ((!compared || foreign) && !c.same(m.Type(), current.Type())) {
+			if c.overlooked(m.Type(), current.Type()) || (!c.same(m.Type(), current.Type()) && (!compared || !c.changedWhereDeclared(m))) {
 				changed(m.Name(), m, current)
 			}
 			parameters, _ := c.parameters(Event{Symbol: old.Name(), Member: m.Name(), OldObject: m, NewObject: current},
@@ -130,6 +126,19 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 		}
 	}
 	return append(events, c.addedMethods(old, a, b, compared)...)
+}
+
+// changedWhereDeclared reports whether a type of the compared package declares
+// the old method m and changed it. apidiff reports a changed method for the
+// type that declares it, even if another type now promotes a different method.
+func (c comparison) changedWhereDeclared(m *types.Func) bool {
+	declaring := receiverName(m)
+	if declaring == nil || declaring.Pkg() != c.old {
+		return false
+	}
+	before, _ := memberOf(declaring, m.Name())
+	after, ok := memberOf(c.new.Scope().Lookup(declaring.Name()), m.Name())
+	return !ok || !c.same(before.Type(), after.Type())
 }
 
 // addedMethods reports the methods that type b has in addition to a's. apidiff

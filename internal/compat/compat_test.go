@@ -146,6 +146,15 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type u struct{};func(u)M(){};func F()u{return u{}}",
 			want: []string{"compatible method.added u.M: added"},
 		},
+		"another method promoted": {
+			old:  "type A struct{};func(A)M(int){};type B struct{A};type C struct{};type T struct{B;C}",
+			new:  "type A struct{};func(A)M(int){};type B struct{A};type C struct{};func(C)M(){};type T struct{B;C}",
+			want: []string{"breaking type.changed T.M: changed from func(int) to func()", "compatible method.added C.M: added"},
+		},
+		"use of an unexported type whose constraint narrowed": {
+			old: "type s[T any] struct{};var V s[int]",
+			new: "type s[T comparable] struct{};var V s[int]",
+		},
 		"field added to a type behind an alias": {
 			old:  "type T struct{}",
 			new:  "type t struct{F int};type T=t",

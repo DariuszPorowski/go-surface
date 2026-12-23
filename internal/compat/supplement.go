@@ -36,7 +36,16 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 	}
 	unsealed := map[string][]string{}
 	reached := reachedByApidiff(c.old)
+	// promoted holds the added and the old methods of the changes that
+	// missedChanges reports for the types that promote them.
 	promoted := map[types.Object]bool{}
+	// If a module has a new path, or the constraints of a generic type reject
+	// more types, apidiff also reports every use of those types.
+	var repeated []string
+	if c.modules.Old != c.modules.New {
+		repeated = append(repeated, c.modules.New)
+	}
+	narrowed := func(event Event) bool { return event.RuleID == "type.parameter.constraint.narrowed" }
 	var missed, added []Event
 	for _, name := range names {
 		oldObject, newObject := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
@@ -51,9 +60,14 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 					promoted[method.Origin()] = true
 				} else if event.TypeParameter != nil || event.RuleID == "type.parameter.arity.changed" {
 					replaced[[2]string{name, event.Member}] = c.same(event.OldObject.Type(), event.NewObject.Type())
+				} else if method, ok := event.OldObject.(*types.Func); ok && event.RuleID == "type.changed" {
+					promoted[method.Origin()] = true
 				}
 				missed = append(missed, event)
 			}
+		}
+		if events, _ := c.parameters(Event{}, typeParameters(oldObject.Type()), typeParameters(newObject.Type())); slices.ContainsFunc(events, narrowed) {
+			repeated = append(repeated, name+"[")
 		}
 		if !oldObject.Exported() {
 			continue
@@ -98,15 +112,11 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 	implementers := slices.Sorted(maps.Keys(held))
 	added = append(added, c.implementations(implementers)...)
 	added = append(added, c.genericImplementations(implementers, reported)...)
-	// If a module has a new path, or the constraints of a generic type reject
-	// more types, apidiff also reports every use of those types.
-	reportsUses := c.modules.Old != c.modules.New || slices.ContainsFunc(added, func(event Event) bool {
-		return event.RuleID == "type.parameter.constraint.narrowed"
-	})
 	superseded := func(event Event) bool {
 		switch event.RuleID {
 		case "type.changed":
-			return replaced[[2]string{event.Symbol, event.Member}] || (reportsUses && c.unchanged(event))
+			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] ||
+				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) })))
 		case "method.value.removed":
 			// Clients can only satisfy a constraint, and this one now accepts more types.
 			return !held[event.Symbol] && types.IsInterface(c.old.Scope().Lookup(event.Symbol).Type())
@@ -135,13 +145,18 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 	return append(events, added...)
 }
 
-// unchanged reports whether the types that event compares are the same.
+// unchanged reports whether the objects of event have the same type, or the
+// same definition if they are types.
 func (c comparison) unchanged(event Event) bool {
 	if event.OldObject == nil || event.NewObject == nil {
 		return false
 	}
+	defined := func(object types.Object) bool {
+		name, ok := object.(*types.TypeName)
+		return ok && !name.IsAlias()
+	}
 	old, new := event.OldObject.Type(), event.NewObject.Type()
-	if name, ok := event.OldObject.(*types.TypeName); ok && !name.IsAlias() {
+	if defined(event.OldObject) && defined(event.NewObject) {
 		old, new = old.Underlying(), new.Underlying()
 	}
 	return c.same(old, new)
