@@ -170,11 +170,17 @@ func TestRepeatedContexts(t *testing.T) {
 	testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
 	testutil.Write(t, root, "api.go", "package api\n")
 	source := Source{Kind: "directory", Root: root}
-	result, err := CompareInProcess(t.Context(), Request{Old: source, New: source, Mode: "direct",
+	request := Request{Old: source, New: source, Mode: "direct",
 		Load: LoadOptions{Scope: Scope{Kind: "module"}}, Contexts: []BuildContext{{}, {GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}},
-		Policy: Policy{FailOn: "breaking", Offline: true}, Tool: Tool{"test", "fixture", EngineID, PolicyID}})
+		Policy: Policy{FailOn: "breaking", Offline: true}, Tool: Tool{"test", "fixture", EngineID, PolicyID}}
+	result, err := CompareInProcess(t.Context(), request)
 	if err != nil || len(result.Contexts) != 1 || result.Status != Complete {
 		t.Fatalf("repeated context: %+v %v", result, err)
+	}
+	// These differ, although their IDs don't.
+	request.Contexts = []BuildContext{{Tags: []string{"a+b"}}, {Tags: []string{"a", "b"}}}
+	if result, err := CompareInProcess(t.Context(), request); err == nil {
+		t.Fatalf("skipped a context with other tags: %+v", result.Contexts)
 	}
 }
 

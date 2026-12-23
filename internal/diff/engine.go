@@ -71,7 +71,7 @@ func prepare(ctx context.Context, request Request) (Request, Snapshot, Snapshot,
 		}
 		// Analyze a context once even if it is requested twice, for example by
 		// name and as the default.
-		if !slices.ContainsFunc(contexts, func(c BuildContext) bool { return c.ID == resolved.ID }) {
+		if !slices.ContainsFunc(contexts, func(c BuildContext) bool { return c.ID == resolved.ID && slices.Equal(c.Tags, resolved.Tags) }) {
 			contexts = append(contexts, resolved)
 		}
 	}
