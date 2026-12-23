@@ -230,10 +230,18 @@ func AnalyzeSnapshots(ctx context.Context, old, new Snapshot, request Request) (
 	result.Scope.Selectors.OldFiles = slices.Clone(request.Load.IsolatedOld)
 	result.Scope.Selectors.NewFiles = slices.Clone(request.Load.IsolatedNew)
 	if request.Load.Scope.Kind == "module" && len(request.Load.Scope.Selectors.Modules)+len(request.Load.Mapping.Modules) == 0 {
-		nested, err := nestedModules(new.Root)
-		if err != nil {
-			return nil, err
+		var nested []string
+		for _, snapshot := range []Snapshot{old, new} {
+			dirs, err := nestedModules(snapshot.Root)
+			if err != nil {
+				return nil, err
+			}
+			nested = append(nested, dirs...)
 		}
+		slices.Sort(nested)
+		nested = slices.DeleteFunc(slices.Compact(nested), func(dir string) bool {
+			return slices.ContainsFunc(mappings, func(m ModuleMapping) bool { return m.Key == dir })
+		})
 		if len(nested) > 0 {
 			names := strings.Join(nested[:min(3, len(nested))], ", ")
 			if len(nested) > 3 {

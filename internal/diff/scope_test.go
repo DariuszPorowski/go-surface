@@ -147,13 +147,17 @@ func TestBaselineVersionFromTag(t *testing.T) {
 }
 
 func TestNestedModulesDiagnostic(t *testing.T) {
-	root := t.TempDir()
+	old, root := t.TempDir(), t.TempDir()
 	for _, dir := range []string{"", "tools/", "testdata/ignored/", "_ignored/", "vendor/ignored/"} {
 		testutil.Write(t, root, dir+"go.mod", "module example.com/api/"+dir+"m\n\ngo 1.26.0\n")
 	}
 	testutil.Write(t, root, "api.go", "package api\n")
-	result := analyzeFixturePair(t, root, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
-	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != NestedModules || !strings.HasSuffix(result.Diagnostics[0].Message, ": tools") ||
+	for _, dir := range []string{"", "tools/", "legacy/"} {
+		testutil.Write(t, old, dir+"go.mod", "module example.com/api/"+dir+"m\n\ngo 1.26.0\n")
+	}
+	testutil.Write(t, old, "api.go", "package api\n")
+	result := analyzeFixturePair(t, old, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != NestedModules || !strings.HasSuffix(result.Diagnostics[0].Message, ": legacy, tools") ||
 		result.Status != Complete || result.ExitCode() != 0 {
 		t.Fatalf("nested module skipped silently: %+v", result.Diagnostics)
 	}
