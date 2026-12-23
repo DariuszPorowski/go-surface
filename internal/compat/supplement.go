@@ -126,9 +126,8 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 				return true
 			}
 			// Clients can only satisfy a constraint, and this one now accepts
-			// more types. If it is embedded, they lose the promoted method.
-			object := c.old.Scope().Lookup(event.Symbol)
-			return !held[event.Symbol] && types.IsInterface(object.Type()) && (!c.public().usable[object] || promoted[event.OldObject])
+			// more types. missedChanges reports the types that embed it.
+			return !held[event.Symbol] && types.IsInterface(c.old.Scope().Lookup(event.Symbol).Type())
 		case "method.added":
 			// A method added to an interface is compatible only for structs that embed it.
 			if slices.ContainsFunc(reported, func(other Event) bool {
@@ -711,8 +710,8 @@ func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool
 			found := find(t, addressable, sealing)
 			return found != nil && (types.Identical(found.Type(), sealing.Type()) || mentionsTypeParam(found.Type()))
 		}
-		// Unnamed types have no counterpart that could be checked.
-		if slices.ContainsFunc(c.public().unnamed, func(t types.Type) bool { return has(t, true) }) {
+		// An unnamed interface has no counterpart that could be checked.
+		if slices.ContainsFunc(c.public().unnamed, func(t *types.Interface) bool { return has(t, true) }) {
 			return false
 		}
 		for name, held := range c.public().exposure[c.old.Path()] {
