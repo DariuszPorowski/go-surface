@@ -239,9 +239,7 @@ func AnalyzeSnapshots(ctx context.Context, old, new Snapshot, request Request) (
 			nested = append(nested, dirs...)
 		}
 		slices.Sort(nested)
-		nested = slices.DeleteFunc(slices.Compact(nested), func(dir string) bool {
-			return slices.ContainsFunc(mappings, func(m ModuleMapping) bool { return m.Key == dir })
-		})
+		nested = slices.Compact(nested)
 		if len(nested) > 0 {
 			names := strings.Join(nested[:min(3, len(nested))], ", ")
 			if len(nested) > 3 {

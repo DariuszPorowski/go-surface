@@ -167,6 +167,13 @@ func TestNestedModulesDiagnostic(t *testing.T) {
 	if len(selected.Diagnostics)+len(workspace.Diagnostics) != 0 {
 		t.Fatalf("deliberate selection questioned: %+v %+v", selected.Diagnostics, workspace.Diagnostics)
 	}
+	// The old side still leaves out a module that the new workspace selects.
+	testutil.Write(t, root, "go.work", "go 1.26.0\nuse (\n .\n ./tools\n)\n")
+	testutil.Write(t, root, "tools/tools.go", "package tools\n")
+	mixed := analyzeFixturePair(t, old, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
+	if len(mixed.Diagnostics) != 1 || !strings.HasSuffix(mixed.Diagnostics[0].Message, ": legacy, tools") {
+		t.Fatalf("module skipped on one side: %+v", mixed.Diagnostics)
+	}
 }
 
 func TestRepeatedContexts(t *testing.T) {
