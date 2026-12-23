@@ -14,6 +14,8 @@ import (
 type comparison struct {
 	old, new *types.Package
 	modules  Modules
+	// public returns the names in old whose values clients can hold.
+	public func() map[string]bool
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
 	// declared holds the type parameters of the functions or methods whose

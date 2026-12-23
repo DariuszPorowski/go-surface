@@ -5,8 +5,9 @@ import "go/types"
 // Exposure records, by package path, the names of the package-level objects
 // that a selection of declarations exposes to clients, and whether clients can
 // hold values of each. An unexported type exposed only through an unexported
-// embedded field, an unexported interface method or a constraint offers
-// clients its promoted fields and methods, not values of its own.
+// embedded field, an embedded interface, an unexported interface method or a
+// constraint offers clients its promoted fields and methods, not values of its
+// own.
 type Exposure map[string]map[string]bool
 
 // Expose returns what the package-level declarations of roots accepted by
@@ -158,7 +159,8 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			e.visit(method.Type(), members && method.Exported())
 		}
 		for etyp := range t.EmbeddedTypes() {
-			e.visit(etyp, members)
+			named, ok := etyp.(*types.Named)
+			e.visitAs(etyp, members && (!ok || named.Obj().Exported()), members)
 		}
 	case *types.TypeParam:
 		e.visit(t.Constraint(), false)

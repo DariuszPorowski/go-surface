@@ -101,7 +101,7 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 			held[name] = true
 		}
 	}
-	c := comparison{old: old, new: new, modules: modules}
+	c := comparison{old: old, new: new, modules: modules, public: public}
 	var events []Event
 	if old.Name() != new.Name() {
 		events = append(events, Event{RuleID: "package.name.changed", Compatibility: Breaking,

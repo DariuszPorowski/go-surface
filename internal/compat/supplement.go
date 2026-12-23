@@ -635,7 +635,7 @@ func (c comparison) constraintSubset(old, new types.Type) bool {
 					break
 				}
 			}
-			if !found && !c.sealedAddition(oldInterface, newInterface) {
+			if !found && !c.sealedAddition(oldInterface, wanted) {
 				return false
 			}
 		}
@@ -661,30 +661,33 @@ func (c comparison) constraintSubset(old, new types.Type) bool {
 	return true
 }
 
-// sealedAddition reports whether methods added to a constraint reject no type
-// argument: old has an unexported method of the compared package, so only the
-// package's types can satisfy it, and every one that does satisfies new too.
-func (c comparison) sealedAddition(old, new *types.Interface) bool {
-	if !slices.ContainsFunc(slices.Collect(old.Methods()), func(m *types.Func) bool { return !m.Exported() && m.Pkg() == c.old }) {
-		return false
+// sealedAddition reports whether adding a method to a constraint rejects no
+// type argument. That is the case if old has an unexported method of the
+// compared package, and every type of the package that has it and that clients
+// can use has the added method, too. Other types can only get the unexported
+// method by embedding one of these.
+func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool {
+	has := func(t types.Type, addressable bool, method *types.Func) bool {
+		member, _, _ := types.LookupFieldOrMethod(t, addressable, method.Pkg(), method.Name())
+		found, ok := member.(*types.Func)
+		return ok && types.Identical(found.Type(), method.Type())
 	}
-	satisfied := false
-	for _, name := range c.old.Scope().Names() {
-		before, after := c.relationConcrete(c.old, name), c.relationConcrete(c.new, name)
-		if before == nil {
-			continue
-		}
-		oldValue, oldPointer, _ := implementsKinds(before.symbolic(), old)
-		if !oldValue && !oldPointer {
-			continue
-		}
-		satisfied = true
-		if after == nil {
+	return slices.ContainsFunc(slices.Collect(old.Methods()), func(sealing *types.Func) bool {
+		if sealing.Exported() || sealing.Pkg() != c.old {
 			return false
 		}
-		if newValue, newPointer, _ := implementsKinds(after.symbolic(), new); (oldValue && !newValue) || (oldPointer && !newPointer) {
-			return false
+		for name := range c.public() {
+			before, ok := c.old.Scope().Lookup(name).(*types.TypeName)
+			if !ok {
+				continue
+			}
+			after := c.new.Scope().Lookup(name)
+			for _, addressable := range []bool{false, true} {
+				if has(before.Type(), addressable, sealing) && (after == nil || !has(after.Type(), addressable, added)) {
+					return false
+				}
+			}
 		}
-	}
-	return satisfied
+		return true
+	})
 }

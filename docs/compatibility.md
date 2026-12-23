@@ -71,7 +71,8 @@ Adding an interface method usually breaks implementations that lack it.
 Like apidiff, go-surface treats the addition as compatible if the interface
 already has an unexported method declared in its own package. Other
 packages can't declare that method themselves. The same goes for an interface
-used as a constraint, as long as the package's own types still satisfy it.
+used as a constraint, as long as every type of the package that has the
+unexported method has the new one, too.
 
 If all the unexported methods come from other packages, that exception
 doesn't apply. For example, with `type I interface{ other.Sealed }`, types
