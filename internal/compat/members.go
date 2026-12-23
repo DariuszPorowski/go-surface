@@ -3,7 +3,6 @@ package compat
 import (
 	"go/types"
 	"reflect"
-	"slices"
 )
 
 // overlooked reports whether a and b differ only in ways that apidiff doesn't
@@ -76,7 +75,7 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 		}
 		events = append(events, event)
 	}
-	switch a.Underlying().(type) {
+	switch underlying := a.Underlying().(type) {
 	case *types.Struct:
 		for name := range exportedFieldNames(a) {
 			previous, _, _ := types.LookupFieldOrMethod(a, true, nil, name)
@@ -93,6 +92,11 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 		}
 	case *types.Interface:
 		// The method sets below include embedded interfaces.
+		sealing := unexportedMethod(b.Underlying().(*types.Interface))
+		if !compared && sealing != nil && unexportedMethod(underlying) == nil {
+			events = append(events, Event{RuleID: "interface.sealed", Compatibility: Breaking, Symbol: old.Name(), Member: sealing.Name(),
+				OldObject: old, NewObject: sealing, New: typeText(sealing, c.new), Reason: "added unexported method"})
+		}
 	default:
 		if c.overlooked(a.Underlying(), b.Underlying()) || (!compared && !c.same(a.Underlying(), b.Underlying())) {
 			before, after := definition(a, c.old), definition(b, c.new)
@@ -147,8 +151,7 @@ func (c comparison) changedWhereDeclared(m *types.Func) bool {
 // package.
 func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared bool) []Event {
 	rule, class := "method.added", Compatible
-	if iface, ok := a.Underlying().(*types.Interface); ok &&
-		!slices.ContainsFunc(slices.Collect(iface.Methods()), func(m *types.Func) bool { return !m.Exported() }) {
+	if iface, ok := a.Underlying().(*types.Interface); ok && unexportedMethod(iface) == nil {
 		rule, class = "interface.method.added", Breaking
 	}
 	hasMethod := func(t types.Type, name string) bool {
@@ -175,6 +178,15 @@ func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared b
 		}
 	}
 	return events
+}
+
+func unexportedMethod(t *types.Interface) *types.Func {
+	for method := range t.Methods() {
+		if !method.Exported() {
+			return method
+		}
+	}
+	return nil
 }
 
 // receiverName returns the type that declares m, or nil for an interface literal.

@@ -101,8 +101,11 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Alias:
 		e.record(t.Obj(), self)
 		e.constraints(t.TypeParams())
-		for argument := range t.TypeArgs().Types() {
-			e.visit(argument, members)
+		// apidiff only looks at the type that the alias stands for.
+		if e.only == nil {
+			for argument := range t.TypeArgs().Types() {
+				e.visit(argument, members)
+			}
 		}
 		e.visitAs(t.Rhs(), self, members)
 	case *types.Named:
