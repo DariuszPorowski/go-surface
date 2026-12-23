@@ -41,7 +41,13 @@ type Event struct {
 // Modules holds the path of the compared module on each side. Its packages
 // correspond by their path within the module, so a new module path, such as
 // one that gains /v2, does not make every type of the module a different one.
-type Modules struct{ Old, New string }
+type Modules struct {
+	Old, New string
+	// Kept holds the paths of old packages that the new version still imports
+	// although it has its own version of them, such as api next to api/v2.
+	// The own packages are the ones that correspond to the old ones.
+	Kept map[string]bool
+}
 
 // OldPath returns the import path in the old version of the package that has
 // path in the new one.
@@ -52,7 +58,12 @@ func (m Modules) OldPath(path string) string {
 	return path
 }
 
-func (m Modules) samePackage(old, new string) bool { return old == new || old == m.OldPath(new) }
+func (m Modules) samePackage(a, b string) bool {
+	if a == b {
+		return !m.Kept[a]
+	}
+	return a == m.OldPath(b) || b == m.OldPath(a)
+}
 
 // Changes classifies the public API of old against new: the exported
 // declarations and the unexported types they expose (see [Expose]). A nil

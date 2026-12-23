@@ -194,6 +194,10 @@ import (
 )
 type Client struct { Store *store.Store }
 func (Client) Do(store.Option, interface{ mark.Sealed }) fmt.Stringer { return nil }
+type Level int
+func (Level) seal() {}
+type Leveled interface { ~int; seal() }
+func Set[T interface { ~int; seal() }](T) {}
 `, side.path))
 		testutil.Write(t, side.root, "store/store.go", "package store\ntype Store struct { Path string"+side.field+" }\ntype Option func(*Store)\n")
 		testutil.Write(t, side.root, "internal/mark/mark.go", "package mark\ntype Sealed interface { seal() }\n")
@@ -225,12 +229,17 @@ func TestModulePathChangeWithOldDependency(t *testing.T) {
 		testutil.Write(t, side.root, "api.go", "package api\nimport \""+side.path+"/internal/core\"\nfunc New() core.Core { return core.Core{} }\n")
 		testutil.Write(t, side.root, "internal/core/core.go", "package core\ntype Core struct { ID string"+side.field+" }\n")
 	}
-	testutil.Write(t, newRoot, "v1.go", "package api\nimport v1 \"example.com/api\"\nfunc Old() any { return v1.New() }\n")
+	for _, root := range []string{oldRoot, filepath.Join(newRoot, "v1")} {
+		testutil.Write(t, root, "use.go", "package api\ntype T struct{}\nfunc Use(T) {}\n")
+	}
+	testutil.Write(t, newRoot, "use.go", "package api\nimport v1 \"example.com/api\"\ntype T struct{}\nfunc Use(v1.T) {}\n")
 	load := LoadOptions{Scope: Scope{Kind: "module", Selectors: Selectors{Modules: []string{"."}}}}
 	for range 5 {
 		result := analyzeFixturePair(t, oldRoot, newRoot, load, false)
-		if !slices.ContainsFunc(result.Changes, func(c Change) bool { return c.RuleID == "field.removed" && *c.Symbol == "Core" }) {
-			t.Fatalf("compared the dependency instead of the module: %+v", result.Changes)
+		for rule, symbol := range map[string]string{"field.removed": "Core", "type.changed": "Use"} {
+			if !slices.ContainsFunc(result.Changes, func(c Change) bool { return c.RuleID == rule && *c.Symbol == symbol }) {
+				t.Fatalf("compared the dependency instead of the module: %+v", result.Changes)
+			}
 		}
 	}
 }

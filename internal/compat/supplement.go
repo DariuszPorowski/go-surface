@@ -492,7 +492,7 @@ func (c comparison) samePackage(a, b *types.Package) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return c.modules.samePackage(a.Path(), b.Path()) || (a == c.old && b == c.new)
+	return c.modules.samePackage(a.Path(), b.Path()) || (a == c.old && b == c.new) || (a == c.new && b == c.old)
 }
 
 func (c comparison) sameList(a, b *types.TypeList) bool {

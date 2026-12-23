@@ -329,7 +329,12 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 	}
 	var modules compat.Modules
 	if old != nil && new != nil {
-		modules = compat.Modules{Old: old.Path, New: new.Path}
+		modules = compat.Modules{Old: old.Path, New: new.Path, Kept: map[string]bool{}}
+		for path := range new.All {
+			if oldPath := modules.OldPath(path); oldPath != path && new.All[oldPath] != nil {
+				modules.Kept[oldPath] = true
+			}
+		}
 	}
 	oldExposure, oldMethods := exposureForSelection(old, options)
 	newExposure, newMethods := exposureForSelection(new, options)
@@ -359,11 +364,9 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		oldAll = old.All
 	}
 	if new != nil {
-		// A new major version can also import the old one. Its own packages
-		// are the ones to compare.
 		for path, pkg := range new.All {
-			if key := modules.OldPath(path); key != path || newAll[key] == nil {
-				newAll[key] = pkg
+			if !modules.Kept[path] {
+				newAll[modules.OldPath(path)] = pkg
 			}
 		}
 	}
