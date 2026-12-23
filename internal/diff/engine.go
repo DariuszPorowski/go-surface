@@ -10,13 +10,13 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"unicode"
 
@@ -409,22 +409,22 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		oldPackage, newPackage := a.Types, b.Types
 		public := map[string]bool{}
 		// If only the new API exposes a type, report changes to that type
-		// only when the caller asks to compare imports. An unexported type
-		// that the old package lacks can be one with a new name, though, if
-		// something that the old API exposes uses it.
-		used := sync.OnceValue(func() map[string]bool {
-			return compat.Expose([]*types.Package{newPackage}, func(object types.Object) bool {
-				_, exposed := oldExposure[oldPackage.Path()][object.Name()]
-				return exposed
-			}).Names(newPackage)
+		// only when the caller asks to compare imports. An unexported one can
+		// replace a type that the old API exposes, though.
+		exposed, replacements := oldExposure[oldPackage.Path()], maps.Clone(newExposure[newPackage.Path()])
+		maps.DeleteFunc(replacements, func(name string, _ bool) bool {
+			_, known := exposed[name]
+			return known || token.IsExported(name)
 		})
-		renamed := map[string]bool{}
-		for name, held := range newExposure[newPackage.Path()] {
-			if !token.IsExported(name) && oldPackage.Scope().Lookup(name) == nil && used()[name] {
-				renamed[name] = held
-			}
+		if len(replacements) > 0 {
+			used := compat.Expose([]*types.Package{newPackage}, func(object types.Object) bool {
+				_, ok := exposed[object.Name()]
+				return ok
+			}).Names(newPackage)
+			replaced := slices.ContainsFunc(slices.Collect(maps.Keys(exposed)), func(name string) bool { return !token.IsExported(name) && !used[name] })
+			maps.DeleteFunc(replacements, func(name string, _ bool) bool { return !replaced || !used[name] })
 		}
-		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, compat.Exposure{newPackage.Path(): renamed}, modules)
+		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, compat.Exposure{newPackage.Path(): replacements}, modules)
 		for _, event := range events {
 			public[eventIdentity(event)] = true
 		}
