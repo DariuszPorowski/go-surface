@@ -16,6 +16,10 @@ type comparison struct {
 	modules  Modules
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
+	// declared holds the type parameters of the functions or methods whose
+	// types same compares. A receiver has separate ones, which also start at
+	// index 0.
+	declared [2]*types.TypeParamList
 }
 
 // runApidiff returns the changes that apidiff reports, or an error if it

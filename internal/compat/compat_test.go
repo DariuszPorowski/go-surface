@@ -171,20 +171,23 @@ func TestFindingSubjects(t *testing.T) {
 	}
 }
 
-func TestGenericMethodConstraints(t *testing.T) {
+func TestGenericMethods(t *testing.T) {
 	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
 		t.Skip("methods can have type parameters since Go 1.27")
 	}
-	narrow := checkVersion(t, "go1.27", "type T struct{};func(T)M[P int|string](P){}", nil)
-	wide := checkVersion(t, "go1.27", "type T struct{};func(T)M[P int|string|bool](P){}", nil)
-	for _, tc := range []struct {
-		old, new *types.Package
-		want     string
-	}{
+	const narrow, wide = "type T struct{};func(T)M[P int|string](P){}", "type T struct{};func(T)M[P int|string|bool](P){}"
+	for _, tc := range []struct{ old, new, want string }{
 		{narrow, wide, "compatible type.parameter.constraint.widened T.M: The permitted type arguments changed."},
 		{wide, narrow, "breaking type.parameter.constraint.narrowed T.M: The permitted type arguments changed."},
+		{"type T struct{};func(T)M[P any](){}", "type T struct{};func(T)M[P,Q any](){}", "breaking type.parameter.arity.changed T.M: The number of type parameters changed."},
+		// Both the receiver and the method have a type parameter with index 0.
+		{"type G[R any] struct{};func(G[R])M[P comparable](R,P){}", "type G[R any] struct{};func(G[R])M[P any](P,R){}",
+			"breaking type.changed G.M: changed from func[P comparable](R, P) to func[P any](P, R)\ncompatible type.parameter.constraint.widened G.M: The permitted type arguments changed."},
+		{"type G[R any] struct{};func(G[R])M[P any,Q ~[]R](Q){}", "type G[R any] struct{};func(G[R])M[P any,Q ~[]P](Q){}",
+			"breaking type.parameter.constraint.narrowed G.M: The permitted type arguments changed."},
 	} {
-		if got := summarize(Changes(tc.old, tc.new, Modules{})); got != tc.want {
+		old, new := checkVersion(t, "go1.27", tc.old, nil), checkVersion(t, "go1.27", tc.new, nil)
+		if got := summarize(Changes(old, new, Modules{})); got != tc.want {
 			t.Errorf("got:\n%s\nwant:\n%s", got, tc.want)
 		}
 	}

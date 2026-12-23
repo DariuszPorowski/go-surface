@@ -49,7 +49,7 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 			for _, event := range c.missedChanges(oldObject, newObject, !skipped) {
 				if method, ok := event.NewObject.(*types.Func); ok && event.Reason == "added" {
 					promoted[method.Origin()] = true
-				} else if event.TypeParameter != nil {
+				} else if event.TypeParameter != nil || event.RuleID == "type.parameter.arity.changed" {
 					replaced[[2]string{name, event.Member}] = c.same(event.OldObject.Type(), event.NewObject.Type())
 				}
 				missed = append(missed, event)
@@ -214,6 +214,7 @@ func (c comparison) parameters(base Event, old, new *types.TypeParamList) ([]Eve
 		event.Old, event.New = pointer(strconv.Itoa(old.Len())), pointer(strconv.Itoa(new.Len()))
 		return []Event{event}, true
 	}
+	c.declared = [2]*types.TypeParamList{old, new}
 	var events []Event
 	for i := 0; i < old.Len(); i++ {
 		a, b := old.At(i).Constraint(), new.At(i).Constraint()
@@ -402,7 +403,7 @@ func (c comparison) same(a, b types.Type) bool {
 		return ok && x.Kind() == y.Kind()
 	case *types.TypeParam:
 		y, ok := b.(*types.TypeParam)
-		return ok && x.Index() == y.Index()
+		return ok && x.Index() == y.Index() && c.declares(x) == c.declares(y)
 	case *types.Named:
 		y, ok := b.(*types.Named)
 		if !ok {
@@ -433,6 +434,9 @@ func (c comparison) same(a, b types.Type) bool {
 		return ok && x.Dir() == y.Dir() && c.same(x.Elem(), y.Elem())
 	case *types.Signature:
 		y, ok := b.(*types.Signature)
+		if ok && x.TypeParams().Len()+y.TypeParams().Len() > 0 {
+			c.declared = [2]*types.TypeParamList{x.TypeParams(), y.TypeParams()}
+		}
 		return ok && x.Variadic() == y.Variadic() && c.sameTuple(x.Params(), y.Params()) && c.sameTuple(x.Results(), y.Results())
 	case *types.Tuple:
 		y, ok := b.(*types.Tuple)
@@ -479,6 +483,14 @@ func (c comparison) same(a, b types.Type) bool {
 	default:
 		return types.Identical(a, b)
 	}
+}
+
+// declares reports whether the compared function or method itself, not its
+// receiver, declares the type parameter p.
+func (c comparison) declares(p *types.TypeParam) bool {
+	return slices.ContainsFunc(c.declared[:], func(list *types.TypeParamList) bool {
+		return p.Index() < list.Len() && list.At(p.Index()) == p
+	})
 }
 
 // sameName reports whether two fields or methods have the same identity name.

@@ -124,10 +124,9 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 			if c.overlooked(m.Type(), current.Type()) || ((!compared || foreign) && !c.same(m.Type(), current.Type())) {
 				changed(m.Name(), m, current)
 			}
-			if before, after := m.Signature().TypeParams(), current.Signature().TypeParams(); before.Len() == after.Len() {
-				constraints, _ := c.parameters(Event{Symbol: old.Name(), Member: m.Name(), OldObject: m, NewObject: current}, before, after)
-				events = append(events, constraints...)
-			}
+			parameters, _ := c.parameters(Event{Symbol: old.Name(), Member: m.Name(), OldObject: m, NewObject: current},
+				m.Signature().TypeParams(), current.Signature().TypeParams())
+			events = append(events, parameters...)
 		}
 	}
 	return append(events, c.addedMethods(old, a, b, compared)...)
