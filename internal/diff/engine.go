@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode"
 
@@ -401,10 +402,17 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		public := map[string]bool{}
 		// If only the new API exposes a type, report changes to that type
 		// only when the caller asks to compare imports. An unexported type
-		// that the old package lacks can be one with a new name, though.
+		// that the old package lacks can be one with a new name, though, if
+		// something that the old API exposes uses it.
+		used := sync.OnceValue(func() map[string]bool {
+			return compat.Expose([]*types.Package{newPackage}, func(object types.Object) bool {
+				_, exposed := oldExposure[oldPackage.Path()][object.Name()]
+				return exposed
+			}).Names(newPackage)
+		})
 		renamed := map[string]bool{}
 		for name, held := range newExposure[newPackage.Path()] {
-			if !token.IsExported(name) && oldPackage.Scope().Lookup(name) == nil {
+			if !token.IsExported(name) && oldPackage.Scope().Lookup(name) == nil && used()[name] {
 				renamed[name] = held
 			}
 		}
