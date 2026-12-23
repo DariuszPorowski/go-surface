@@ -334,7 +334,8 @@ func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
 		}
 		return false
 	case *types.Interface:
-		for method := range t.Methods() {
+		// A method of an embedded interface can mention t itself.
+		for method := range t.ExplicitMethods() {
 			if mentions(method.Type(), match) {
 				return true
 			}

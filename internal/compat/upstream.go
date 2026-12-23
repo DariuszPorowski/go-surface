@@ -22,6 +22,14 @@ type comparison struct {
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.
 	declared [2]*types.TypeParamList
+	// comparing lists the unfinished interface comparisons of same. A method
+	// can mention an unnamed interface that embeds the method's own one.
+	comparing *interfacePair
+}
+
+type interfacePair struct {
+	old, new *types.Interface
+	outer    *interfacePair
 }
 
 // runApidiff returns the changes that apidiff reports, or an error if it

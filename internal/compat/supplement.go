@@ -473,6 +473,12 @@ func (c comparison) same(a, b types.Type) bool {
 		if !ok || x.NumMethods() != y.NumMethods() || x.NumEmbeddeds() != y.NumEmbeddeds() {
 			return false
 		}
+		for pair := c.comparing; pair != nil; pair = pair.outer {
+			if pair.old == x && pair.new == y {
+				return true
+			}
+		}
+		c.comparing = &interfacePair{x, y, c.comparing}
 		for i := 0; i < x.NumMethods(); i++ {
 			if !c.sameName(x.Method(i), y.Method(i)) || !c.same(x.Method(i).Type(), y.Method(i).Type()) {
 				return false
