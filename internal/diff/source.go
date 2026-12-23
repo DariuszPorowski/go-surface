@@ -35,6 +35,9 @@ type Source struct {
 type Snapshot struct {
 	Root  string
 	Input Input
+	// Tag is the name of the tag that was requested, or empty if the snapshot
+	// has another commit, such as the merge base.
+	Tag string
 }
 
 // go-git's revision and history walkers have no context parameter. Guard their
@@ -274,7 +277,13 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 		if err != nil {
 			return empty, empty, cleanup, err
 		}
-		snapshots[i] = Snapshot{root, input}
+		snapshots[i] = Snapshot{Root: root, Input: input}
+		if source.Kind == "git" && *input.AnchorID == input.ID {
+			tag := strings.TrimPrefix(source.Ref, "refs/tags/")
+			if _, err := repositories[i].Reference(plumbing.NewTagReferenceName(tag), false); err == nil {
+				snapshots[i].Tag = tag
+			}
+		}
 	}
 	return snapshots[0], snapshots[1], cleanup, nil
 }

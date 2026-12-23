@@ -245,24 +245,29 @@ func DiscoverModules(old, new Snapshot, options LoadOptions) ([]ModuleMapping, e
 			mappings = append(mappings, members[key])
 		}
 	}
-	// In merge-base mode, the baseline can be older than the requested tag.
-	if anchor := old.Input.AnchorID; anchor != nil && *anchor == old.Input.ID {
-		for i := range mappings {
-			if mappings[i].BaselineVersion == nil && mappings[i].Old != "" {
-				mappings[i].BaselineVersion = taggedVersion(old.Input.Requested.Ref, mappings[i].Old)
-			}
+	for i := range mappings {
+		if mappings[i].BaselineVersion == nil && mappings[i].Old != "" {
+			mappings[i].BaselineVersion = taggedVersion(old, mappings[i].Old)
 		}
 	}
 	return mappings, nil
 }
 
-// taggedVersion returns the version that a release tag gives the module in
-// directory dir, or nil if ref is not such a tag. The tags of a nested module
-// start with its directory, without a major version suffix such as /v2.
-func taggedVersion(ref, dir string) *string {
-	tagDir, release := path.Split(strings.TrimPrefix(ref, "refs/tags/"))
+// taggedVersion returns the version that the snapshot's tag gives the module in
+// directory dir, or nil if it is not a release tag of that module. The tags of
+// a nested module start with its directory, without a major version suffix such
+// as /v2.
+func taggedVersion(snapshot Snapshot, dir string) *string {
+	tagDir, release := path.Split(snapshot.Tag)
 	moduleDir, _, _ := module.SplitPathVersion(path.Join("/", dir))
 	if release == "" || semver.Canonical(release) != release || path.Join("/", tagDir) != path.Join("/", moduleDir) {
+		return nil
+	}
+	// The tag can belong to a module with another major version. LoadModule
+	// reports a go.mod file that can't be read.
+	manifest, _ := os.ReadFile(filepath.Join(snapshot.Root, filepath.FromSlash(dir), "go.mod"))
+	_, major, _ := module.SplitPathVersion(modfile.ModulePath(manifest))
+	if module.CheckPathMajor(release, major) != nil {
 		return nil
 	}
 	return &release

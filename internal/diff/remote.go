@@ -184,10 +184,11 @@ func fetchSource(ctx context.Context, source Source, root string, repository *gi
 		}
 	}
 	remote := git.NewRemote(repository.Storer, &config.RemoteConfig{Name: "source", URLs: []string{source.Root}})
-	err = remote.FetchContext(ctx, &git.FetchOptions{
-		RefSpecs: []config.RefSpec{config.RefSpec("+" + ref + ":refs/go-surface/fetched")},
-		Tags:     plumbing.NoTags, ClientOptions: options,
-	})
+	refSpecs := []config.RefSpec{config.RefSpec("+" + ref + ":refs/go-surface/fetched")}
+	if strings.HasPrefix(ref, "refs/tags/") {
+		refSpecs = append(refSpecs, config.RefSpec("+"+ref+":"+ref))
+	}
+	err = remote.FetchContext(ctx, &git.FetchOptions{RefSpecs: refSpecs, Tags: plumbing.NoTags, ClientOptions: options})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return repository, "", fmt.Errorf("fetch requested Git revision: %w", errors.Join(err, ctx.Err()))
 	}
