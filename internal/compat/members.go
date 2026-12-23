@@ -155,8 +155,11 @@ func (c comparison) changedWhereDeclared(m *types.Func) bool {
 // package.
 func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared bool) []Event {
 	rule, class := "method.added", Compatible
-	if iface, ok := a.Underlying().(*types.Interface); ok && unexportedMethod(iface) == nil {
-		rule, class = "interface.method.added", Breaking
+	if iface, ok := a.Underlying().(*types.Interface); ok {
+		// Other packages can't implement an interface that this one seals.
+		if sealing := unexportedMethod(iface); sealing == nil || sealing.Pkg() != c.old {
+			rule, class = "interface.method.added", Breaking
+		}
 	}
 	var events []Event
 	seen := map[string]bool{}

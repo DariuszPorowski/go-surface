@@ -705,10 +705,10 @@ func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool
 		if sealing.Exported() || sealing.Pkg() != c.old {
 			return false
 		}
-		// An instance of a generic type can have the method, too.
+		// If a type or the constraint is generic, an instance can fit, too.
 		has := func(t types.Type, addressable bool) bool {
 			found := find(t, addressable, sealing)
-			return found != nil && (types.Identical(found.Type(), sealing.Type()) || mentionsTypeParam(found.Type()))
+			return found != nil && (types.Identical(found.Type(), sealing.Type()) || mentionsTypeParam(found.Type()) || mentionsTypeParam(sealing.Type()))
 		}
 		// An unnamed interface has no counterpart that could be checked.
 		if slices.ContainsFunc(c.public().unnamed, func(t *types.Interface) bool { return has(t, true) }) {
