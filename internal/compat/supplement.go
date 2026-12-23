@@ -697,13 +697,22 @@ func (c comparison) constraintSubset(old, new types.Type) bool {
 // can use has the added method, too. Other types can only get the unexported
 // method by embedding one of these.
 func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool {
-	has := func(t types.Type, addressable bool, method *types.Func) bool {
+	find := func(t types.Type, addressable bool, method *types.Func) *types.Func {
 		member, _, _ := types.LookupFieldOrMethod(t, addressable, method.Pkg(), method.Name())
-		found, ok := member.(*types.Func)
-		return ok && types.Identical(found.Type(), method.Type())
+		found, _ := member.(*types.Func)
+		return found
 	}
 	return slices.ContainsFunc(slices.Collect(old.Methods()), func(sealing *types.Func) bool {
 		if sealing.Exported() || sealing.Pkg() != c.old {
+			return false
+		}
+		// An instance of a generic type can have the method, too.
+		has := func(t types.Type, addressable bool) bool {
+			found := find(t, addressable, sealing)
+			return found != nil && (types.Identical(found.Type(), sealing.Type()) || mentionsTypeParam(found.Type()))
+		}
+		// Unnamed types have no counterpart that could be checked.
+		if slices.ContainsFunc(c.public().unnamed, func(t types.Type) bool { return has(t, true) }) {
 			return false
 		}
 		for name, held := range c.public().exposure[c.old.Path()] {
@@ -713,7 +722,13 @@ func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool
 			}
 			after := c.new.Scope().Lookup(name)
 			for _, addressable := range []bool{false, true} {
-				if has(before.Type(), addressable, sealing) && (after == nil || !has(after.Type(), addressable, added)) {
+				if !has(before.Type(), addressable) {
+					continue
+				}
+				if after == nil {
+					return false
+				}
+				if found := find(after.Type(), addressable, added); found == nil || !types.Identical(found.Type(), added.Type()) {
 					return false
 				}
 			}

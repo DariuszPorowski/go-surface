@@ -57,6 +57,9 @@ type exposer struct {
 	// usable holds the types whose fields and methods clients can use. They
 	// can't use those of a constraint, only satisfy it.
 	usable map[types.Object]bool
+	// unnamed holds the struct and interface types without a name whose values
+	// clients can hold.
+	unnamed []types.Type
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -111,7 +114,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 				e.visit(argument, members)
 			}
 		}
-		e.visitAs(t.Rhs(), self, members)
+		e.visitDefinition(t.Rhs(), self, members)
 	case *types.Named:
 		if e.only != nil && t.Obj().Pkg() != e.only {
 			return
@@ -121,7 +124,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		for argument := range t.TypeArgs().Types() {
 			e.visit(argument, members)
 		}
-		e.visit(t.Underlying(), members)
+		e.visitDefinition(t.Underlying(), members, members)
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
 				if method.Obj().Exported() {
@@ -150,6 +153,9 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			e.visit(v.Type(), members)
 		}
 	case *types.Struct:
+		if self {
+			e.unnamed = append(e.unnamed, t)
+		}
 		for field := range t.Fields() {
 			if field.Exported() {
 				e.visit(field.Type(), members)
@@ -160,6 +166,9 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			}
 		}
 	case *types.Interface:
+		if self {
+			e.unnamed = append(e.unnamed, t)
+		}
 		t.Complete()
 		for method := range t.Methods() {
 			// Clients cannot call an unexported method.
@@ -176,6 +185,16 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			e.visit(term.Type(), members)
 		}
 	}
+}
+
+// visitDefinition visits what a type name or alias stands for. Clients can hold
+// a struct or interface only under that name.
+func (e *exposer) visitDefinition(t types.Type, self, members bool) {
+	switch t.(type) {
+	case *types.Struct, *types.Interface:
+		self = false
+	}
+	e.visitAs(t, self, members)
 }
 
 // Names returns the names exposed in pkg; a nil pkg exposes nothing.
