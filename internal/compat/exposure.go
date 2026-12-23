@@ -36,7 +36,7 @@ func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool
 		for _, name := range pkg.Scope().Names() {
 			object := pkg.Scope().Lookup(name)
 			if (include == nil && object.Exported()) || (include != nil && include(object)) {
-				e.record(object, true)
+				e.record(object, true, true)
 				e.visit(object.Type(), true)
 			}
 		}
@@ -54,6 +54,9 @@ func ExposeMethod(method *types.Func) Exposure {
 
 type exposer struct {
 	exposure Exposure
+	// usable holds the types whose fields and methods clients can use. They
+	// can't use those of a constraint, only satisfy it.
+	usable map[types.Object]bool
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -62,13 +65,14 @@ type exposer struct {
 }
 
 func newExposer() *exposer {
-	return &exposer{exposure: Exposure{}, visited: map[types.Type]int{}}
+	return &exposer{exposure: Exposure{}, usable: map[types.Object]bool{}, visited: map[types.Type]int{}}
 }
 
-func (e *exposer) record(object types.Object, held bool) {
+func (e *exposer) record(object types.Object, held, usable bool) {
 	if object.Pkg() == nil {
 		return
 	}
+	e.usable[object] = e.usable[object] || usable
 	path := object.Pkg().Path()
 	if e.exposure[path] == nil {
 		e.exposure[path] = map[string]bool{}
@@ -99,7 +103,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	e.visited[t] = level
 	switch t := t.(type) {
 	case *types.Alias:
-		e.record(t.Obj(), self)
+		e.record(t.Obj(), self, members)
 		e.constraints(t.TypeParams())
 		// apidiff only looks at the type that the alias stands for.
 		if e.only == nil {
@@ -112,7 +116,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		if e.only != nil && t.Obj().Pkg() != e.only {
 			return
 		}
-		e.record(t.Obj(), self)
+		e.record(t.Obj(), self, members)
 		e.constraints(t.TypeParams())
 		for argument := range t.TypeArgs().Types() {
 			e.visit(argument, members)

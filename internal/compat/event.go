@@ -95,9 +95,13 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 	}
 	// Clients can't have used a type that only the new version exposes. If a
 	// selection only includes it there, check what the old version exposes.
-	public := sync.OnceValue(func() map[string]bool { return Expose([]*types.Package{old}, nil).Held(old) })
+	public := sync.OnceValue(func() *exposer {
+		e := newExposer()
+		e.expose([]*types.Package{old}, nil)
+		return e
+	})
 	for name := range newExposure.Held(new) {
-		if !held[name] && old.Scope().Lookup(name) != nil && public()[name] {
+		if !held[name] && old.Scope().Lookup(name) != nil && public().exposure[old.Path()][name] {
 			held[name] = true
 		}
 	}

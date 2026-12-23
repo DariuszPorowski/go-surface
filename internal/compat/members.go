@@ -65,8 +65,8 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 	} else if !old.Exported() {
 		events = append(events, c.comparabilityChange(a.Obj(), b.Obj())...)
 	}
-	removed := func(member types.Object) {
-		event := Event{RuleID: removedRule(member), Compatibility: Breaking, Symbol: old.Name(), Member: member.Name(),
+	removed := func(rule string, member types.Object) {
+		event := Event{RuleID: rule, Compatibility: Breaking, Symbol: old.Name(), Member: member.Name(),
 			OldObject: member, NewObject: current, Old: typeText(member, c.old), Reason: "removed"}
 		// The name can still exist: a method hides a promoted field or makes it
 		// ambiguous, and one with a pointer receiver replaces a value method.
@@ -85,7 +85,7 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 			}
 			next, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
 			if _, ok := next.(*types.Var); !ok {
-				removed(field)
+				removed("field.removed", field)
 			} else if c.overlooked(field.Type(), next.Type()) || (!compared && !c.same(field.Type(), next.Type())) {
 				changed(name, field, next)
 			}
@@ -118,7 +118,11 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 			next, _, _ := types.LookupFieldOrMethod(b, receiver != a, nil, m.Name())
 			current, ok := next.(*types.Func)
 			if !ok {
-				removed(m)
+				rule := "method.value.removed"
+				if receiver != a {
+					rule = "method.pointer.removed"
+				}
+				removed(rule, m)
 				continue
 			}
 			if c.overlooked(m.Type(), current.Type()) || (!c.same(m.Type(), current.Type()) && (!compared || !c.changedWhereDeclared(m))) {
@@ -154,11 +158,6 @@ func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared b
 	if iface, ok := a.Underlying().(*types.Interface); ok && unexportedMethod(iface) == nil {
 		rule, class = "interface.method.added", Breaking
 	}
-	hasMethod := func(t types.Type, name string) bool {
-		member, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
-		_, ok := member.(*types.Func)
-		return ok
-	}
 	var events []Event
 	seen := map[string]bool{}
 	for _, receiver := range []types.Type{b, types.NewPointer(b)} {
@@ -168,16 +167,31 @@ func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared b
 				continue
 			}
 			seen[m.Name()] = true
-			if declaring := receiverName(m); compared && declaring != nil && declaring.Pkg() == c.new {
-				if before := c.old.Scope().Lookup(declaring.Name()); before != nil && !hasMethod(before.Type(), m.Name()) {
-					continue
-				}
+			if compared && c.addedWhereDeclared(m) {
+				continue
 			}
 			events = append(events, Event{RuleID: rule, Compatibility: class, Symbol: old.Name(), Member: m.Name(),
 				OldObject: old, NewObject: m, New: typeText(m, c.new), Reason: "added"})
 		}
 	}
 	return events
+}
+
+// addedWhereDeclared reports whether a type of the compared package declares
+// the new method m and did not have it before.
+func (c comparison) addedWhereDeclared(m *types.Func) bool {
+	declaring := receiverName(m)
+	if declaring == nil || declaring.Pkg() != c.new {
+		return false
+	}
+	before := c.old.Scope().Lookup(declaring.Name())
+	return before != nil && !hasMethod(before.Type(), m.Name())
+}
+
+func hasMethod(t types.Type, name string) bool {
+	member, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
+	_, ok := member.(*types.Func)
+	return ok
 }
 
 func unexportedMethod(t *types.Interface) *types.Func {

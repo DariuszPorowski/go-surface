@@ -22,7 +22,7 @@ import (
 // parameter events, or by none when the constraints permit the same types.
 func (c comparison) supplement(reported []Event, selected, held map[string]bool) []Event {
 	names := slices.Sorted(maps.Keys(selected))
-	replaced := map[[2]string]bool{} // by symbol and member
+	replaced, removed := map[[2]string]bool{}, map[[2]string]bool{} // by symbol and member
 	typeChanged, comparabilityLost := map[string]bool{}, map[string]bool{}
 	for _, event := range reported {
 		if event.Member == "" {
@@ -36,8 +36,8 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 	}
 	unsealed := map[string][]string{}
 	reached := reachedByApidiff(c.old)
-	// promoted holds the added and the old methods of the changes that
-	// missedChanges reports for the types that promote them.
+	// promoted holds the methods whose changes missedChanges reports for the
+	// types that promote them: the new ones if they were added, or the old ones.
 	promoted := map[types.Object]bool{}
 	// If a module has a new path, or the constraints of a generic type reject
 	// more types, apidiff also reports every use of those types.
@@ -56,12 +56,16 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 			// apidiff skips a generic type if its constraints reject more types.
 			skipped := !reached[name] || (typeChanged[name] && typeParameters(oldObject.Type()).Len() > 0)
 			for _, event := range c.missedChanges(oldObject, newObject, !skipped) {
-				if method, ok := event.NewObject.(*types.Func); ok && event.Reason == "added" {
-					promoted[method.Origin()] = true
-				} else if event.TypeParameter != nil || event.RuleID == "type.parameter.arity.changed" {
+				before, _ := event.OldObject.(*types.Func)
+				after, _ := event.NewObject.(*types.Func)
+				switch {
+				case event.Reason == "added":
+					promoted[after.Origin()] = !c.addedWhereDeclared(after)
+				case event.TypeParameter != nil || event.RuleID == "type.parameter.arity.changed":
 					replaced[[2]string{name, event.Member}] = c.same(event.OldObject.Type(), event.NewObject.Type())
-				} else if method, ok := event.OldObject.(*types.Func); ok && event.RuleID == "type.changed" {
-					promoted[method.Origin()] = true
+				case before != nil:
+					promoted[before.Origin()] = true
+					removed[[2]string{name, event.Member}] = event.Reason == "removed"
 				}
 				missed = append(missed, event)
 			}
@@ -117,9 +121,14 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 		case "type.changed":
 			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] ||
 				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) })))
-		case "method.value.removed":
-			// Clients can only satisfy a constraint, and this one now accepts more types.
-			return !held[event.Symbol] && types.IsInterface(c.old.Scope().Lookup(event.Symbol).Type())
+		case "method.value.removed", "method.pointer.removed":
+			if removed[[2]string{event.Symbol, event.Member}] {
+				return true
+			}
+			// Clients can only satisfy a constraint, and this one now accepts
+			// more types. If it is embedded, they lose the promoted method.
+			object := c.old.Scope().Lookup(event.Symbol)
+			return !held[event.Symbol] && types.IsInterface(object.Type()) && (!c.public().usable[object] || promoted[event.OldObject])
 		case "method.added":
 			// A method added to an interface is compatible only for structs that embed it.
 			if slices.ContainsFunc(reported, func(other Event) bool {
@@ -697,9 +706,9 @@ func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool
 		if sealing.Exported() || sealing.Pkg() != c.old {
 			return false
 		}
-		for name := range c.public() {
+		for name, held := range c.public().exposure[c.old.Path()] {
 			before, ok := c.old.Scope().Lookup(name).(*types.TypeName)
-			if !ok {
+			if !held || !ok {
 				continue
 			}
 			after := c.new.Scope().Lookup(name)

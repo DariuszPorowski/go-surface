@@ -146,6 +146,11 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type u struct{};func(u)M(){};func F()u{return u{}}",
 			want: []string{"compatible method.added u.M: added"},
 		},
+		"promoted method hidden from values": {
+			old:  "type A struct{};func(*A)M(){};type T struct{*A}",
+			new:  "type A struct{};func(*A)M(){};type T struct{*A};func(*T)M(){}",
+			want: []string{"breaking method.value.removed T.M: removed"},
+		},
 		"another method promoted": {
 			old:  "type A struct{};func(A)M(int){};type B struct{A};type C struct{};type T struct{B;C}",
 			new:  "type A struct{};func(A)M(int){};type B struct{A};type C struct{};func(C)M(){};type T struct{B;C}",
