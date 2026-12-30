@@ -110,7 +110,8 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 				e.visit(argument, members)
 			}
 		}
-		e.visitDefinition(t.Rhs(), self, members)
+		// An alias of an unnamed struct still exposes its promoted methods.
+		e.visitAs(t.Rhs(), self, members)
 	case *types.Named:
 		if e.only != nil && t.Obj().Pkg() != e.only {
 			return
@@ -120,7 +121,13 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		for argument := range t.TypeArgs().Types() {
 			e.visit(argument, members)
 		}
-		e.visitDefinition(t.Underlying(), members, members)
+		// Clients hold a defined struct or interface under its own name.
+		switch underlying := t.Underlying().(type) {
+		case *types.Struct, *types.Interface:
+			e.visitAs(underlying, false, members)
+		default:
+			e.visit(underlying, members)
+		}
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
 				if method.Obj().Exported() {
@@ -178,16 +185,6 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			e.visit(term.Type(), members)
 		}
 	}
-}
-
-// visitDefinition visits what a type name or alias stands for. Clients can hold
-// a struct or interface only under that name.
-func (e *exposer) visitDefinition(t types.Type, self, members bool) {
-	switch t.(type) {
-	case *types.Struct, *types.Interface:
-		self = false
-	}
-	e.visitAs(t, self, members)
 }
 
 // Names returns the names exposed in pkg; a nil pkg exposes nothing.

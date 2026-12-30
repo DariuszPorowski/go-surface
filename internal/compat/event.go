@@ -98,17 +98,19 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 	}
 	// Clients can't have used a type that only the new version exposes. If a
 	// selection only includes it there, check what the old version exposes.
-	public := sync.OnceValue(func() *exposer {
-		e := newExposer()
-		e.expose([]*types.Package{old}, nil)
-		return e
-	})
+	public := func(pkg *types.Package) func() *exposer {
+		return sync.OnceValue(func() *exposer {
+			e := newExposer()
+			e.expose([]*types.Package{pkg}, nil)
+			return e
+		})
+	}
+	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new)}
 	for name := range newExposure.Held(new) {
-		if !held[name] && old.Scope().Lookup(name) != nil && public().exposure[old.Path()][name] {
+		if !held[name] && old.Scope().Lookup(name) != nil && c.public().exposure[old.Path()][name] {
 			held[name] = true
 		}
 	}
-	c := comparison{old: old, new: new, modules: modules, public: public}
 	var events []Event
 	if old.Name() != new.Name() {
 		events = append(events, Event{RuleID: "package.name.changed", Compatibility: Breaking,

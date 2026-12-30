@@ -14,8 +14,8 @@ import (
 type comparison struct {
 	old, new *types.Package
 	modules  Modules
-	// public returns what the whole old package exposes to clients.
-	public func() *exposer
+	// Whole-package exposure, including types outside a file selection.
+	public, newPublic func() *exposer
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
 	// declared holds the type parameters of the functions or methods whose

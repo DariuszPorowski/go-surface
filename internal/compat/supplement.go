@@ -73,7 +73,7 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 		if events, _ := c.parameters(Event{}, typeParameters(oldObject.Type()), typeParameters(newObject.Type())); slices.ContainsFunc(events, narrowed) {
 			repeated = append(repeated, name+"[")
 		}
-		if !oldObject.Exported() {
+		if !oldObject.Exported() && !held[name] {
 			continue
 		}
 		switch oldObject := oldObject.(type) {
@@ -91,16 +91,6 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 			if !ok {
 				continue
 			}
-			oldParams, newParams := typeParameters(oldObject.Type()), typeParameters(newObject.Type())
-			events, arity := c.parameters(Event{Symbol: name, OldObject: oldObject, NewObject: newObject}, oldParams, newParams)
-			if oldParams.Len()+newParams.Len() > 0 && (arity || c.sameDefinition(oldObject.Type(), newObject.Type())) {
-				replaced[[2]string{name}] = true
-			}
-			added = append(added, events...)
-			if !arity && oldParams.Len() > 0 && !comparabilityLost[name] && (!typeChanged[name] || replaced[[2]string{name}]) {
-				added = append(added, c.comparabilityChange(oldObject, newObject)...)
-			}
-			added = append(added, c.constraintChange(name, oldObject, newObject)...)
 			if owners, methods := c.foreignSealedAdditions(oldObject, newObject); len(methods) > 0 {
 				unsealed[name] = owners
 				for _, method := range methods {
@@ -111,6 +101,19 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 					}
 				}
 			}
+			if !oldObject.Exported() {
+				continue
+			}
+			oldParams, newParams := typeParameters(oldObject.Type()), typeParameters(newObject.Type())
+			events, arity := c.parameters(Event{Symbol: name, OldObject: oldObject, NewObject: newObject}, oldParams, newParams)
+			if oldParams.Len()+newParams.Len() > 0 && (arity || c.sameDefinition(oldObject.Type(), newObject.Type())) {
+				replaced[[2]string{name}] = true
+			}
+			added = append(added, events...)
+			if !arity && oldParams.Len() > 0 && !comparabilityLost[name] && (!typeChanged[name] || replaced[[2]string{name}]) {
+				added = append(added, c.comparabilityChange(oldObject, newObject)...)
+			}
+			added = append(added, c.constraintChange(name, oldObject, newObject)...)
 		}
 	}
 	implementers := slices.Sorted(maps.Keys(held))
@@ -431,7 +434,8 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Named)
 		if !ok {
 			_, basic := b.(*types.Basic)
-			return basic && c.likeApidiff && x.TypeArgs().Len() > 0 && x.Obj().Exported() && x.Obj().Pkg() == c.old
+			return basic && c.likeApidiff && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
+				(x.Obj().Exported() || c.stillExposed(x))
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
@@ -512,6 +516,18 @@ func (c comparison) same(a, b types.Type) bool {
 	default:
 		return types.Identical(a, b)
 	}
+}
+
+// A private instance may become a basic type consistently, but not if
+// another part of the API still uses the original instance.
+func (c comparison) stillExposed(old *types.Named) bool {
+	c.likeApidiff = false
+	for t, level := range c.newPublic().visited {
+		if named, ok := t.(*types.Named); ok && level == 2 && c.same(old, named) {
+			return true
+		}
+	}
+	return false
 }
 
 // declares reports whether the compared function or method itself, not its

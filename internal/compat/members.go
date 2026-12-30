@@ -3,6 +3,7 @@ package compat
 import (
 	"go/types"
 	"reflect"
+	"slices"
 )
 
 // overlooked reports whether a and b differ only in ways that apidiff doesn't
@@ -100,8 +101,23 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 	default:
 		if c.overlooked(a.Underlying(), b.Underlying()) || (!compared && !c.same(a.Underlying(), b.Underlying())) {
 			before, after := definition(a, c.old), definition(b, c.new)
-			events = append(events, Event{RuleID: "type.changed", Compatibility: Breaking, Symbol: old.Name(),
-				OldObject: old, NewObject: current, Old: &before, New: &after, Reason: "changed from " + before + " to " + after})
+			event := Event{RuleID: "type.changed", Compatibility: Breaking, Symbol: old.Name(),
+				OldObject: old, NewObject: current, Old: &before, New: &after, Reason: "changed from " + before + " to " + after}
+			switch from := underlying.(type) {
+			case *types.Basic:
+				if numericWidening(from.Kind(), b.Underlying().(*types.Basic).Kind()) {
+					event.RuleID, event.Compatibility = "numeric.underlying.widened", Compatible
+				}
+			case *types.Chan:
+				to := b.Underlying().(*types.Chan)
+				if c.same(from.Elem(), to.Elem()) {
+					event.RuleID = "channel.direction.changed"
+					if to.Dir() == types.SendRecv {
+						event.RuleID, event.Compatibility = "channel.direction.widened", Compatible
+					}
+				}
+			}
+			events = append(events, event)
 		}
 	}
 
@@ -136,6 +152,21 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 	return append(events, c.addedMethods(old, a, b, compared)...)
 }
 
+// Match apidiff's portable numeric ranges, independent of the host word size.
+func numericWidening(from, to types.BasicKind) bool {
+	for _, family := range [][]types.BasicKind{
+		{types.Int8, types.Int16, types.Int32, types.Int, types.Int64},
+		{types.Uint8, types.Uint16, types.Uint32, types.Uint, types.Uint64},
+		{types.Float32, types.Float64},
+		{types.Complex64, types.Complex128},
+	} {
+		if i := slices.Index(family, from); i >= 0 {
+			return slices.Contains(family[i+1:], to)
+		}
+	}
+	return false
+}
+
 // changedWhereDeclared reports whether a type of the compared package declares
 // the old method m and changed it. apidiff reports a changed method for the
 // type that declares it, even if another type now promotes a different method.
@@ -156,8 +187,8 @@ func (c comparison) changedWhereDeclared(m *types.Func) bool {
 func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared bool) []Event {
 	rule, class := "method.added", Compatible
 	if iface, ok := a.Underlying().(*types.Interface); ok {
-		// Other packages can't implement an interface that this one seals.
-		if sealing := unexportedMethod(iface); sealing == nil || sealing.Pkg() != c.old {
+		// foreignSealedAdditions handles interfaces sealed only by other packages.
+		if unexportedMethod(iface) == nil {
 			rule, class = "interface.method.added", Breaking
 		}
 	}
