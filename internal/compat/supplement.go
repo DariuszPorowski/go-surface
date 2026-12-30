@@ -706,12 +706,13 @@ func (c comparison) constraintSubset(old, new types.Type) bool {
 	return true
 }
 
-// sealedAddition reports whether adding a method to a constraint rejects no
-// type argument. That is the case if old has an unexported method of the
-// compared package, and every type of the package that has it and that clients
-// can use has the added method, too. Other types can only get the unexported
-// method by embedding one of these.
+// sealedAddition checks whether a private method that seals the constraint
+// also guarantees the added method. Clients can shadow an exported method
+// without losing the seal, even when every package type has both.
 func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool {
+	if added.Exported() || added.Pkg() != c.new {
+		return false
+	}
 	find := func(t types.Type, addressable bool, method *types.Func) *types.Func {
 		member, _, _ := types.LookupFieldOrMethod(t, addressable, method.Pkg(), method.Name())
 		found, _ := member.(*types.Func)
@@ -721,33 +722,58 @@ func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool
 		if sealing.Exported() || sealing.Pkg() != c.old {
 			return false
 		}
-		// If a type or the constraint is generic, an instance can fit, too.
-		has := func(t types.Type, addressable bool) bool {
-			found := find(t, addressable, sealing)
-			return found != nil && (types.Identical(found.Type(), sealing.Type()) || mentionsTypeParam(found.Type()) || mentionsTypeParam(sealing.Type()))
-		}
-		// An unnamed interface has no counterpart that could be checked.
-		if slices.ContainsFunc(c.public().unnamed, func(t *types.Interface) bool { return has(t, true) }) {
+		// An unnamed type has no named counterpart to check.
+		if slices.ContainsFunc(c.public().unnamed, func(t types.Type) bool {
+			found := find(t, true, sealing)
+			return found != nil && possibleSignature(found.Signature(), sealing.Signature())
+		}) {
 			return false
+		}
+		preserves := func(before, after types.Type, embeddable bool) bool {
+			for _, addressable := range []bool{false, true} {
+				seal := find(before, addressable, sealing)
+				var next *types.Func
+				if after != nil {
+					next = find(after, addressable, added)
+				}
+				// Embedding another type can make just the new method ambiguous.
+				if embeddable && seal == nil && next != nil {
+					return false
+				}
+				if seal != nil && possibleSignature(seal.Signature(), sealing.Signature()) &&
+					(next == nil || !types.Identical(next.Type(), added.Type())) {
+					return false
+				}
+			}
+			return true
 		}
 		for name, held := range c.public().exposure[c.old.Path()] {
 			before, ok := c.old.Scope().Lookup(name).(*types.TypeName)
 			if !held || !ok {
 				continue
 			}
-			after := c.new.Scope().Lookup(name)
-			for _, addressable := range []bool{false, true} {
-				if !has(before.Type(), addressable) {
-					continue
-				}
-				if after == nil {
-					return false
-				}
-				if found := find(after.Type(), addressable, added); found == nil || !types.Identical(found.Type(), added.Type()) {
+			var after types.Type
+			if next, ok := c.new.Scope().Lookup(name).(*types.TypeName); ok {
+				after = next.Type()
+			}
+			if !preserves(before.Type(), after, before.Exported()) {
+				return false
+			}
+			// A client declaration "type D api.T" inherits the methods of
+			// embedded fields, but not those declared directly on T.
+			if base, ok := before.Type().Underlying().(*types.Struct); ok && before.Exported() && after != nil {
+				if !preserves(base, after.Underlying(), true) {
 					return false
 				}
 			}
 		}
 		return true
 	})
+}
+
+// Instantiation can change parameter and result types on either side, but
+// cannot change their counts or turn a slice parameter into a variadic one.
+func possibleSignature(a, b *types.Signature) bool {
+	return a.Params().Len() == b.Params().Len() && a.Results().Len() == b.Results().Len() && a.Variadic() == b.Variadic() &&
+		(types.Identical(a, b) || mentionsTypeParam(a) || mentionsTypeParam(b))
 }

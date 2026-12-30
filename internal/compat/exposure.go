@@ -55,8 +55,8 @@ func ExposeMethod(method *types.Func) Exposure {
 
 type exposer struct {
 	exposure Exposure
-	// unnamed holds the interfaces without a name whose values clients can hold.
-	unnamed []*types.Interface
+	// Unnamed structs and interfaces can supply promoted methods, too.
+	unnamed []types.Type
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -156,6 +156,9 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			e.visit(v.Type(), members)
 		}
 	case *types.Struct:
+		if self {
+			e.unnamed = append(e.unnamed, t)
+		}
 		for field := range t.Fields() {
 			if field.Exported() {
 				e.visit(field.Type(), members)

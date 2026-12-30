@@ -70,9 +70,15 @@ place in the module. The new path is one finding (`module.path.changed`).
 Adding an interface method usually breaks implementations that lack it.
 Like apidiff, go-surface treats the addition as compatible if the interface
 already has an unexported method declared in its own package. Other
-packages can't declare that method themselves. The same goes for an interface
-used as a constraint, as long as every type of the package that has the
-unexported method has the new one, too.
+packages can't declare that method themselves.
+
+For a generic constraint, a new exported method can still reject callers'
+types. For example, `struct{ api.T; api.U }` can inherit `seal()` from `T`
+but have no unambiguous `M()` if both embedded types provide it. Adding
+`M()` to the constraint is therefore breaking. For a new private method,
+go-surface checks the types that can supply the seal, including methods
+promoted from embedded fields. If it can't establish that those types
+also supply the new method, it reports a narrower constraint.
 
 If all the unexported methods come from other packages, that exception
 doesn't apply. For example, with `type I interface{ other.Sealed }`, types
