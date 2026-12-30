@@ -523,12 +523,19 @@ func (c comparison) same(a, b types.Type) bool {
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
 	c.likeApidiff = false
-	for _, named := range c.newPublic().exposure[c.new.Path()][old.Obj().Name()].instances {
-		if c.same(old, named) {
-			return named
+	find := func(access Access) *types.Named {
+		for _, named := range access.instances {
+			if c.same(old, named) {
+				return named
+			}
 		}
+		return nil
 	}
-	return nil
+	name := old.Obj().Name()
+	if named := find(c.selectedNew[name]); named != nil {
+		return named
+	}
+	return find(c.newPublic().exposure[c.new.Path()][name])
 }
 
 // declares reports whether the compared function or method itself, not its

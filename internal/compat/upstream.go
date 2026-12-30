@@ -16,6 +16,8 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
+	// A selected caller can expose g[any] when the dependency only declares g[T].
+	selectedNew map[string]Access
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
 	// declared holds the type parameters of the functions or methods whose

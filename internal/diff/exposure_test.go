@@ -187,14 +187,17 @@ func TestPrivateInstanceSelection(t *testing.T) {
 	for _, side := range []struct{ root, field string }{{old, "T"}, {current, "[]T"}} {
 		testutil.Write(t, side.root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
 		testutil.Write(t, side.root, "internal/dep/dep.go", "package dep\ntype g[T any] struct{ v "+side.field+" }\nfunc New[T any]() g[T] { return g[T]{} }\n")
-		for file, decl := range map[string]string{"slice.go": "var A = dep.New[[]int]()", "int.go": "var B = dep.New[int]()"} {
+		for file, decl := range map[string]string{
+			"slice.go": "var A = dep.New[[]int]()", "int.go": "var B = dep.New[int]()",
+			"any.go": "var V = dep.New[any]()", "interface.go": "var W = dep.New[interface{ M() }]()",
+		} {
 			testutil.Write(t, side.root, file, "package api\nimport \"example.com/api/internal/dep\"\n"+decl+"\n")
 		}
 	}
-	for file, want := range map[string]APIChange{"slice.go": None, "int.go": Breaking} {
+	for file, want := range map[string]APIChange{"slice.go": None, "int.go": Breaking, "any.go": Breaking, "interface.go": Breaking} {
 		scope := Scope{Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{file}}}
 		result := analyzeFixturePair(t, old, current, LoadOptions{Scope: scope}, false)
-		if result.APIChange != want {
+		if result.APIChange != want || (want == Breaking && (len(result.Changes) != 1 || result.Changes[0].RuleID != "type.comparability.lost")) {
 			t.Errorf("%s: want %s, got %s: %+v", file, want, result.APIChange, result.Changes)
 		}
 	}

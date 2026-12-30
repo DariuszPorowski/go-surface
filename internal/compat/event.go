@@ -105,7 +105,7 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 			return e
 		})
 	}
-	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new)}
+	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()]}
 	access := map[string]Access{}
 	maps.Copy(access, oldExposure[old.Path()])
 	for name := range newExposure.Held(new) {

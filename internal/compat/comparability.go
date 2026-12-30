@@ -10,10 +10,16 @@ import (
 // Pointers and channels are comparable regardless of their element type.
 func (c comparison) comparableWhen(t types.Type, required map[int]bool) bool {
 	if param, ok := types.Unalias(t).(*types.TypeParam); ok {
+		// Inside a constraint term, a parameter could be comparable. Its
+		// enclosing slice, map or function never is. Don't follow recursive
+		// constraints or count a term's parameters as declaration arguments.
+		if required == nil {
+			return true
+		}
 		required[param.Index()] = true
 		set := c.typeSet(param.Constraint())
 		return set.all || slices.ContainsFunc(set.terms, func(t term) bool {
-			return types.Comparable(t.typ) || mentionsTypeParam(t.typ)
+			return c.comparableWhen(t.typ, nil)
 		})
 	}
 	switch u := t.Underlying().(type) {
@@ -67,12 +73,15 @@ func (c comparison) comparabilityChange(old, current *types.TypeName, instances 
 		// A generic producer can leave some of their arguments open.
 		var uncertain []Event
 		for _, a := range instances {
-			// The selection may expose g[int] through dep.New[int] even
-			// though the dependency's own declaration only mentions g[T].
+			if !c.comparableWhen(a, map[int]bool{}) {
+				continue
+			}
 			b, ok := c.counterpart(a)
 			if !ok {
+				// Interface literals cannot be reconstructed by counterpart.
 				named := c.exposedInstance(a)
 				if named == nil {
+					uncertain = []Event{event}
 					continue
 				}
 				b = named
@@ -83,9 +92,7 @@ func (c comparison) comparabilityChange(old, current *types.TypeName, instances 
 			if types.Comparable(a) {
 				return lost(a)
 			}
-			if mentionsTypeParam(a) && c.comparableWhen(a, map[int]bool{}) {
-				uncertain = []Event{event}
-			}
+			uncertain = []Event{event}
 		}
 		return uncertain
 	}
