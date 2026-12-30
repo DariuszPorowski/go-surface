@@ -129,9 +129,16 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 	for _, change := range differences {
 		// Upstream also compares types that clients reach only through
 		// unexported fields of unnamed structs; the exposure leaves them out.
-		if event, ok := c.translate(change); ok && selected[event.Symbol] {
-			reported = append(reported, event)
+		event, ok := c.translate(change)
+		if !ok || !selected[event.Symbol] {
+			continue
 		}
+		// An implementation loss belongs to the selection only if callers
+		// could use both the implementing type and the interface.
+		if restricted && event.RuleID == "interface.implementation.lost" && old.Scope().Lookup(event.Member) != nil && !selected[event.Member] {
+			continue
+		}
+		reported = append(reported, event)
 	}
 	events = append(events, c.supplement(reported, selected, access)...)
 	slices.SortFunc(events, func(a, b Event) int {

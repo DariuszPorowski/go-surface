@@ -10,7 +10,6 @@ import (
 	"go/token"
 	"go/types"
 	"io"
-	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -400,35 +399,8 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		}
 		oldPackage, newPackage := a.Types, b.Types
 		public := map[string]bool{}
-		// If only the new API exposes a type, report changes to that type
-		// only when the caller asks to compare imports. An unexported one can
-		// replace a type that the old API exposes, though.
-		exposed, current := oldExposure[oldPackage.Path()], newExposure[newPackage.Path()]
-		selected := maps.Clone(current)
-		maps.DeleteFunc(selected, func(name string, _ compat.Access) bool {
-			_, known := exposed[name]
-			return known || token.IsExported(name)
-		})
-		if len(selected) > 0 {
-			// An inferred variable such as var V = dep.New() can expose a
-			// private receiver. Start from names reachable on both sides,
-			// not every private declaration that still exists.
-			used := compat.Expose([]*types.Package{newPackage}, func(object types.Object) bool {
-				_, before := exposed[object.Name()]
-				_, after := current[object.Name()]
-				return before && after
-			}).Names(newPackage)
-			replaced := slices.ContainsFunc(slices.Collect(maps.Keys(exposed)), func(name string) bool { return !token.IsExported(name) && !used[name] })
-			maps.DeleteFunc(selected, func(name string, _ compat.Access) bool { return !replaced || !used[name] })
-		}
-		// Keep the concrete instances that both selections expose, even
-		// when the dependency only declares a generic result.
-		for name, access := range current {
-			if access.Held && exposed[name].Held {
-				selected[name] = access
-			}
-		}
-		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, compat.Exposure{newPackage.Path(): selected}, modules)
+		selected := dependencyExposure(oldPackage, newPackage, oldExposure, newExposure)
+		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, selected, modules)
 		for _, event := range events {
 			public[eventIdentity(event)] = true
 		}

@@ -219,17 +219,19 @@ func TestDependencyInventoryExcludesCommands(t *testing.T) {
 }
 
 func TestReplacedDependencyType(t *testing.T) {
-	for name, unused := range map[string][2]string{
+	for name, extra := range map[string]struct{ old, new, common string }{
 		"new":      {},
-		"existing": {"type source interface{ Read() }\n", ""},
-		"retained": {"type source interface{ Read() }\n", "type reader interface{ Read() }\n"},
+		"existing": {old: "type source interface{ Read() }\n"},
+		"retained": {old: "type source interface{ Read() }\n", new: "type reader interface{ Read() }\n"},
+		"still exposed": {new: "type reader interface{ Read() }\n",
+			common: "import \"iter\"\nfunc (Client) Readers() iter.Seq[reader] { return nil }\n"},
 	} {
 		roots := make([]string, 2)
-		for i, source := range []string{"type reader interface{ Read() }\nfunc (Client) Use(reader) {}\n", "type source interface{ Read(); Close() }\nfunc (Client) Use(source) {}\n"} {
+		for i, source := range []string{"type reader interface{ Read() }\nfunc (Client) Use(reader) {}\n" + extra.old, "type source interface{ Read(); Close() }\nfunc (Client) Use(source) {}\n" + extra.new} {
 			roots[i] = t.TempDir()
 			testutil.Write(t, roots[i], "go.mod", "module example.com/api\n\ngo 1.26.0\n")
 			testutil.Write(t, roots[i], "api.go", "package api\nimport \"example.com/api/internal/dep\"\nfunc New() dep.Client { return dep.Client{} }\n")
-			testutil.Write(t, roots[i], "internal/dep/dep.go", "package dep\ntype Client struct{}\n"+source+unused[i])
+			testutil.Write(t, roots[i], "internal/dep/dep.go", "package dep\n"+extra.common+"type Client struct{}\n"+source)
 		}
 		result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, false)
 		if len(result.Changes) != 1 || result.Changes[0].RuleID != "interface.method.added" || result.Changes[0].Origin != Exposed || result.APIChange != Breaking {
@@ -255,6 +257,21 @@ func (client) Use(`+side.param+`) {}
 	if len(result.Changes) != 1 || result.Changes[0].Origin != Exposed || result.Changes[0].RuleID != "interface.method.added" ||
 		result.APIChange != Breaking || result.DependencySummary.Breaking != 0 {
 		t.Fatalf("missed new Close requirement on V.Use: %+v", result.Changes)
+	}
+}
+
+func TestNewDependencyMethodDoesNotReplaceParameter(t *testing.T) {
+	old, current := t.TempDir(), t.TempDir()
+	for _, root := range []string{old, current} {
+		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/dep\"\nvar V dep.Client\n")
+		testutil.Write(t, root, "internal/dep/dep.go", "package dep\ntype Client struct{}\ntype reader interface{Read()}\nfunc(Client) Use(reader){}\nfunc Other(source){}\n")
+	}
+	testutil.Write(t, old, "internal/dep/source.go", "package dep\ntype source interface{Read()}\n")
+	testutil.Write(t, current, "internal/dep/source.go", "package dep\ntype source interface{Read();Close()}\nfunc(Client) Added(source){}\n")
+	result := analyzeFixturePair(t, old, current, LoadOptions{Scope: Scope{Kind: "module"}}, true)
+	if result.APIChange != Additive || result.Summary != (Counts{Compatible: 1}) || result.DependencySummary.Breaking == 0 {
+		t.Fatalf("first exposure via new method counted as a replacement: %+v", result.Changes)
 	}
 }
 
