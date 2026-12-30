@@ -36,7 +36,7 @@ func TestTransitivePublicExposure(t *testing.T) {
 	}
 	exposure := PublicExposure(loaded.Packages)
 	for _, name := range []string{"T", "hidden"} {
-		if !exposure["example.com/leaf"][name] {
+		if !exposure["example.com/leaf"][name].Held {
 			t.Fatalf("leaf %s is not exposed with values clients can hold", name)
 		}
 	}
@@ -178,6 +178,24 @@ func TestExposedUnexportedTypesAcrossScopes(t *testing.T) {
 					t.Fatalf("want %s with rule %q, got %s/%s: %+v", item.Expected, item.Rule, result.Status, result.APIChange, result.Changes)
 				}
 			})
+		}
+	}
+}
+
+func TestPrivateInstanceSelection(t *testing.T) {
+	old, current := t.TempDir(), t.TempDir()
+	for _, side := range []struct{ root, field string }{{old, "T"}, {current, "[]T"}} {
+		testutil.Write(t, side.root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, side.root, "internal/dep/dep.go", "package dep\ntype g[T any] struct{ v "+side.field+" }\nfunc New[T any]() g[T] { return g[T]{} }\n")
+		for file, decl := range map[string]string{"slice.go": "var A = dep.New[[]int]()", "int.go": "var B = dep.New[int]()"} {
+			testutil.Write(t, side.root, file, "package api\nimport \"example.com/api/internal/dep\"\n"+decl+"\n")
+		}
+	}
+	for file, want := range map[string]APIChange{"slice.go": None, "int.go": Breaking} {
+		scope := Scope{Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{file}}}
+		result := analyzeFixturePair(t, old, current, LoadOptions{Scope: scope}, false)
+		if result.APIChange != want {
+			t.Errorf("%s: want %s, got %s: %+v", file, want, result.APIChange, result.Changes)
 		}
 	}
 }

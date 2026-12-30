@@ -22,7 +22,7 @@ func (c comparison) overlooked(a, b types.Type) bool {
 // for another type, as of x/exp b60be12c2001. For example, it misses methods
 // that an interface loses with an embedded one. If compared is false, apidiff
 // has not compared the fields and methods of old at all.
-func (c comparison) missedChanges(old, current types.Object, compared bool) []Event {
+func (c comparison) missedChanges(old, current types.Object, compared bool, access Access) []Event {
 	var events []Event
 	changed := func(member string, a, b types.Object) {
 		before, after := typeText(a, c.old), typeText(b, c.new)
@@ -60,11 +60,11 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 		return events
 	}
 	if a.TypeParams().Len() == 0 {
-		if types.Comparable(a) && !types.Comparable(b) {
+		if access.Held && types.Comparable(a) && !types.Comparable(b) {
 			whole("type.comparability.lost", "old is comparable, new is not")
 		}
-	} else if !old.Exported() {
-		events = append(events, c.comparabilityChange(a.Obj(), b.Obj())...)
+	} else if !old.Exported() && access.Held {
+		events = append(events, c.comparabilityChange(a.Obj(), b.Obj(), access.instances)...)
 	}
 	removed := func(rule string, member types.Object) {
 		event := Event{RuleID: rule, Compatibility: Breaking, Symbol: old.Name(), Member: member.Name(),
@@ -89,6 +89,20 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 				removed("field.removed", field)
 			} else if c.overlooked(field.Type(), next.Type()) || (!compared && !c.same(field.Type(), next.Type())) {
 				changed(name, field, next)
+			}
+		}
+		if !compared {
+			for name := range exportedFieldNames(b) {
+				next, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
+				field, ok := next.(*types.Var)
+				if !ok {
+					continue
+				}
+				previous, _, _ := types.LookupFieldOrMethod(a, true, nil, name)
+				if _, existed := previous.(*types.Var); !existed {
+					events = append(events, Event{RuleID: "field.added", Compatibility: Compatible, Symbol: old.Name(), Member: name,
+						OldObject: old, NewObject: field, New: typeText(field, c.new), Reason: "added"})
+				}
 			}
 		}
 	case *types.Interface:
@@ -124,7 +138,7 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 	// Check T before *T: moving a method to a pointer receiver removes it
 	// from T's method set but leaves it in *T's.
 	seen := map[string]bool{}
-	for _, receiver := range []types.Type{a, types.NewPointer(a)} {
+	for _, receiver := range access.receivers(a) {
 		for method := range types.NewMethodSet(receiver).Methods() {
 			m := method.Obj().(*types.Func)
 			if !m.Exported() || seen[m.Name()] {
@@ -149,7 +163,14 @@ func (c comparison) missedChanges(old, current types.Object, compared bool) []Ev
 			events = append(events, parameters...)
 		}
 	}
-	return append(events, c.addedMethods(old, a, b, compared)...)
+	return append(events, c.addedMethods(old, a, b, compared, access)...)
+}
+
+func (access Access) receivers(t *types.Named) []types.Type {
+	if !access.Held && access.embeddedPointer {
+		return []types.Type{types.NewPointer(t)}
+	}
+	return []types.Type{t, types.NewPointer(t)}
 }
 
 // Match apidiff's portable numeric ranges, independent of the host word size.
@@ -184,7 +205,7 @@ func (c comparison) changedWhereDeclared(m *types.Func) bool {
 // reports a promoted one for the type that declares it. If compared is true,
 // it is left to apidiff unless that type didn't change or belongs to another
 // package.
-func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared bool) []Event {
+func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared bool, access Access) []Event {
 	rule, class := "method.added", Compatible
 	if iface, ok := a.Underlying().(*types.Interface); ok {
 		// foreignSealedAdditions handles interfaces sealed only by other packages.
@@ -194,10 +215,10 @@ func (c comparison) addedMethods(old types.Object, a, b *types.Named, compared b
 	}
 	var events []Event
 	seen := map[string]bool{}
-	for _, receiver := range []types.Type{b, types.NewPointer(b)} {
+	for _, receiver := range access.receivers(b) {
 		for method := range types.NewMethodSet(receiver).Methods() {
 			m := method.Obj().(*types.Func)
-			if !m.Exported() || seen[m.Name()] || hasMethod(a, m.Name()) {
+			if !m.Exported() || seen[m.Name()] || hasMethod(a, receiver != b, m.Name()) {
 				continue
 			}
 			seen[m.Name()] = true
@@ -219,11 +240,11 @@ func (c comparison) addedWhereDeclared(m *types.Func) bool {
 		return false
 	}
 	before := c.old.Scope().Lookup(declaring.Name())
-	return before != nil && !hasMethod(before.Type(), m.Name())
+	return before != nil && !hasMethod(before.Type(), pointerReceiver(m), m.Name())
 }
 
-func hasMethod(t types.Type, name string) bool {
-	member, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
+func hasMethod(t types.Type, addressable bool, name string) bool {
+	member, _, _ := types.LookupFieldOrMethod(t, addressable, nil, name)
 	_, ok := member.(*types.Func)
 	return ok
 }

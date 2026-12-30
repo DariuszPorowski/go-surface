@@ -2,14 +2,18 @@ package compat
 
 import "go/types"
 
-// Exposure records, by package path, the names of the package-level objects
-// that a selection of declarations exposes to clients, and whether clients can
-// hold values of each. An unexported type exposed only through an unexported
-// embedded field, an embedded interface, an unexported interface method or a
-// constraint offers clients its promoted fields and methods, not values of its
-// own. If the embedding type has no name, it counts as held, because changes
-// can only be reported for the embedded one.
-type Exposure map[string]map[string]bool
+// Exposure records how clients reach each package-level object, by package
+// path and name.
+type Exposure map[string]map[string]Access
+
+// Access distinguishes a value from members promoted through an inaccessible
+// embedded pointer. Only the former can lose comparability. For private generic
+// types, clients can use only the instances exposed by the selection.
+type Access struct {
+	Held            bool
+	embeddedPointer bool
+	instances       []*types.Named
+}
 
 // Expose returns what the package-level declarations of roots accepted by
 // include expose: the declarations themselves and every named type or alias,
@@ -37,7 +41,7 @@ func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool
 		for _, name := range pkg.Scope().Names() {
 			object := pkg.Scope().Lookup(name)
 			if (include == nil && object.Exported()) || (include != nil && include(object)) {
-				e.record(object, true)
+				e.record(object, Access{Held: true})
 				e.visit(object.Type(), true)
 			}
 		}
@@ -68,15 +72,22 @@ func newExposer() *exposer {
 	return &exposer{exposure: Exposure{}, visited: map[types.Type]int{}}
 }
 
-func (e *exposer) record(object types.Object, held bool) {
+func (e *exposer) record(object types.Object, access Access) {
 	if object.Pkg() == nil {
 		return
 	}
-	path := object.Pkg().Path()
-	if e.exposure[path] == nil {
-		e.exposure[path] = map[string]bool{}
+	e.exposure.add(object.Pkg().Path(), object.Name(), access)
+}
+
+func (e Exposure) add(path, name string, access Access) {
+	if e[path] == nil {
+		e[path] = map[string]Access{}
 	}
-	e.exposure[path][object.Name()] = e.exposure[path][object.Name()] || held
+	prev := e[path][name]
+	prev.Held = prev.Held || access.Held
+	prev.embeddedPointer = prev.embeddedPointer || access.embeddedPointer
+	prev.instances = append(prev.instances, access.instances...)
+	e[path][name] = prev
 }
 
 func (e *exposer) visit(t types.Type, held bool) { e.visitAs(t, held, held) }
@@ -102,7 +113,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	e.visited[t] = level
 	switch t := t.(type) {
 	case *types.Alias:
-		e.record(t.Obj(), self)
+		e.record(t.Obj(), Access{Held: self})
 		e.constraints(t.TypeParams())
 		// apidiff only looks at the type that the alias stands for.
 		if e.only == nil {
@@ -116,7 +127,11 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		if e.only != nil && t.Obj().Pkg() != e.only {
 			return
 		}
-		e.record(t.Obj(), self)
+		access := Access{Held: self}
+		if self && !t.Obj().Exported() && t.TypeArgs().Len() > 0 {
+			access.instances = []*types.Named{t}
+		}
+		e.record(t.Obj(), access)
 		e.constraints(t.TypeParams())
 		for argument := range t.TypeArgs().Types() {
 			e.visit(argument, members)
@@ -163,9 +178,15 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			if field.Exported() {
 				e.visit(field.Type(), members)
 			} else if field.Embedded() {
-				// Clients cannot select an unexported embedded field,
-				// only the fields and methods it promotes.
-				e.visitAs(field.Type(), self, members)
+				// An unnamed struct has no declaration to report changes on.
+				// An embedded value affects its comparability, a pointer does not.
+				p, pointer := types.Unalias(field.Type()).(*types.Pointer)
+				if self && pointer {
+					if named, ok := types.Unalias(p.Elem()).(*types.Named); ok {
+						e.record(named.Obj(), Access{embeddedPointer: true})
+					}
+				}
+				e.visitAs(field.Type(), self && !pointer, members)
 			}
 		}
 	case *types.Interface:
@@ -205,8 +226,8 @@ func (e Exposure) Names(pkg *types.Package) map[string]bool {
 func (e Exposure) Held(pkg *types.Package) map[string]bool {
 	names := map[string]bool{}
 	if pkg != nil {
-		for name, held := range e[pkg.Path()] {
-			if held {
+		for name, access := range e[pkg.Path()] {
+			if access.Held {
 				names[name] = true
 			}
 		}
@@ -214,14 +235,11 @@ func (e Exposure) Held(pkg *types.Package) map[string]bool {
 	return names
 }
 
-// Add merges other into e; clients can hold a value either exposure holds.
+// Add merges the declarations and instances exposed by either selection.
 func (e Exposure) Add(other Exposure) {
 	for path, names := range other {
-		if e[path] == nil {
-			e[path] = map[string]bool{}
-		}
-		for name, held := range names {
-			e[path][name] = e[path][name] || held
+		for name, access := range names {
+			e.add(path, name, access)
 		}
 	}
 }

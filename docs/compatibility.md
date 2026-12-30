@@ -124,6 +124,8 @@ and exits with code 2.
 
 If a private field of `Key[T any]` changes from `T` to `[]T`, you can no
 longer use `Key[int]` as a map key. go-surface reports `type.comparability.lost`.
+For a private type, only instances that callers can obtain count. For example,
+if the API returns only `key[[]int]`, it was never a valid map key.
 If the new requirements are stricter but the search can't establish whether
 an old map key still works, go-surface reports `type.comparability.unqualified`
 and marks the check incomplete.

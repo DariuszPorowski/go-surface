@@ -381,9 +381,11 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		baseline := PublicExposure(before)
 		for path, names := range newExposure {
 			path = modules.OldPath(path)
-			for name := range names {
-				if held, ok := baseline[path][name]; ok {
-					oldExposure.Add(compat.Exposure{path: {name: held}})
+			for name, current := range names {
+				// Do not import other files' instances of an already selected type.
+				prior, selected := oldExposure[path][name]
+				if access, ok := baseline[path][name]; ok && (!selected || (!prior.Held && current.Held)) {
+					oldExposure.Add(compat.Exposure{path: {name: access}})
 				}
 			}
 		}
@@ -402,7 +404,7 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		// only when the caller asks to compare imports. An unexported one can
 		// replace a type that the old API exposes, though.
 		exposed, replacements := oldExposure[oldPackage.Path()], maps.Clone(newExposure[newPackage.Path()])
-		maps.DeleteFunc(replacements, func(name string, _ bool) bool {
+		maps.DeleteFunc(replacements, func(name string, _ compat.Access) bool {
 			_, known := exposed[name]
 			return known || token.IsExported(name)
 		})
@@ -416,7 +418,7 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 				return before && after
 			}).Names(newPackage)
 			replaced := slices.ContainsFunc(slices.Collect(maps.Keys(exposed)), func(name string) bool { return !token.IsExported(name) && !used[name] })
-			maps.DeleteFunc(replacements, func(name string, _ bool) bool { return !replaced || !used[name] })
+			maps.DeleteFunc(replacements, func(name string, _ compat.Access) bool { return !replaced || !used[name] })
 		}
 		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, compat.Exposure{newPackage.Path(): replacements}, modules)
 		for _, event := range events {
@@ -493,7 +495,7 @@ func exposureForSelection(module *LoadedModule, options LoadOptions) (compat.Exp
 	}
 	exposure := publicExposure(module.Packages, func(object types.Object) bool { return object.Exported() && selected(object) })
 	full := PublicExposure(module.Packages)
-	methods, held := receiverMethods{}, map[[2]string]bool{}
+	methods, receivers := receiverMethods{}, map[[2]string]compat.Access{}
 	for _, pkg := range module.Packages {
 		for _, object := range pkg.TypesInfo.Defs {
 			method, ok := object.(*types.Func)
@@ -525,7 +527,7 @@ func exposureForSelection(module *LoadedModule, options LoadOptions) (compat.Exp
 				methods[key] = map[string]bool{}
 			}
 			methods[key][method.Name()] = true
-			held[key] = full[key[0]][key[1]]
+			receivers[key] = full[key[0]][key[1]]
 		}
 	}
 	for key := range methods {
@@ -533,8 +535,8 @@ func exposureForSelection(module *LoadedModule, options LoadOptions) (compat.Exp
 			delete(methods, key)
 		}
 	}
-	for key := range held {
-		exposure.Add(compat.Exposure{key[0]: {key[1]: held[key]}})
+	for key, access := range receivers {
+		exposure.Add(compat.Exposure{key[0]: {key[1]: access}})
 	}
 	return exposure, methods
 }

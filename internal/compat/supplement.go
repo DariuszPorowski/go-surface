@@ -20,7 +20,7 @@ import (
 // When a generic declaration's report is explained entirely by its type
 // parameters, the upstream whole-declaration change is replaced by the precise
 // parameter events, or by none when the constraints permit the same types.
-func (c comparison) supplement(reported []Event, selected, held map[string]bool) []Event {
+func (c comparison) supplement(reported []Event, selected map[string]bool, access map[string]Access) []Event {
 	names := slices.Sorted(maps.Keys(selected))
 	replaced, removed := map[[2]string]bool{}, map[[2]string]bool{} // by symbol and member
 	typeChanged, comparabilityLost := map[string]bool{}, map[string]bool{}
@@ -52,14 +52,14 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 		if oldObject == nil || newObject == nil {
 			continue
 		}
-		if held[name] {
+		if access[name].Held || access[name].embeddedPointer {
 			// apidiff skips a generic type if its constraints reject more types.
 			skipped := !reached[name] || (typeChanged[name] && typeParameters(oldObject.Type()).Len() > 0)
-			for _, event := range c.missedChanges(oldObject, newObject, !skipped) {
+			for _, event := range c.missedChanges(oldObject, newObject, !skipped, access[name]) {
 				before, _ := event.OldObject.(*types.Func)
 				after, _ := event.NewObject.(*types.Func)
 				switch {
-				case event.Reason == "added":
+				case event.Reason == "added" && after != nil:
 					promoted[after.Origin()] = !c.addedWhereDeclared(after)
 				case event.TypeParameter != nil || event.RuleID == "type.parameter.arity.changed":
 					replaced[[2]string{name, event.Member}] = c.same(event.OldObject.Type(), event.NewObject.Type())
@@ -73,7 +73,7 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 		if events, _ := c.parameters(Event{}, typeParameters(oldObject.Type()), typeParameters(newObject.Type())); slices.ContainsFunc(events, narrowed) {
 			repeated = append(repeated, name+"[")
 		}
-		if !oldObject.Exported() && !held[name] {
+		if !oldObject.Exported() && !access[name].Held {
 			continue
 		}
 		switch oldObject := oldObject.(type) {
@@ -111,16 +111,18 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 			}
 			added = append(added, events...)
 			if !arity && oldParams.Len() > 0 && !comparabilityLost[name] && (!typeChanged[name] || replaced[[2]string{name}]) {
-				added = append(added, c.comparabilityChange(oldObject, newObject)...)
+				added = append(added, c.comparabilityChange(oldObject, newObject, nil)...)
 			}
 			added = append(added, c.constraintChange(name, oldObject, newObject)...)
 		}
 	}
-	implementers := slices.Sorted(maps.Keys(held))
+	implementers := slices.DeleteFunc(names, func(name string) bool { return !access[name].Held })
 	added = append(added, c.implementations(implementers)...)
 	added = append(added, c.genericImplementations(implementers, reported)...)
 	superseded := func(event Event) bool {
 		switch event.RuleID {
+		case "type.comparability.lost":
+			return !access[event.Symbol].Held
 		case "type.changed":
 			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] ||
 				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) })))
@@ -130,7 +132,7 @@ func (c comparison) supplement(reported []Event, selected, held map[string]bool)
 			}
 			// Clients can only satisfy a constraint, and this one now accepts
 			// more types. missedChanges reports the types that embed it.
-			return !held[event.Symbol] && types.IsInterface(c.old.Scope().Lookup(event.Symbol).Type())
+			return !access[event.Symbol].Held && types.IsInterface(c.old.Scope().Lookup(event.Symbol).Type())
 		case "method.added":
 			// A method added to an interface is compatible only for structs that embed it.
 			if slices.ContainsFunc(reported, func(other Event) bool {
@@ -435,7 +437,7 @@ func (c comparison) same(a, b types.Type) bool {
 		if !ok {
 			_, basic := b.(*types.Basic)
 			return basic && c.likeApidiff && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
-				(x.Obj().Exported() || c.stillExposed(x))
+				(x.Obj().Exported() || c.exposedInstance(x) != nil)
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
@@ -518,16 +520,15 @@ func (c comparison) same(a, b types.Type) bool {
 	}
 }
 
-// A private instance may become a basic type consistently, but not if
-// another part of the API still uses the original instance.
-func (c comparison) stillExposed(old *types.Named) bool {
+// exposedInstance finds the same private instance in the new API, if any.
+func (c comparison) exposedInstance(old *types.Named) *types.Named {
 	c.likeApidiff = false
-	for t, level := range c.newPublic().visited {
-		if named, ok := t.(*types.Named); ok && level == 2 && c.same(old, named) {
-			return true
+	for _, named := range c.newPublic().exposure[c.new.Path()][old.Obj().Name()].instances {
+		if c.same(old, named) {
+			return named
 		}
 	}
-	return false
+	return nil
 }
 
 // declares reports whether the compared function or method itself, not its
@@ -747,9 +748,9 @@ func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool
 			}
 			return true
 		}
-		for name, held := range c.public().exposure[c.old.Path()] {
+		for name, access := range c.public().exposure[c.old.Path()] {
 			before, ok := c.old.Scope().Lookup(name).(*types.TypeName)
-			if !held || !ok {
+			if !access.Held || !ok {
 				continue
 			}
 			var after types.Type

@@ -116,6 +116,15 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type base int;func(base)M(){};type A struct{base};type B struct{*base}",
 			want: []string{"compatible method.added base.M: added"},
 		},
+		"members added behind an imported generic": {
+			old:  `import "iter";type entry struct{};func(*entry)M(){};var All iter.Seq[entry]`,
+			new:  `import "iter";type entry struct{Name string};func(entry)M(){};var All iter.Seq[entry]`,
+			want: []string{"compatible field.added entry.Name: added", "compatible method.added entry.M: added"},
+		},
+		"embedded pointer keeps its method": {
+			old: `import "iter";type entry struct{};func(entry)M(){};var All iter.Seq[struct{*entry}]`,
+			new: `import "iter";type entry struct{};func(*entry)M(){};var All iter.Seq[struct{*entry}]`,
+		},
 		"method changed on an embedded generic type": {
 			old:  "type G[T any] int;func(G[T])M(T){};type A struct{G[int]}",
 			new:  "type G[T any] int;func(G[T])M([]T){};type A struct{G[int]}",

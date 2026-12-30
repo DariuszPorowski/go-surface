@@ -85,7 +85,7 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 	if old == nil && new == nil {
 		return nil
 	}
-	selected, held := oldExposure.Names(old), oldExposure.Held(old)
+	selected := oldExposure.Names(old)
 	maps.Copy(selected, newExposure.Names(new))
 	if restricted && len(selected) == 0 {
 		return nil
@@ -106,9 +106,13 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 		})
 	}
 	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new)}
+	access := map[string]Access{}
+	maps.Copy(access, oldExposure[old.Path()])
 	for name := range newExposure.Held(new) {
-		if !held[name] && old.Scope().Lookup(name) != nil && c.public().exposure[old.Path()][name] {
-			held[name] = true
+		if !access[name].Held && old.Scope().Lookup(name) != nil {
+			if prior := c.public().exposure[old.Path()][name]; prior.Held {
+				access[name] = prior
+			}
 		}
 	}
 	var events []Event
@@ -129,7 +133,7 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 			reported = append(reported, event)
 		}
 	}
-	events = append(events, c.supplement(reported, selected, held)...)
+	events = append(events, c.supplement(reported, selected, access)...)
 	slices.SortFunc(events, func(a, b Event) int {
 		uninstantiated := func(e Event) int {
 			if e.Old != nil && strings.Contains(e.Reason, *e.Old) {
