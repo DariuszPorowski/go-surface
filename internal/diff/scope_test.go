@@ -132,6 +132,9 @@ func TestBaselineVersionFromTag(t *testing.T) {
 	for _, tc := range []struct{ tag, dir, path, want string }{
 		{"v0.3.0", ".", "", "v0.3.0"}, {"v2.0.0-rc.1", ".", "/v2", "v2.0.0-rc.1"}, {"v2.1.0", "v2", "/v2", "v2.1.0"},
 		{"tools/v0.4.0", "tools", "/tools", "v0.4.0"}, {"tools/v2.1.0", "tools/v2", "/tools/v2", "v2.1.0"},
+		// A directory named v2 is not necessarily the module's major suffix.
+		{"v1.5.0", "v2", "/other", ""}, {"v2/v1.5.0", "v2", "/other", "v1.5.0"},
+		{"tools/v3.1.0", "tools/v2", "/tools/v3", ""}, {"tools/v2/v3.1.0", "tools/v2", "/tools/v3", "v3.1.0"},
 		// Moving tags and tags of another module are no baseline.
 		{"", ".", "", ""}, {"v1", ".", "", ""}, {"release/v1.2.3", ".", "", ""}, {"v1.2.3", "tools", "/tools", ""},
 		{"tools/v0.4.0", ".", "", ""}, {"v1.5.0", "v2", "/v2", ""}, {"v2.0.0", ".", "", ""},

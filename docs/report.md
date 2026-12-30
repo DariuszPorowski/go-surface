@@ -110,7 +110,10 @@ how to version the change.
 `baselineVersion`, `scope` (`whole-module` or `selection`) and `caveats`.
 The baseline version comes from the [mapping file](../README.md#modules-and-replace-directives)
 or from the old revision if that's a release tag, such as `v1.2.3` for the
-root module or `tools/v1.2.3` for the module in `tools`. Otherwise it's `null`.
+root module or `tools/v1.2.3` for the module in `tools`. A module in
+`tools/v2` uses `tools/v2.1.0` only if its module path ends in `/v2`.
+Otherwise the tag prefix includes the full directory. If no baseline is
+available, the field is `null`.
 
 | Caveat | Meaning |
 | --- | --- |

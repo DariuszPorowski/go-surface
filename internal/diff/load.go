@@ -255,19 +255,28 @@ func DiscoverModules(old, new Snapshot, options LoadOptions) ([]ModuleMapping, e
 
 // taggedVersion returns the version that the snapshot's tag gives the module in
 // directory dir, or nil if it is not a release tag of that module. The tags of
-// a nested module start with its directory, without a major version suffix such
-// as /v2.
+// a nested module omit a trailing /vN directory only when it matches the
+// major version suffix declared in go.mod.
 func taggedVersion(snapshot Snapshot, dir string) *string {
 	tagDir, release := path.Split(snapshot.Tag)
-	moduleDir, _, _ := module.SplitPathVersion(path.Join("/", dir))
-	if release == "" || semver.Canonical(release) != release || path.Join("/", tagDir) != path.Join("/", moduleDir) {
+	if release == "" || semver.Canonical(release) != release {
 		return nil
 	}
 	// The tag can belong to a module with another major version. LoadModule
 	// reports a go.mod file that can't be read.
-	manifest, _ := os.ReadFile(filepath.Join(snapshot.Root, filepath.FromSlash(dir), "go.mod"))
-	_, major, _ := module.SplitPathVersion(modfile.ModulePath(manifest))
-	if module.CheckPathMajor(release, major) != nil {
+	manifest, err := os.ReadFile(filepath.Join(snapshot.Root, filepath.FromSlash(dir), "go.mod"))
+	if err != nil {
+		return nil
+	}
+	_, major, ok := module.SplitPathVersion(modfile.ModulePath(manifest))
+	if !ok || module.CheckPathMajor(release, major) != nil {
+		return nil
+	}
+	moduleDir := path.Join("/", dir)
+	if strings.HasPrefix(major, "/") {
+		moduleDir = strings.TrimSuffix(moduleDir, major)
+	}
+	if path.Join("/", tagDir) != path.Join("/", moduleDir) {
 		return nil
 	}
 	return &release
