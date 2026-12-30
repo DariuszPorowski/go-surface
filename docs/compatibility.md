@@ -76,9 +76,9 @@ For a generic constraint, a new exported method can still reject callers'
 types. For example, `struct{ api.T; api.U }` can inherit `seal()` from `T`
 but have no unambiguous `M()` if both embedded types provide it. Adding
 `M()` to the constraint is therefore breaking. For a new private method,
-go-surface checks the types that can supply the seal, including methods
-promoted from embedded fields. If it can't establish that those types
-also supply the new method, it reports a narrower constraint.
+go-surface checks whether an embedded field or method can make the new
+name ambiguous while the seal remains available. If it can't establish
+that callers keep both methods, it reports a narrower constraint.
 
 If all the unexported methods come from other packages, that exception
 doesn't apply. For example, with `type I interface{ other.Sealed }`, types

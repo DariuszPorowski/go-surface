@@ -721,36 +721,36 @@ func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool
 	if added.Exported() || added.Pkg() != c.new {
 		return false
 	}
-	find := func(t types.Type, addressable bool, method *types.Func) *types.Func {
-		member, _, _ := types.LookupFieldOrMethod(t, addressable, method.Pkg(), method.Name())
-		found, _ := member.(*types.Func)
-		return found
-	}
 	return slices.ContainsFunc(slices.Collect(old.Methods()), func(sealing *types.Func) bool {
 		if sealing.Exported() || sealing.Pkg() != c.old {
 			return false
 		}
 		// An unnamed type has no named counterpart to check.
 		if slices.ContainsFunc(c.public().unnamed, func(t types.Type) bool {
-			found := find(t, true, sealing)
-			return found != nil && possibleSignature(found.Signature(), sealing.Signature())
+			member, _, _ := types.LookupFieldOrMethod(t, true, sealing.Pkg(), sealing.Name())
+			found, ok := member.(*types.Func)
+			return ok && possibleSignature(found.Signature(), sealing.Signature())
 		}) {
 			return false
 		}
 		preserves := func(before, after types.Type, embeddable bool) bool {
 			for _, addressable := range []bool{false, true} {
-				seal := find(before, addressable, sealing)
-				var next *types.Func
+				member, sealPath, _ := types.LookupFieldOrMethod(before, addressable, sealing.Pkg(), sealing.Name())
+				seal, _ := member.(*types.Func)
+				var next types.Object
+				var path []int
 				if after != nil {
-					next = find(after, addressable, added)
+					next, path, _ = types.LookupFieldOrMethod(after, addressable, added.Pkg(), added.Name())
 				}
-				// Embedding another type can make just the new method ambiguous.
-				if embeddable && seal == nil && next != nil {
+				// A competing field or method can make just the new selector
+				// ambiguous if the seal is absent or at a different depth.
+				if embeddable && path != nil && (seal == nil || len(path) != len(sealPath)) {
 					return false
 				}
-				if seal != nil && possibleSignature(seal.Signature(), sealing.Signature()) &&
-					(next == nil || !types.Identical(next.Type(), added.Type())) {
-					return false
+				if seal != nil && possibleSignature(seal.Signature(), sealing.Signature()) {
+					if method, ok := next.(*types.Func); !ok || !types.Identical(method.Type(), added.Type()) {
+						return false
+					}
 				}
 			}
 			return true
