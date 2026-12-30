@@ -35,6 +35,7 @@ func (c comparison) supplement(reported []Event, selected map[string]bool, acces
 		}
 	}
 	unsealed := map[string][]string{}
+	checkedEmbeddings := map[string]bool{}
 	reached := reachedByApidiff(c.old)
 	// promoted holds the methods whose changes missedChanges reports for the
 	// types that promote them: the new ones if they were added, or the old ones.
@@ -55,7 +56,9 @@ func (c comparison) supplement(reported []Event, selected map[string]bool, acces
 		if access[name].Held || len(access[name].embeddings) > 0 {
 			// apidiff skips a generic type if its constraints reject more types.
 			skipped := !reached[name] || (typeChanged[name] && typeParameters(oldObject.Type()).Len() > 0)
-			for _, event := range c.missedChanges(oldObject, newObject, !skipped, access[name]) {
+			changes, checked := c.missedChanges(oldObject, newObject, !skipped, access[name])
+			checkedEmbeddings[name] = checked
+			for _, event := range changes {
 				before, _ := event.OldObject.(*types.Func)
 				after, _ := event.NewObject.(*types.Func)
 				switch {
@@ -121,8 +124,9 @@ func (c comparison) supplement(reported []Event, selected map[string]bool, acces
 	added = append(added, c.genericImplementations(implementers, reported)...)
 	superseded := func(event Event) bool {
 		if a := access[event.Symbol]; len(a.embeddings) > 0 && !a.Held {
-			// Only the enclosing struct's selectors and comparability matter.
-			return true
+			// apidiff can match renamed private fields that we couldn't pair.
+			// Keep its findings unless we checked all the enclosing structs.
+			return checkedEmbeddings[event.Symbol]
 		}
 		switch event.RuleID {
 		case "type.comparability.lost":

@@ -21,9 +21,11 @@ func (c comparison) overlooked(a, b types.Type) bool {
 // missedChanges reports what apidiff misses in the declaration old, or reports
 // for another type, as of x/exp b60be12c2001. For example, it misses methods
 // that an interface loses with an embedded one. If compared is false, apidiff
-// has not compared the fields and methods of old at all.
-func (c comparison) missedChanges(old, current types.Object, compared bool, access Access) []Event {
+// has not compared the fields and methods of old at all. The second result
+// says whether every enclosing unnamed struct had a matching new struct.
+func (c comparison) missedChanges(old, current types.Object, compared bool, access Access) ([]Event, bool) {
 	var events []Event
+	matched := 0
 	embeddings := c.selectedNew[old.Name()].embeddings
 	if len(access.embeddings) > 0 && len(embeddings) == 0 {
 		// The declaration may have moved out of the selected file.
@@ -42,13 +44,14 @@ func (c comparison) missedChanges(old, current types.Object, compared bool, acce
 					Reason: "the struct embedding " + old.Name() + " is no longer comparable"})
 			}
 			events = append(events, c.memberChanges(old, current, before.outer, after.outer, false, i)...)
+			matched++
 			break
 		}
 	}
-	if !access.Held {
-		return events
+	if access.Held {
+		events = append(events, c.declarationChanges(old, current, compared, access)...)
 	}
-	return append(events, c.declarationChanges(old, current, compared, access)...)
+	return events, matched == len(access.embeddings)
 }
 
 func (c comparison) declarationChanges(old, current types.Object, compared bool, access Access) []Event {
