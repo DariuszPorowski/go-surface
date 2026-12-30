@@ -444,7 +444,7 @@ func (c comparison) same(a, b types.Type) bool {
 		if !ok {
 			_, basic := b.(*types.Basic)
 			return basic && c.likeApidiff && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
-				(x.Obj().Exported() || c.exposedInstance(x) != nil)
+				(x.Obj().Exported() || c.exposedInstance(x) != nil || c.canProduce(x))
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
@@ -543,6 +543,41 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 		return named
 	}
 	return find(c.newPublic().exposure[c.new.Path()][name])
+}
+
+// canProduce checks whether a call such as A[int]() can still supply the
+// private instance that another declaration replaced with a basic type.
+func (c comparison) canProduce(old *types.Named) bool {
+	target, ok := c.counterpart(old)
+	if !ok {
+		return false
+	}
+	for _, sig := range c.newPublic().producers {
+		for i := range sig.Results().Len() {
+			result, ok := types.Unalias(sig.Results().At(i).Type()).(*types.Named)
+			if !ok || result.Obj().Pkg() != c.new || result.Obj().Name() != old.Obj().Name() {
+				continue
+			}
+			params := slices.Collect(sig.TypeParams().TypeParams())
+			inferred := map[*types.TypeParam][]types.Type{}
+			c.bind(result, target, params, inferred)
+			args := make([]types.Type, 0, len(params))
+			for _, p := range params {
+				if len(inferred[p]) != 1 {
+					break
+				}
+				args = append(args, inferred[p][0])
+			}
+			if len(args) != len(params) {
+				continue
+			}
+			instance, err := types.Instantiate(nil, sig, args, true)
+			if err == nil && types.Identical(instance.(*types.Signature).Results().At(i).Type(), target) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // declares reports whether the compared function or method itself, not its

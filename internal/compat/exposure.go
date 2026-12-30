@@ -61,6 +61,8 @@ type exposer struct {
 	exposure Exposure
 	// Unnamed structs and interfaces can supply promoted methods, too.
 	unnamed []types.Type
+	// Generic results can supply private instances not written out in the API.
+	producers []*types.Signature
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -162,6 +164,9 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Chan:
 		e.visit(t.Elem(), members)
 	case *types.Signature:
+		if members && t.TypeParams().Len() != 0 && t.Results().Len() != 0 {
+			e.producers = append(e.producers, t)
+		}
 		e.constraints(t.TypeParams())
 		e.constraints(t.RecvTypeParams())
 		e.visit(t.Params(), members)
