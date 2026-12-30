@@ -334,15 +334,7 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		moduleChange("module.path.changed", Incompatible, Pointer(old.Path), Pointer(new.Path),
 			fmt.Sprintf("The module path changed from %s to %s.", old.Path, new.Path))
 	}
-	var modules compat.Modules
-	if old != nil && new != nil {
-		modules = compat.Modules{Old: old.Path, New: new.Path, Kept: map[string]bool{}}
-		for path := range new.All {
-			if oldPath := modules.OldPath(path); oldPath != path && new.All[oldPath] != nil {
-				modules.Kept[oldPath] = true
-			}
-		}
-	}
+	modules := modulePaths(old, new)
 	oldExposure, oldMethods := exposureForSelection(old, options)
 	newExposure, newMethods := exposureForSelection(new, options)
 	for _, relative := range unionKeys(before, after) {
@@ -415,9 +407,12 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 			return known || token.IsExported(name)
 		})
 		if len(replacements) > 0 {
+			// A private declaration can remain in the package after the API
+			// stops using it. Follow only surviving public entry points.
 			used := compat.Expose([]*types.Package{newPackage}, func(object types.Object) bool {
-				_, ok := exposed[object.Name()]
-				return ok
+				_, before := exposed[object.Name()]
+				_, after := newExposure[newPackage.Path()][object.Name()]
+				return object.Exported() && before && after
 			}).Names(newPackage)
 			replaced := slices.ContainsFunc(slices.Collect(maps.Keys(exposed)), func(name string) bool { return !token.IsExported(name) && !used[name] })
 			maps.DeleteFunc(replacements, func(name string, _ bool) bool { return !replaced || !used[name] })
@@ -438,6 +433,27 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		}
 	}
 	return changes
+}
+
+func modulePaths(old, new *LoadedModule) compat.Modules {
+	if old == nil || new == nil || old.Path == new.Path {
+		return compat.Modules{}
+	}
+	m := compat.Modules{Old: old.Path, New: new.Path, Moved: map[string]string{}, Kept: map[string]bool{}}
+	for path, pkg := range new.All {
+		if pkg.Module == nil || pkg.Module.Path != new.Path {
+			continue
+		}
+		oldPath := old.Path + strings.TrimPrefix(path, new.Path)
+		if prev := old.All[oldPath]; prev == nil || prev.Module == nil || prev.Module.Path != old.Path {
+			continue
+		}
+		m.Moved[path] = oldPath
+		if new.All[oldPath] != nil {
+			m.Kept[oldPath] = true
+		}
+	}
+	return m
 }
 
 func unionKeys[T any](old, new map[string]T) []string {

@@ -43,6 +43,9 @@ type Event struct {
 // one that gains /v2, does not make every type of the module a different one.
 type Modules struct {
 	Old, New string
+	// Moved maps new import paths to old ones for packages owned by the
+	// compared module on both sides. A nested module can share its prefix.
+	Moved map[string]string
 	// Kept holds the paths of old packages that the new version still imports
 	// although it has its own version of them, such as api next to api/v2.
 	// The own packages are the ones that correspond to the old ones.
@@ -52,8 +55,8 @@ type Modules struct {
 // OldPath returns the import path in the old version of the package that has
 // path in the new one.
 func (m Modules) OldPath(path string) string {
-	if rest, ok := strings.CutPrefix(path, m.New); ok && m.New != "" && (rest == "" || rest[0] == '/') {
-		return m.Old + rest
+	if old, ok := m.Moved[path]; ok {
+		return old
 	}
 	return path
 }

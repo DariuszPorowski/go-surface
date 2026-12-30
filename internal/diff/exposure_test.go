@@ -198,16 +198,20 @@ func TestDependencyInventoryExcludesCommands(t *testing.T) {
 }
 
 func TestReplacedDependencyType(t *testing.T) {
-	for name, unused := range map[string]string{"new": "", "existing": "type source interface{ Read() }\n"} {
+	for name, unused := range map[string][2]string{
+		"new":      {},
+		"existing": {"type source interface{ Read() }\n", ""},
+		"retained": {"type source interface{ Read() }\n", "type reader interface{ Read() }\n"},
+	} {
 		roots := make([]string, 2)
-		for i, source := range []string{"type reader interface{ Read() }\nfunc (Client) Use(reader) {}\n" + unused, "type source interface{ Read(); Close() }\nfunc (Client) Use(source) {}\n"} {
+		for i, source := range []string{"type reader interface{ Read() }\nfunc (Client) Use(reader) {}\n", "type source interface{ Read(); Close() }\nfunc (Client) Use(source) {}\n"} {
 			roots[i] = t.TempDir()
 			testutil.Write(t, roots[i], "go.mod", "module example.com/api\n\ngo 1.26.0\n")
 			testutil.Write(t, roots[i], "api.go", "package api\nimport \"example.com/api/internal/dep\"\nfunc New() dep.Client { return dep.Client{} }\n")
-			testutil.Write(t, roots[i], "internal/dep/dep.go", "package dep\ntype Client struct{}\n"+source)
+			testutil.Write(t, roots[i], "internal/dep/dep.go", "package dep\ntype Client struct{}\n"+source+unused[i])
 		}
 		result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, false)
-		if len(result.Changes) != 1 || result.Changes[0].RuleID != "interface.method.added" || result.APIChange != Breaking {
+		if len(result.Changes) != 1 || result.Changes[0].RuleID != "interface.method.added" || result.Changes[0].Origin != Exposed || result.APIChange != Breaking {
 			t.Errorf("%s interface with another method: %+v", name, result.Changes)
 		}
 	}

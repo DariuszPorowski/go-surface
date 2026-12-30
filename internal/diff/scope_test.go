@@ -259,6 +259,30 @@ func TestModulePathChangeWithOldDependency(t *testing.T) {
 	}
 }
 
+func TestModulePathChangeWithIndependentDependency(t *testing.T) {
+	old, current := t.TempDir(), t.TempDir()
+	const codec = "example.com/api/v2/codec"
+	for _, side := range []struct{ root, path, extra string }{
+		{old, "example.com/api", "Field int"},
+		{current, "example.com/api/v2", ""},
+	} {
+		testutil.Write(t, side.root, "go.mod", "module "+side.path+"\n\ngo 1.26.0\nrequire "+codec+" v0.0.0\nreplace "+codec+" => ./codec\n")
+		testutil.Write(t, side.root, "api.go", "package api\nimport \""+codec+"\"\nfunc New() codec.T { return codec.T{} }\n")
+		testutil.Write(t, side.root, "codec/go.mod", "module "+codec+"\n\ngo 1.26.0\n")
+		testutil.Write(t, side.root, "codec/codec.go", "package codec\ntype T struct{"+side.extra+"}\n")
+	}
+	testutil.Write(t, old, "codec/unused.go", "package codec\nfunc Unused() {}\n")
+	load := LoadOptions{Scope: Scope{Kind: "module", Selectors: Selectors{Modules: []string{"."}}}}
+	result := analyzeFixturePair(t, old, current, load, true)
+	for rule, origin := range map[string]Origin{"field.removed": Exposed, "declaration.removed": DependencyOnly} {
+		if !slices.ContainsFunc(result.Changes, func(c Change) bool {
+			return c.RuleID == rule && c.Origin == origin && c.Package != nil && *c.Package == codec
+		}) {
+			t.Errorf("missing %s in %s: %+v", rule, codec, result.Changes)
+		}
+	}
+}
+
 func TestRootModuleToWorkspace(t *testing.T) {
 	old, current := t.TempDir(), t.TempDir()
 	testutil.Write(t, old, "go.mod", "module example.com/original\n\ngo 1.26.0\n")
