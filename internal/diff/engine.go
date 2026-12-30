@@ -407,12 +407,13 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 			return known || token.IsExported(name)
 		})
 		if len(replacements) > 0 {
-			// A private declaration can remain in the package after the API
-			// stops using it. Follow only surviving public entry points.
+			// An inferred variable such as var V = dep.New() can expose a
+			// private receiver. Start from names reachable on both sides,
+			// not every private declaration that still exists.
 			used := compat.Expose([]*types.Package{newPackage}, func(object types.Object) bool {
 				_, before := exposed[object.Name()]
 				_, after := newExposure[newPackage.Path()][object.Name()]
-				return object.Exported() && before && after
+				return before && after
 			}).Names(newPackage)
 			replaced := slices.ContainsFunc(slices.Collect(maps.Keys(exposed)), func(name string) bool { return !token.IsExported(name) && !used[name] })
 			maps.DeleteFunc(replacements, func(name string, _ bool) bool { return !replaced || !used[name] })

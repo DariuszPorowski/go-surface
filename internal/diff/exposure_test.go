@@ -217,6 +217,26 @@ func TestReplacedDependencyType(t *testing.T) {
 	}
 }
 
+func TestReplacedDependencyTypeOnPrivateReceiver(t *testing.T) {
+	old, current := t.TempDir(), t.TempDir()
+	for _, side := range []struct{ root, param string }{{old, "reader"}, {current, "source"}} {
+		testutil.Write(t, side.root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, side.root, "api.go", "package api\nimport \"example.com/api/internal/dep\"\nvar V = dep.New()\n")
+		testutil.Write(t, side.root, "internal/dep/dep.go", `package dep
+type client struct{}
+func New() client { return client{} }
+type reader interface{ Read() }
+type source interface{ Read(); Close() }
+func (client) Use(`+side.param+`) {}
+`)
+	}
+	result := analyzeFixturePair(t, old, current, LoadOptions{Scope: Scope{Kind: "module"}}, true)
+	if len(result.Changes) != 1 || result.Changes[0].Origin != Exposed || result.Changes[0].RuleID != "interface.method.added" ||
+		result.APIChange != Breaking || result.DependencySummary.Breaking != 0 {
+		t.Fatalf("missed new Close requirement on V.Use: %+v", result.Changes)
+	}
+}
+
 func TestDependencyFirstExposed(t *testing.T) {
 	old, current := t.TempDir(), t.TempDir()
 	for _, root := range []string{old, current} {
