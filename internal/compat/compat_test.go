@@ -43,6 +43,14 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	if events := ChangesSelected(old, moved, only(old, "New"), nil, Modules{}); len(events) != 0 {
 		t.Fatal("declaration movement became removal", events)
 	}
+	old = checkAPI(t, "type i interface{M()};var V struct{i}")
+	moved = checkAPI(t, "type i interface{};var V struct{i}")
+	for _, pair := range [][2]Exposure{{only(old, "V"), nil}, {nil, only(moved, "V")}} {
+		events := ChangesSelected(old, moved, pair[0], pair[1], Modules{})
+		if len(events) != 1 || events[0].RuleID != "method.value.removed" || events[0].Member != "M" {
+			t.Errorf("moving V hid the removal of V.M: %+v", events)
+		}
+	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {
@@ -142,6 +150,16 @@ func TestFindingSubjects(t *testing.T) {
 			old:  "type hidden struct{};var V struct{*hidden};func New()*hidden{return nil}",
 			new:  "type hidden int;var V struct{*hidden};func New()*hidden{return nil}",
 			want: []string{"breaking type.changed hidden: changed from struct{} to int"},
+		},
+		"new ambiguity is a loss, not an addition": {
+			old:  "type a int;type b int;func(a)M(){};var V struct{a;b}",
+			new:  "type a int;type b int;func(a)M(){};func(b)M(){};var V struct{a;b}",
+			want: []string{"breaking method.value.removed a.M: removed"},
+		},
+		"only one of two enclosing structs loses comparability": {
+			old:  "type hidden struct{x int};var A struct{hidden;Data []int};var B struct{hidden}",
+			new:  "type hidden struct{x []int};var A struct{hidden;Data []int};var B struct{hidden}",
+			want: []string{"breaking type.comparability.lost hidden: the struct embedding hidden is no longer comparable"},
 		},
 		"method changed on an embedded generic type": {
 			old:  "type G[T any] int;func(G[T])M(T){};type A struct{G[int]}",

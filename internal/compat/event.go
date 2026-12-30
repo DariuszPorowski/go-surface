@@ -108,11 +108,19 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()]}
 	access := map[string]Access{}
 	maps.Copy(access, oldExposure[old.Path()])
-	for name := range newExposure.Held(new) {
-		if !access[name].Held && old.Scope().Lookup(name) != nil {
-			if prior := c.public().exposure[old.Path()][name]; prior.Held {
-				access[name] = prior
+	for name, next := range c.selectedNew {
+		previous := access[name]
+		needValue := next.Held && !previous.Held
+		needOuter := len(next.embeddings) > 0 && len(previous.embeddings) == 0
+		if (needValue || needOuter) && old.Scope().Lookup(name) != nil {
+			prior := c.public().exposure[old.Path()][name]
+			if needValue && prior.Held {
+				previous = prior
 			}
+			if needOuter {
+				previous.embeddings = prior.embeddings
+			}
+			access[name] = previous
 		}
 	}
 	var events []Event

@@ -6,13 +6,18 @@ import "go/types"
 // path and name.
 type Exposure map[string]map[string]Access
 
-// Access distinguishes a value from members promoted through an inaccessible
-// embedded pointer. Only the former can lose comparability. For private generic
-// types, clients can use only the instances exposed by the selection.
+// Access distinguishes a value from fields and methods promoted by an
+// unnamed struct. For private generic types, clients can use only the
+// instances exposed by the selection.
 type Access struct {
-	Held            bool
-	embeddedPointer bool
-	instances       []*types.Named
+	Held       bool
+	embeddings []embedding
+	instances  []*types.Named
+}
+
+type embedding struct {
+	outer *types.Struct
+	index int
 }
 
 // Expose returns what the package-level declarations of roots accepted by
@@ -87,7 +92,7 @@ func (e Exposure) add(path, name string, access Access) {
 	}
 	prev := e[path][name]
 	prev.Held = prev.Held || access.Held
-	prev.embeddedPointer = prev.embeddedPointer || access.embeddedPointer
+	prev.embeddings = append(prev.embeddings, access.embeddings...)
 	prev.instances = append(prev.instances, access.instances...)
 	e[path][name] = prev
 }
@@ -179,19 +184,23 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		if self {
 			e.unnamed = append(e.unnamed, t)
 		}
-		for field := range t.Fields() {
+		for i := range t.NumFields() {
+			field := t.Field(i)
+			if self && field.Embedded() {
+				// Resolve selectors on the whole struct, where another
+				// embedded field may shadow them or make them ambiguous.
+				base := types.Unalias(field.Type())
+				if pointer, ok := base.(*types.Pointer); ok {
+					base = types.Unalias(pointer.Elem())
+				}
+				if named, ok := base.(*types.Named); ok {
+					e.record(named.Obj(), Access{embeddings: []embedding{{t, i}}})
+				}
+			}
 			if field.Exported() {
 				e.visit(field.Type(), members)
 			} else if field.Embedded() {
-				// An unnamed struct has no declaration to report changes on.
-				// An embedded value affects its comparability, a pointer does not.
-				p, pointer := types.Unalias(field.Type()).(*types.Pointer)
-				if self && pointer {
-					if named, ok := types.Unalias(p.Elem()).(*types.Named); ok {
-						e.record(named.Obj(), Access{embeddedPointer: true})
-					}
-				}
-				e.visitAs(field.Type(), self && !pointer, members)
+				e.visitAs(field.Type(), false, members)
 			}
 		}
 	case *types.Interface:

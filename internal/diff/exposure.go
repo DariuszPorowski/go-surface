@@ -34,7 +34,7 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 	checkReplacements := false
 	for name, access := range next {
 		if prior, known := previous[name]; known {
-			if prior.Held && access.Held {
+			if prior.Held || !access.Held {
 				selected[current.Path()][name] = access
 			}
 		} else if !token.IsExported(name) {

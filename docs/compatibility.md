@@ -16,6 +16,11 @@ breaks that call. Callers can't name the type to instantiate it themselves,
 so go-surface checks type parameters and constraints only on exported
 declarations.
 
+If a public value has type `struct{ hidden }`, callers can't select `hidden`.
+They can use the fields and methods it promotes, and compare the enclosing
+struct if all its fields are comparable. Adding a second promoted method
+with the same name can break an existing call by making it ambiguous.
+
 If your API already returned a dependency's type, removing one of its
 methods can break your callers. If the new version exposes that type for
 the first time, callers couldn't have relied on the method through your API.
