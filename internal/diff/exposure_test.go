@@ -240,6 +240,51 @@ func TestReplacedDependencyType(t *testing.T) {
 	}
 }
 
+func TestNestedDependencyReplacement(t *testing.T) {
+	for name, use := range map[string][2]string{
+		"unnamed result": {
+			"func(Client) Get() interface{ Use(reader) } { return nil }",
+			"func(Client) Get() interface{ Use(source) } { return nil }",
+		},
+		"unnamed parameter": {
+			"func(Client) Set(interface{ Use(reader) }) {}",
+			"func(Client) Set(interface{ Use(source) }) {}",
+		},
+		"renamed result field": {
+			"func(Client) Box() oldBox { return oldBox{} }",
+			"func(Client) Box() newBox { return newBox{} }",
+		},
+		"renamed result method": {
+			"func(Client) Get() *oldClient { return nil }",
+			"func(Client) Get() *newClient { return nil }",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			roots := [2]string{t.TempDir(), t.TempDir()}
+			for i, root := range roots {
+				testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+				testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/dep\"\nvar V dep.Client\n")
+				testutil.Write(t, root, "internal/dep/dep.go", `package dep
+type Client struct{}
+type reader interface{ Read() }
+type source interface{ Read(); Close() }
+type oldBox struct{ Next *oldBox; Value reader }
+type newBox struct{ Next *newBox; Value source }
+type oldClient struct{}
+type newClient struct{}
+func (*oldClient) Use(reader) {}
+func (*newClient) Use(source) {}
+`+use[i]+"\n")
+			}
+			result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, false)
+			if len(result.Changes) != 1 || result.APIChange != Breaking || result.Changes[0].Origin != Exposed ||
+				result.Changes[0].RuleID != "interface.method.added" || result.Changes[0].Details.Member == nil || *result.Changes[0].Details.Member != "Close" {
+				t.Fatalf("expected an exposed Close requirement: %+v", result.Changes)
+			}
+		})
+	}
+}
+
 func TestReplacedDependencyTypeOnPrivateReceiver(t *testing.T) {
 	old, current := t.TempDir(), t.TempDir()
 	for _, side := range []struct{ root, param string }{{old, "reader"}, {current, "source"}} {

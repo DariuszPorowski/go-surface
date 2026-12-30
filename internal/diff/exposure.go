@@ -47,23 +47,46 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 
 	// Compare each surviving use, not the union of reachable names: Use may
 	// change its parameter even though Readers still returns the old type.
+	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
+	matchMethods := func(a, b types.Type) {
+		for method := range types.NewMethodSet(a).Methods() {
+			if !method.Obj().Exported() {
+				continue
+			}
+			other, _, _ := types.LookupFieldOrMethod(b, true, nil, method.Obj().Name())
+			if fn, ok := other.(*types.Func); ok {
+				match(method.Obj().Type(), fn.Type())
+			}
+		}
+	}
 	match = func(a, b types.Type) {
 		a, b = types.Unalias(a), types.Unalias(b)
-		if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		pair := [2]types.Type{a, b}
+		if reflect.TypeOf(a) != reflect.TypeOf(b) || seen[pair] {
 			return
 		}
+		seen[pair] = true
 		switch x := a.(type) {
 		case *types.Named:
 			y := b.(*types.Named)
-			if x.Obj().Pkg() == old && y.Obj().Pkg() == current && !x.Obj().Exported() && !y.Obj().Exported() && x.Obj().Name() != y.Obj().Name() {
+			for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
+				match(x.TypeArgs().At(i), y.TypeArgs().At(i))
+			}
+			if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
+				return
+			}
+			if !x.Obj().Exported() && !y.Obj().Exported() && x.Obj().Name() != y.Obj().Name() {
 				if access, ok := next[y.Obj().Name()]; ok {
 					selected[current.Path()][y.Obj().Name()] = access
 				}
 			}
-			for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
-				match(x.TypeArgs().At(i), y.TypeArgs().At(i))
+			match(x.Underlying(), y.Underlying())
+			if !types.IsInterface(x) {
+				matchMethods(types.NewPointer(x), y)
 			}
+		case *types.Interface:
+			matchMethods(x, b)
 		case *types.Signature:
 			y := b.(*types.Signature)
 			match(x.Params(), y.Params())
@@ -98,18 +121,7 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 		if a == nil || b == nil {
 			continue
 		}
-		match(a.Type().Underlying(), b.Type().Underlying())
-		receiver := a.Type()
-		if !types.IsInterface(receiver) {
-			receiver = types.NewPointer(receiver)
-		}
-		for method := range types.NewMethodSet(receiver).Methods() {
-			if method.Obj().Exported() {
-				if other, _, _ := types.LookupFieldOrMethod(b.Type(), true, nil, method.Obj().Name()); other != nil {
-					match(method.Obj().Type(), other.Type())
-				}
-			}
-		}
+		match(a.Type(), b.Type())
 	}
 	return selected
 }
