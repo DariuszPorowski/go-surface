@@ -120,6 +120,13 @@ func (c comparison) supplement(reported []Event, selected map[string]bool, acces
 	added = append(added, c.implementations(implementers)...)
 	added = append(added, c.genericImplementations(implementers, reported)...)
 	superseded := func(event Event) bool {
+		if a := access[event.Symbol]; a.embeddedPointer && !a.Held && event.Member == "" {
+			// apidiff also compares the pointee's inaccessible definition.
+			switch event.RuleID {
+			case "type.changed", "numeric.underlying.widened", "channel.direction.changed", "channel.direction.widened":
+				return true
+			}
+		}
 		switch event.RuleID {
 		case "type.comparability.lost":
 			return !access[event.Symbol].Held

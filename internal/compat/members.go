@@ -55,7 +55,7 @@ func (c comparison) missedChanges(old, current types.Object, compared bool, acce
 	}
 	// apidiff keeps only one message for a type, so a lost implementation can
 	// replace the ones about its definition.
-	if reflect.TypeOf(a.Underlying()) != reflect.TypeOf(b.Underlying()) {
+	if access.Held && reflect.TypeOf(a.Underlying()) != reflect.TypeOf(b.Underlying()) {
 		whole("type.changed", "changed from "+definition(a, c.old)+" to "+definition(b, c.new))
 		return events
 	}
@@ -76,8 +76,12 @@ func (c comparison) missedChanges(old, current types.Object, compared bool, acce
 		}
 		events = append(events, event)
 	}
-	switch underlying := a.Underlying().(type) {
-	case *types.Struct:
+	_, isStruct := a.Underlying().(*types.Struct)
+	iface, isInterface := a.Underlying().(*types.Interface)
+	switch {
+	case isStruct || !access.Held:
+		// An inaccessible embedded pointer exposes only promoted members.
+		// Check both field sets even when just one side is a struct.
 		for name := range exportedFieldNames(a) {
 			previous, _, _ := types.LookupFieldOrMethod(a, true, nil, name)
 			field, ok := previous.(*types.Var)
@@ -105,10 +109,10 @@ func (c comparison) missedChanges(old, current types.Object, compared bool, acce
 				}
 			}
 		}
-	case *types.Interface:
+	case isInterface:
 		// The method sets below include embedded interfaces.
 		sealing := unexportedMethod(b.Underlying().(*types.Interface))
-		if !compared && sealing != nil && unexportedMethod(underlying) == nil {
+		if !compared && sealing != nil && unexportedMethod(iface) == nil {
 			events = append(events, Event{RuleID: "interface.sealed", Compatibility: Breaking, Symbol: old.Name(), Member: sealing.Name(),
 				OldObject: old, NewObject: sealing, New: typeText(sealing, c.new), Reason: "added unexported method"})
 		}
@@ -117,7 +121,7 @@ func (c comparison) missedChanges(old, current types.Object, compared bool, acce
 			before, after := definition(a, c.old), definition(b, c.new)
 			event := Event{RuleID: "type.changed", Compatibility: Breaking, Symbol: old.Name(),
 				OldObject: old, NewObject: current, Old: &before, New: &after, Reason: "changed from " + before + " to " + after}
-			switch from := underlying.(type) {
+			switch from := a.Underlying().(type) {
 			case *types.Basic:
 				if numericWidening(from.Kind(), b.Underlying().(*types.Basic).Kind()) {
 					event.RuleID, event.Compatibility = "numeric.underlying.widened", Compatible

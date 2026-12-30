@@ -125,6 +125,24 @@ func TestFindingSubjects(t *testing.T) {
 			old: `import "iter";type entry struct{};func(entry)M(){};var All iter.Seq[struct{*entry}]`,
 			new: `import "iter";type entry struct{};func(*entry)M(){};var All iter.Seq[struct{*entry}]`,
 		},
+		"embedded pointer changes underlying kind": {
+			old: "type hidden struct{};var V struct{*hidden}",
+			new: "type hidden int;var V struct{*hidden}",
+		},
+		"embedded pointer changes underlying basic type": {
+			old: `import "iter";type hidden int;var All iter.Seq[struct{*hidden}]`,
+			new: `import "iter";type hidden string;var All iter.Seq[struct{*hidden}]`,
+		},
+		"embedded pointer gains a field": {
+			old:  `import "iter";type hidden int;var All iter.Seq[struct{*hidden}]`,
+			new:  `import "iter";type hidden struct{ID int};var All iter.Seq[struct{*hidden}]`,
+			want: []string{"compatible field.added hidden.ID: added"},
+		},
+		"embedded pointer also returned directly": {
+			old:  "type hidden struct{};var V struct{*hidden};func New()*hidden{return nil}",
+			new:  "type hidden int;var V struct{*hidden};func New()*hidden{return nil}",
+			want: []string{"breaking type.changed hidden: changed from struct{} to int"},
+		},
 		"method changed on an embedded generic type": {
 			old:  "type G[T any] int;func(G[T])M(T){};type A struct{G[int]}",
 			new:  "type G[T any] int;func(G[T])M([]T){};type A struct{G[int]}",
