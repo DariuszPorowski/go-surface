@@ -1,6 +1,10 @@
 package compat
 
-import "go/types"
+import (
+	"go/types"
+	"maps"
+	"slices"
+)
 
 // Exposure records how clients reach each package-level object, by package
 // path and name.
@@ -77,6 +81,9 @@ type exposer struct {
 	visited map[types.Type]int
 	// If only is set, types of other packages are not visited.
 	only *types.Package
+	// If selectable is set, private embedded types expose only the fields and
+	// methods that clients can select on the enclosing struct.
+	selectable bool
 }
 
 func newExposer() *exposer {
@@ -204,8 +211,11 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			if field.Exported() {
 				e.visit(field.Type(), members)
 			} else if field.Embedded() {
-				e.visitAs(field.Type(), false, members)
+				e.visitAs(field.Type(), false, members && !e.selectable)
 			}
+		}
+		if e.selectable {
+			e.promoted(t, members)
 		}
 	case *types.Interface:
 		if self {
@@ -225,6 +235,23 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Union:
 		for term := range t.Terms() {
 			e.visit(term.Type(), members)
+		}
+	}
+}
+
+// promoted visits the fields and methods that clients can select on t, leaving
+// out shadowed and ambiguous ones. A defined type's own methods can hide more,
+// but a client declaration "type D api.T" doesn't inherit those.
+func (e *exposer) promoted(t *types.Struct, members bool) {
+	for _, name := range slices.Sorted(maps.Keys(exportedFieldNames(t))) {
+		selected, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
+		if field, ok := selected.(*types.Var); ok {
+			e.visit(field.Type(), members)
+		}
+	}
+	for method := range types.NewMethodSet(types.NewPointer(t)).Methods() {
+		if method.Obj().Exported() {
+			e.visit(method.Obj().Type(), members)
 		}
 	}
 }

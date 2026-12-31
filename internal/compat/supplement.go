@@ -551,20 +551,25 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 	return find(c.newPublic().exposure[c.new.Path()][name])
 }
 
-// canProduce checks whether a call such as A[int]() can still supply the
-// private instance that another declaration replaced with a basic type. The
-// result can be that instance or lead to it, as in *A[int]() or A[int]()[0].
+// canProduce checks whether a call such as A[int]() could and still can supply
+// the private instance that another declaration replaced with a basic type.
 func (c comparison) canProduce(old *types.Named) bool {
-	target, ok := c.counterpart(old)
-	if !ok {
-		return false
-	}
+	current, ok := c.counterpart(old)
+	return ok && c.produces(c.public(), c.old, old.Obj().Name(), old) &&
+		c.produces(c.newPublic(), c.new, old.Obj().Name(), current)
+}
+
+// produces checks whether a generic function in the API of pkg can return
+// target, an instance of the private type name, or a value that leads to it,
+// as in *A[int]() or A[int]()[0].
+func (c comparison) produces(api *exposer, pkg *types.Package, name string, target types.Type) bool {
 	reachable := func(sig *types.Signature) []*types.Named {
 		e := newExposer()
+		e.selectable = true
 		e.visit(sig.Results(), true)
-		return e.exposure[c.new.Path()][old.Obj().Name()].instances
+		return e.exposure[pkg.Path()][name].instances
 	}
-	for _, sig := range c.newPublic().producers {
+	for _, sig := range api.producers {
 		params := slices.Collect(sig.TypeParams().TypeParams())
 		for _, component := range reachable(sig) {
 			inferred := map[*types.TypeParam][]types.Type{}
