@@ -82,6 +82,14 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			}
 		}
 	}
+	// apidiff stops at the added type parameter, so it doesn't compare a with b.
+	for _, declaration := range []string{"func G[T%s any]()%s{panic(0)}", "type G[T%s any] struct{V %s}", "type G[T%s any]=map[string]%s"} {
+		old := checkAPI(t, `import "iter";type a int;type h int;func F(h,iter.Seq[a]){};`+fmt.Sprintf(declaration, "", "a"))
+		current := checkAPI(t, `import "iter";type b string;type k int;func F(k,iter.Seq[b]){};`+fmt.Sprintf(declaration, ",U", "b"))
+		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != "breaking" {
+			t.Errorf("%s hid the changed element type: %+v", declaration, events)
+		}
+	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {

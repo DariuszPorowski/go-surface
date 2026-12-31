@@ -3,6 +3,7 @@ package compat
 import (
 	"go/types"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -471,6 +472,9 @@ func (c comparison) same(a, b types.Type) bool {
 		return ok && x.Dir() == y.Dir() && c.same(x.Elem(), y.Elem())
 	case *types.Signature:
 		y, ok := b.(*types.Signature)
+		if ok && c.matches != nil && x.TypeParams().Len() != y.TypeParams().Len() {
+			return false // apidiff doesn't look further.
+		}
 		if ok && x.TypeParams().Len()+y.TypeParams().Len() > 0 {
 			c.declared = [2]*types.TypeParamList{x.TypeParams(), y.TypeParams()}
 		}
@@ -573,7 +577,7 @@ func (c comparison) pairing(old *types.Named, b types.Type) (pair [2]types.Type,
 	pair = [2]types.Type{old, b}
 	switch b := b.(type) {
 	case *types.Named:
-		if b.Obj().Pkg() != c.new {
+		if b.Obj().Pkg() != c.new || old.TypeParams().Len() != b.TypeParams().Len() {
 			return pair, false
 		}
 		pair = [2]types.Type{old.Origin(), b.Origin()}
@@ -601,83 +605,117 @@ func (c comparison) pairing(old *types.Named, b types.Type) (pair [2]types.Type,
 
 // matchedTypes returns the matches that apidiff finds in the exported API. It
 // compares the definitions of these types and reports uses that contradict
-// their match.
+// their match. Matches it might not get to are left out: accepting one could
+// hide a change that nothing reports.
 func (c comparison) matchedTypes() [][2]types.Type {
-	var matches [][2]types.Type
-	var match func(a, b types.Type)
-	methods := func(a, b types.Type, unexported bool) {
-		for before := range a.Underlying().(*types.Interface).Methods() {
-			for after := range b.Underlying().(*types.Interface).Methods() {
-				if c.sameName(before, after) && (unexported || before.Exported()) {
-					match(before.Type(), after.Type())
-				}
-			}
-		}
-	}
-	// apidiff compares the methods of constraints, but not the types in terms
-	// such as ~[]T. For those, it relies on matches from the rest of the API.
-	constraints := func(old, current *types.TypeParamList) {
-		for i := range min(old.Len(), current.Len()) {
-			a, b := types.Unalias(old.At(i).Constraint()), types.Unalias(current.At(i).Constraint())
-			_, okOld := a.(*types.Named)
-			_, okNew := b.(*types.Named)
-			if okOld && okNew {
-				match(a, b)
-			} else {
-				methods(a, b, true)
-			}
-		}
-	}
-	match = matchUses(c.old, c.new, func(a, b types.Type) bool {
-		switch x := a.(type) {
-		case *types.Named:
-			if x.Obj().Pkg() != c.old {
-				return false
-			}
-			pair, ok := c.pairing(x, b)
-			if !ok {
-				return false
-			}
-			if known := findMatch(matches, pair[0]); known != nil {
-				return types.Identical(known, pair[1])
-			}
-			matches = append(matches, pair)
-			constraints(x.TypeParams(), typeParameters(b))
-			if y, ok := b.(*types.Named); ok && types.IsInterface(x) && types.IsInterface(y) {
-				// Only in unnamed interfaces does it compare unexported methods.
-				for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
-					match(x.TypeArgs().At(i), y.TypeArgs().At(i))
-				}
-				methods(x, y, false)
-				return false
-			}
-		case *types.Signature:
-			if y, ok := b.(*types.Signature); ok {
-				constraints(x.TypeParams(), y.TypeParams())
-			}
-		case *types.Interface:
-			if _, ok := b.(*types.Interface); ok {
-				methods(x, b, true)
-			}
-			return false
-		case *types.Struct:
-			// Selectors would lead into embedded types of other packages.
-			if y, ok := b.(*types.Struct); ok {
-				for i := range min(x.NumFields(), y.NumFields()) {
-					match(x.Field(i).Type(), y.Field(i).Type())
-				}
-			}
-			return false
-		}
-		return true
-	})
+	c.likeApidiff, c.matches = true, new([][2]types.Type)
 	for _, use := range exportedUses(c.old, c.new) {
-		if alias, ok := use[0].(*types.Alias); ok {
-			constraints(alias.TypeParams(), typeParameters(use[1]))
-		}
-		match(use[0], use[1])
+		c.matchUse(use[0], use[1])
 	}
-	return matches
+	var compared [][2]types.Type
+	for i := 0; i < len(*c.matches); i++ { // Definitions can add matches.
+		if pair := (*c.matches)[i]; c.matchDefinitions(pair[0], pair[1]) {
+			compared = append(compared, pair)
+		}
+	}
+	return compared
+}
+
+// matchUse records the matches in the old and new type of a declaration, field
+// or method.
+func (c comparison) matchUse(a, b types.Type) {
+	parameters := func(t types.Type) *types.TypeParamList {
+		switch t := t.(type) {
+		case *types.Signature:
+			return t.TypeParams()
+		case *types.Alias:
+			return t.TypeParams()
+		}
+		return nil
+	}
+	if old, current := parameters(a), parameters(b); old.Len() == current.Len() {
+		c.matchConstraints(old, current)
+		c.same(a, b)
+	}
+}
+
+// matchConstraints records the matches in the methods of constraints, up to the
+// first change. apidiff compares terms such as ~[]T by the matches it has, so
+// they don't add any. The result is false if there was a change.
+func (c comparison) matchConstraints(old, current *types.TypeParamList) bool {
+	if old.Len() != current.Len() {
+		return false
+	}
+	c.declared = [2]*types.TypeParamList{old, current}
+	for i := range old.Len() {
+		a, b := types.Unalias(old.At(i).Constraint()), types.Unalias(current.At(i).Constraint())
+		_, okOld := a.(*types.Named)
+		_, okNew := b.(*types.Named)
+		if okOld && okNew {
+			if !c.same(a, b) {
+				return false
+			}
+			continue
+		}
+		before := slices.Collect(a.Underlying().(*types.Interface).Methods())
+		for after := range b.Underlying().(*types.Interface).Methods() {
+			k := slices.IndexFunc(before, func(m *types.Func) bool { return c.sameName(m, after) })
+			if k < 0 || !c.same(before[k].Type(), after.Type()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// matchDefinitions records the matches in the definitions of a matched type.
+// The result is false if apidiff rejects the match because of a constraint.
+func (c comparison) matchDefinitions(a, b types.Type) bool {
+	x, okOld := a.(*types.Named)
+	y, okNew := b.(*types.Named)
+	if !okOld || !okNew {
+		return true
+	}
+	if !c.matchConstraints(x.TypeParams(), y.TypeParams()) {
+		return false
+	}
+	strict := c
+	strict.likeApidiff, strict.matches = false, nil
+	if events, _ := strict.parameters(Event{}, x.TypeParams(), y.TypeParams()); slices.ContainsFunc(events, func(event Event) bool {
+		return event.Compatibility == Breaking
+	}) {
+		return false
+	}
+	if reflect.TypeOf(x.Underlying()) != reflect.TypeOf(y.Underlying()) {
+		return true
+	}
+	var receiver types.Type = types.NewPointer(x)
+	switch x.Underlying().(type) {
+	case *types.Struct:
+		for _, name := range slices.Sorted(maps.Keys(exportedFieldNames(x))) {
+			before, _, _ := types.LookupFieldOrMethod(x, true, nil, name)
+			after, _, _ := types.LookupFieldOrMethod(y, true, nil, name)
+			field, okOld := before.(*types.Var)
+			next, okNew := after.(*types.Var)
+			if okOld && okNew {
+				c.matchUse(field.Type(), next.Type())
+			}
+		}
+	case *types.Interface:
+		receiver = x
+	default:
+		c.same(x.Underlying(), y.Underlying())
+	}
+	for method := range types.NewMethodSet(receiver).Methods() {
+		if !method.Obj().Exported() {
+			continue
+		}
+		after, _, _ := types.LookupFieldOrMethod(y, true, nil, method.Obj().Name())
+		if next, ok := after.(*types.Func); ok {
+			c.matchUse(method.Obj().Type(), next.Type())
+		}
+	}
+	return true
 }
 
 func findMatch(matches [][2]types.Type, old types.Type) types.Type {
