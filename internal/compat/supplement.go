@@ -124,6 +124,9 @@ func (c comparison) supplement(reported []Event, selected map[string]bool, acces
 	added = append(added, c.genericImplementations(implementers, reported)...)
 	superseded := func(event Event) bool {
 		if a := access[event.Symbol]; len(a.embeddings) > 0 && !a.Held {
+			if c.selectedNew[event.Symbol].ReplacesHeld && (event.RuleID == "interface.method.added" || event.RuleID == "interface.sealed") {
+				return false
+			}
 			// apidiff can match renamed private fields that we couldn't pair.
 			// Keep its findings unless we checked all the enclosing structs.
 			return checkedEmbeddings[event.Symbol]
@@ -141,19 +144,20 @@ func (c comparison) supplement(reported []Event, selected map[string]bool, acces
 			// Clients can only satisfy a constraint, and this one now accepts
 			// more types. missedChanges reports the types that embed it.
 			return !access[event.Symbol].Held && types.IsInterface(c.old.Scope().Lookup(event.Symbol).Type())
-		case "method.added":
-			// A method added to an interface is compatible only for structs that embed it.
-			if slices.ContainsFunc(reported, func(other Event) bool {
-				return other.RuleID == "interface.method.added" && other.Symbol == event.Symbol && other.Member == event.Member
-			}) {
-				return true
-			}
 		}
 		method, ok := event.NewObject.(*types.Func)
 		return ok && event.Reason == "added" && promoted[method.Origin()]
 	}
 	var events []Event
-	for _, event := range append(slices.DeleteFunc(slices.Clone(reported), superseded), missed...) {
+	retained := slices.DeleteFunc(slices.Clone(reported), superseded)
+	for _, event := range append(retained, missed...) {
+		// A new interface requirement takes precedence over the same
+		// method becoming available on a struct that embeds the interface.
+		if event.RuleID == "method.added" && slices.ContainsFunc(retained, func(other Event) bool {
+			return other.RuleID == "interface.method.added" && other.Symbol == event.Symbol && other.Member == event.Member
+		}) {
+			continue
+		}
 		if before, after, ok := strings.Cut(strings.TrimPrefix(event.Reason, "changed from "), " to "); ok && before == after {
 			event.Reason += ", which now names a different type"
 		}

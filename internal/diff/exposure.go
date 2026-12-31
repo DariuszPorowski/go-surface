@@ -33,10 +33,8 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 	}
 	checkReplacements := false
 	for name, access := range next {
-		if prior, known := previous[name]; known {
-			if prior.Held || !access.Held {
-				selected[current.Path()][name] = access
-			}
+		if prior, known := previous[name]; known && (prior.Held || !access.Held) {
+			selected[current.Path()][name] = access
 		} else if !token.IsExported(name) {
 			checkReplacements = true
 		}
@@ -49,6 +47,19 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 	// change its parameter even though Readers still returns the old type.
 	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
+	matchFields := func(a, b types.Type) {
+		// A private embedding can change names or move without changing
+		// the selector that callers use on the enclosing value.
+		for name := range compat.ExportedFieldNames(a) {
+			left, _, _ := types.LookupFieldOrMethod(a, true, nil, name)
+			right, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
+			x, oldField := left.(*types.Var)
+			y, newField := right.(*types.Var)
+			if oldField && newField {
+				match(x.Type(), y.Type())
+			}
+		}
+	}
 	matchMethods := func(a, b types.Type) {
 		for method := range types.NewMethodSet(a).Methods() {
 			if !method.Obj().Exported() {
@@ -78,10 +89,16 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 			}
 			if !x.Obj().Exported() && !y.Obj().Exported() && x.Obj().Name() != y.Obj().Name() {
 				if access, ok := next[y.Obj().Name()]; ok {
+					access.ReplacesHeld = selected[current.Path()][y.Obj().Name()].ReplacesHeld ||
+						(access.Held && previous[x.Obj().Name()].Held)
 					selected[current.Path()][y.Obj().Name()] = access
 				}
 			}
-			match(x.Underlying(), y.Underlying())
+			if _, ok := x.Underlying().(*types.Struct); ok {
+				matchFields(x, y)
+			} else {
+				match(x.Underlying(), y.Underlying())
+			}
 			if !types.IsInterface(x) {
 				matchMethods(types.NewPointer(x), y)
 			}
@@ -97,14 +114,7 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 				match(x.At(i).Type(), y.At(i).Type())
 			}
 		case *types.Struct:
-			for field := range x.Fields() {
-				if !field.Exported() && !field.Embedded() {
-					continue
-				}
-				if other, _, _ := types.LookupFieldOrMethod(b, true, current, field.Name()); other != nil {
-					match(field.Type(), other.Type())
-				}
-			}
+			matchFields(x, b)
 		case *types.Map:
 			y := b.(*types.Map)
 			match(x.Key(), y.Key())
@@ -113,8 +123,10 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 			match(x.Elem(), b.(interface{ Elem() types.Type }).Elem())
 		}
 	}
-	for name := range previous {
-		if _, ok := next[name]; !ok {
+	for name, prior := range previous {
+		// Follow inaccessible embeddings through the enclosing selectors,
+		// not as independent roots that bypass shadowing or ambiguity.
+		if !prior.Held || !next[name].Held {
 			continue
 		}
 		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)

@@ -10,9 +10,12 @@ type Exposure map[string]map[string]Access
 // unnamed struct. For private generic types, clients can use only the
 // instances exposed by the selection.
 type Access struct {
-	Held       bool
-	embeddings []embedding
-	instances  []*types.Named
+	Held bool
+	// ReplacesHeld marks a private type that takes the place of a value
+	// callers could already use through a surviving dependency declaration.
+	ReplacesHeld bool
+	embeddings   []embedding
+	instances    []*types.Named
 }
 
 type embedding struct {
@@ -92,6 +95,7 @@ func (e Exposure) add(path, name string, access Access) {
 	}
 	prev := e[path][name]
 	prev.Held = prev.Held || access.Held
+	prev.ReplacesHeld = prev.ReplacesHeld || access.ReplacesHeld
 	prev.embeddings = append(prev.embeddings, access.embeddings...)
 	prev.instances = append(prev.instances, access.instances...)
 	e[path][name] = prev

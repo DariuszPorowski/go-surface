@@ -149,7 +149,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 		events = append(events, event)
 	}
 	if _, ok := a.Underlying().(*types.Struct); ok {
-		for name := range exportedFieldNames(a) {
+		for name := range ExportedFieldNames(a) {
 			previous, path, _ := types.LookupFieldOrMethod(a, true, nil, name)
 			field, ok := previous.(*types.Var)
 			if !ok || !inScope(path) {
@@ -163,7 +163,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 			}
 		}
 		if !compared {
-			for name := range exportedFieldNames(b) {
+			for name := range ExportedFieldNames(b) {
 				next, path, _ := types.LookupFieldOrMethod(b, true, nil, name)
 				field, ok := next.(*types.Var)
 				if !ok || !inScope(path) {
@@ -306,9 +306,9 @@ func receiverName(m *types.Func) *types.TypeName {
 	return nil
 }
 
-// Collect field names and let Go resolve shadowing and ambiguity across
-// embedding levels, including conflicts between fields and methods.
-func exportedFieldNames(t types.Type) map[string]bool {
+// ExportedFieldNames collects candidate field names across embedding levels.
+// Callers must use types.LookupFieldOrMethod to resolve shadowing and ambiguity.
+func ExportedFieldNames(t types.Type) map[string]bool {
 	names := map[string]bool{}
 	seen := map[*types.Struct]bool{}
 	var visit func(types.Type)
