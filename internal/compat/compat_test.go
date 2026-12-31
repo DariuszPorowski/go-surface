@@ -92,9 +92,12 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 		{"type G[T any]=map[string]a", "type G[T,U any]=map[string]b", "string", "breaking"},
 		{"type G=interface{a}", "type G=interface{b}", "string", "breaking"},
 		{"type G[T ~int] struct{};func H()G[a]{panic(0)}", "type G[T ~string] struct{};func H()G[b]{panic(0)}", "string", "breaking"},
+		// It matches a with c first and only reports G, which isn't selected.
+		{"type e struct{A a};type G struct{e;Z a}", "type e struct{A b};type G struct{e;Z c}", "string", "breaking"},
+		{"type G int;func(G)Z(a){};func(*G)A(a){}", "type G int;func(G)Z(c){};func(*G)A(b){}", "string", "breaking"},
 	} {
 		old := checkAPI(t, `import "iter";type a int;type h int;func F(h,iter.Seq[a]){};`+tc.old)
-		current := checkAPI(t, `import "iter";type b `+tc.definition+`;type k int;func F(k,iter.Seq[b]){};`+tc.new)
+		current := checkAPI(t, `import "iter";type b `+tc.definition+`;type c int;type k int;func F(k,iter.Seq[b]){};`+tc.new)
 		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != tc.want {
 			t.Errorf("%s to %s: want %s, got %+v", tc.old, tc.new, tc.want, events)
 		}

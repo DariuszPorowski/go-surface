@@ -722,9 +722,26 @@ func (c comparison) matchDefinitions(a, b types.Type) bool {
 	if reflect.TypeOf(x.Underlying()) != reflect.TypeOf(y.Underlying()) {
 		return true
 	}
-	var receiver types.Type = types.NewPointer(x)
-	switch x.Underlying().(type) {
+	// The first match counts, so follow apidiff's order: direct fields come
+	// before promoted ones, and methods of values before those of pointers.
+	receivers := [][2]types.Type{{x, y}, {types.NewPointer(x), types.NewPointer(y)}}
+	switch underlying := x.Underlying().(type) {
 	case *types.Struct:
+		direct := func(t *types.Struct) map[string]types.Type {
+			fields := map[string]types.Type{}
+			for field := range t.Fields() {
+				if field.Exported() {
+					fields[field.Name()] = field.Type()
+				}
+			}
+			return fields
+		}
+		before, after := direct(underlying), direct(y.Underlying().(*types.Struct))
+		for _, name := range slices.Sorted(maps.Keys(before)) {
+			if after[name] != nil {
+				c.matchUse(before[name], after[name])
+			}
+		}
 		for _, name := range slices.Sorted(maps.Keys(exportedFieldNames(x))) {
 			before, _, _ := types.LookupFieldOrMethod(x, true, nil, name)
 			after, _, _ := types.LookupFieldOrMethod(y, true, nil, name)
@@ -735,17 +752,16 @@ func (c comparison) matchDefinitions(a, b types.Type) bool {
 			}
 		}
 	case *types.Interface:
-		receiver = x
+		receivers = receivers[:1]
 	default:
 		c.same(x.Underlying(), y.Underlying())
 	}
-	for method := range types.NewMethodSet(receiver).Methods() {
-		if !method.Obj().Exported() {
-			continue
-		}
-		after, _, _ := types.LookupFieldOrMethod(y, true, nil, method.Obj().Name())
-		if next, ok := after.(*types.Func); ok {
-			c.matchUse(method.Obj().Type(), next.Type())
+	for _, receiver := range receivers {
+		after := types.NewMethodSet(receiver[1])
+		for method := range types.NewMethodSet(receiver[0]).Methods() {
+			if next := after.Lookup(nil, method.Obj().Name()); next != nil && method.Obj().Exported() {
+				c.matchUse(method.Obj().Type(), next.Obj().Type())
+			}
 		}
 	}
 	return true
