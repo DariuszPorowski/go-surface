@@ -117,6 +117,25 @@ func TestGitURLSources(t *testing.T) {
 	}
 }
 
+func TestRemoteTagNamedAfterCommit(t *testing.T) {
+	root, old, _ := fixtureRepo(t)
+	tag := "refs/tags/" + old
+	fixtureGit(t, root, "", "update-ref", tag, old)
+	server := httptest.NewServer(backend.New(transport.NewFilesystemLoader(osfs.New(root), false)))
+	defer server.Close()
+	url := server.URL + "/"
+	a, b, cleanup, err := ResolvePair(t.Context(), Source{"git", url, tag}, Source{"git", url, old}, "direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if a.Tag != old || b.Tag != "" || a.Input.ID != old || b.Input.ID != old {
+		t.Fatalf("tag and object lost their distinct identities: %+v %+v", a, b)
+	}
+}
+
 func TestGitSourcesWithoutExecutable(t *testing.T) {
 	root, old, head := fixtureRepo(t)
 	server := httptest.NewServer(backend.New(transport.NewFilesystemLoader(osfs.New(root), false)))
@@ -207,6 +226,20 @@ func TestGitURLSHA256(t *testing.T) {
 	id := fixtureGit(t, root, "sha256\n", "commit-tree", tree)
 	fixtureGit(t, root, "", "update-ref", "refs/heads/topic", id)
 	fixtureGit(t, root, "", "symbolic-ref", "HEAD", "refs/heads/topic")
+	for _, n := range []int{39, 40, 41, 42, 48, 63} {
+		ref := strings.ToUpper(id[:n])
+		a, _, cleanup, err := ResolvePair(t.Context(), Source{"git", root, ref}, Source{"git", root, "HEAD"}, "direct")
+		if err != nil {
+			t.Errorf("%d-digit SHA-256 prefix: %v", n, err)
+			continue
+		}
+		if err := cleanup(); err != nil {
+			t.Fatal(err)
+		}
+		if a.Input.ID != id {
+			t.Errorf("%d-digit SHA-256 prefix selected %s, want %s", n, a.Input.ID, id)
+		}
+	}
 	for _, ref := range []string{"HEAD", "topic", id} {
 		a, b, cleanup, err := ResolvePair(t.Context(), Source{"git", testutil.FileURL(t, root), ref}, Source{"git", root, id}, "direct")
 		if err != nil {

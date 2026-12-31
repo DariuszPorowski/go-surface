@@ -21,6 +21,7 @@ import (
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/storage/filesystem"
@@ -74,8 +75,10 @@ func objectIDs(store storage.Storer, abbreviated string) ([]plumbing.Hash, error
 	if !ok {
 		return nil, errors.New("this repository does not support abbreviated commit IDs")
 	}
-	// The indexes look up whole bytes, so check a final odd digit here.
-	prefix, err := hex.DecodeString(abbreviated[:len(abbreviated)&^1])
+	// go-git limits loose-object searches to 20 bytes even for SHA-256.
+	// Filter the candidates below using every digit, including an odd one.
+	n := min(len(abbreviated)&^1, formatcfg.SHA1.HexSize())
+	prefix, err := hex.DecodeString(abbreviated[:n])
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +216,7 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 	repositories := make([]*git.Repository, 2)
 	remotes := map[string]*git.Repository{}
 	anchors := make([]*object.Commit, 2)
+	var tags [2]string
 	for i, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return empty, empty, cleanup, err
@@ -221,7 +225,9 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 			ref := source.Ref
 			if remote, _ := gitURL(source.Root); remote {
 				prior := remotes[source.Root]
-				repositories[i], ref, err = fetchSource(ctx, source, filepath.Join(owned, fmt.Sprintf("repository-%d", i)), prior)
+				var fetched fetchedRevision
+				repositories[i], fetched, err = fetchSource(ctx, source, filepath.Join(owned, fmt.Sprintf("repository-%d", i)), prior)
+				ref, tags[i] = fetched.id, fetched.tag
 				if repositories[i] != nil && prior == nil {
 					opened = append(opened, repositories[i])
 					remotes[source.Root] = repositories[i]
@@ -230,6 +236,10 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 				repositories[i], err = openGitRepository(source.Root)
 				if repositories[i] != nil {
 					opened = append(opened, repositories[i])
+					tag := strings.TrimPrefix(source.Ref, "refs/tags/")
+					if _, tagErr := repositories[i].Reference(plumbing.NewTagReferenceName(tag), false); tagErr == nil {
+						tags[i] = tag
+					}
 				}
 			}
 			if err != nil {
@@ -279,10 +289,7 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 		}
 		snapshots[i] = Snapshot{Root: root, Input: input}
 		if source.Kind == "git" && *input.AnchorID == input.ID {
-			tag := strings.TrimPrefix(source.Ref, "refs/tags/")
-			if _, err := repositories[i].Reference(plumbing.NewTagReferenceName(tag), false); err == nil {
-				snapshots[i].Tag = tag
-			}
+			snapshots[i].Tag = tags[i]
 		}
 	}
 	return snapshots[0], snapshots[1], cleanup, nil
