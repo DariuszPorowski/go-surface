@@ -798,6 +798,12 @@ func (c comparison) sealedAddition(old *types.Interface, added *types.Func) bool
 					if method, ok := next.(*types.Func); !ok || !types.Identical(method.Type(), added.Type()) {
 						return false
 					}
+					// Supplying the new method is insufficient if the old
+					// seal vanished, changed signature or moved to another depth.
+					retained, retainedPath, _ := types.LookupFieldOrMethod(after, addressable, c.new, sealing.Name())
+					if method, ok := retained.(*types.Func); !ok || len(retainedPath) != len(sealPath) || !c.same(seal.Type(), method.Type()) {
+						return false
+					}
 				}
 			}
 			return true
