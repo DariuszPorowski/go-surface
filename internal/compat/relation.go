@@ -295,67 +295,82 @@ func mentionsTypeParam(t types.Type) bool {
 
 // mentions reports whether t refers to a type parameter that match accepts.
 func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
-	switch t := t.(type) {
+	return references{param: match}.visit(t)
+}
+
+// references follows type arguments but not the definitions of named types.
+// It either searches for a type parameter or records the names in a term.
+type references struct {
+	param func(*types.TypeParam) bool
+	named func(*types.Named)
+	seen  map[*types.Interface]bool
+}
+
+func (r references) visit(t types.Type) bool {
+	switch t := types.Unalias(t).(type) {
 	case *types.TypeParam:
-		return match(t)
-	case *types.Alias:
-		return mentions(types.Unalias(t), match)
+		return r.param != nil && r.param(t)
 	case *types.Named:
+		if r.named != nil {
+			r.named(t)
+		}
 		for arg := range t.TypeArgs().Types() {
-			if mentions(arg, match) {
+			if r.visit(arg) {
 				return true
 			}
 		}
-		return false
-	case *types.Pointer:
-		return mentions(t.Elem(), match)
-	case *types.Slice:
-		return mentions(t.Elem(), match)
-	case *types.Array:
-		return mentions(t.Elem(), match)
-	case *types.Chan:
-		return mentions(t.Elem(), match)
 	case *types.Map:
-		return mentions(t.Key(), match) || mentions(t.Elem(), match)
+		return r.visit(t.Key()) || r.visit(t.Elem())
+	case interface{ Elem() types.Type }:
+		return r.visit(t.Elem())
 	case *types.Signature:
-		return mentions(t.Params(), match) || mentions(t.Results(), match)
+		return r.visit(t.Params()) || r.visit(t.Results())
 	case *types.Tuple:
 		for variable := range t.Variables() {
-			if mentions(variable.Type(), match) {
+			if r.visit(variable.Type()) {
 				return true
 			}
 		}
-		return false
 	case *types.Struct:
 		for field := range t.Fields() {
-			if mentions(field.Type(), match) {
+			if r.visit(field.Type()) {
 				return true
 			}
 		}
-		return false
 	case *types.Interface:
-		// A method of an embedded interface can mention t itself.
+		// For an interface inside a term, only the flattened methods matter.
+		// A promoted method can refer back to this very interface.
+		if r.named != nil {
+			if r.seen[t] {
+				return false
+			}
+			if r.seen == nil {
+				r.seen = map[*types.Interface]bool{}
+			}
+			r.seen[t] = true
+			for m := range t.Methods() {
+				r.visit(m.Type())
+			}
+			return false
+		}
 		for method := range t.ExplicitMethods() {
-			if mentions(method.Type(), match) {
+			if r.visit(method.Type()) {
 				return true
 			}
 		}
 		for embedded := range t.EmbeddedTypes() {
-			if mentions(embedded, match) {
+			if r.visit(embedded) {
 				return true
 			}
 		}
-		return false
 	case *types.Union:
 		for term := range t.Terms() {
-			if mentions(term.Type(), match) {
+			if r.visit(term.Type()) {
 				return true
 			}
 		}
-		return false
-	default:
-		return false
 	}
+	return false
 }
 
 // witnesses yields corresponding old and new type-argument lists (concrete

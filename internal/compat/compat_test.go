@@ -82,23 +82,58 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSelectedImportedArgument(t *testing.T) {
+	const client = `import "iter";func use[H any,T ~int](func(H,iter.Seq[T])){};func f(){use(api.F)}`
+	support := map[string]string{"q": "type I[T any] interface{z(T)};type L[T any] interface{~[]T}"}
+	onlyF := func(pkg *types.Package) Exposure {
+		return Expose([]*types.Package{pkg}, func(o types.Object) bool { return o.Name() == "F" })
+	}
 	for _, tc := range []struct{ old, new, definition, want string }{
 		// apidiff compares a with b despite another change.
 		{"func G(int)a{panic(0)}", "func G(string)b{panic(0)}", "int", "none"},
 		{"func G(interface{any},a){}", "func G(interface{},b){}", "int", "none"},
+		{"func G[S ~int,E interface{M(a)}](S){}", "func G[S any,E interface{M(b)}](S){}", "int", "none"},
+		{"type G[S ~[]E,E interface{M(a)}] struct{}", "type G[S any,E interface{M(b)}] struct{}", "int", "none"},
+		{"func G[S ~[]E,E interface{M(a)}](S)a{panic(0)}", "func G[S any,E interface{M(b)}](S)b{panic(0)}", "int", "none"},
+		{"func G[S interface{~[1]E;comparable},E interface{M(a)}](S){}", "func G[S any,E interface{M(b)}](S){}", "int", "none"},
+		{"func G[S interface{~struct{X any;V E};comparable},E interface{M(a)}](S){}", "func G[S ~int,E interface{M(b)}](S){}", "int", "none"},
+		{"type l[T any]=[]T;var V l[a]", "type l[T,U any]=[]T;var V l[b,int]", "int", "none"},
+		{"type x int;type G[S ~[]x] struct{V a};var X x", "type y int;type G[S ~[]y] struct{V b};var X y", "int", "none"},
+		{"type x struct{V a};type G interface{~[]x}", "type x struct{V b};type G interface{~map[string]x}", "int", "none"},
+		{`import "example.com/api/q";type x struct{V a};func G[T q.L[x]](T){}`, `import "example.com/api/q";type x struct{V b};func G[T q.L[x]](T){}`, "int", "none"},
 		// It doesn't here, so nothing else reports that the definition changed.
 		{"func G[T any]()a{panic(0)}", "func G[T,U any]()b{panic(0)}", "string", "breaking"},
 		{"type G[T any] struct{V a}", "type G[T,U any] struct{V b}", "string", "breaking"},
 		{"type G[T any]=map[string]a", "type G[T,U any]=map[string]b", "string", "breaking"},
 		{"type G=interface{a}", "type G=interface{b}", "string", "breaking"},
+		{"type N int;func G[S ~[]N,E interface{M(a)}](S){}", "type N=struct{};func G[S ~[]N,E interface{M(b)}](S){}", "string", "breaking"},
+		{"type x interface{M(a)};type G interface{~struct{V interface{x}}}", "type x interface{M(b)};type G interface{~struct{V interface{x}}}", "string", "breaking"},
 		{"type G[T ~int] struct{};func H()G[a]{panic(0)}", "type G[T ~string] struct{};func H()G[b]{panic(0)}", "string", "breaking"},
-		// It matches a with c first and only reports G, which isn't selected.
+		{"func G[S ~[1]E,E interface{M(a)}](S){}", "func G[S interface{~[1]E;comparable},E interface{M(b)}](S){}", "string", "breaking"},
+		{"type l[T interface{M(a)}]=int;type u int;func(u)M(a){};var V l[u]", "type l[T interface{M(b)}]=int;type u int;func(u)M(b){};var V l[u]", "string", "breaking"},
+		// Losing the inference of E from S stops comparison before E's constraint.
+		{"func G[S ~[]E,E interface{M(a)}](S){}", "func G[S any,E interface{M(b)}](S){}", "string", "breaking"},
+		{"func G[S interface{Get()E},E interface{M(a)}](S){}", "func G[S any,E interface{M(b)}](S){}", "string", "breaking"},
+		// It matches a with c first and only reports the unselected declaration.
 		{"type e struct{A a};type G struct{e;Z a}", "type e struct{A b};type G struct{e;Z c}", "string", "breaking"},
 		{"type G int;func(G)Z(a){};func(*G)A(a){}", "type G int;func(G)Z(c){};func(*G)A(b){}", "string", "breaking"},
+		{"type G[S ~[]a] struct{V a};var H a", "type G[S ~[]b] struct{V c};var H b", "string", "breaking"},
+		{`import "example.com/api/q";var V interface{q.I[a];m(a)}`, `import "example.com/api/q";var V interface{q.I[c];m(b)}`, "string", "breaking"},
+		{`import "example.com/api/q";func G[T interface{q.I[a];m(a)}](T){}`, `import "example.com/api/q";func G[T interface{q.I[c];m(b)}](T){}`, "string", "breaking"},
 	} {
-		old := checkAPI(t, `import "iter";type a int;type h int;func F(h,iter.Seq[a]){};`+tc.old)
-		current := checkAPI(t, `import "iter";type b `+tc.definition+`;type c int;type k int;func F(k,iter.Seq[b]){};`+tc.new)
-		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != tc.want {
+		old := checkSnapshot(t, `import "iter";`+tc.old+`;type a int;type h int;func F(h,iter.Seq[a]){}`, support)
+		current := checkSnapshot(t, `import "iter";`+tc.new+`;type b `+tc.definition+`;type c int;type k int;func F(k,iter.Seq[b]){}`, support)
+		if err := checkConsumer(old, client); err != nil {
+			t.Fatalf("%s: old client invalid: %v", tc.old, err)
+		}
+		if err := checkConsumer(current, client); (err != nil) != (tc.want == "breaking") {
+			t.Fatalf("%s: want %s, client error: %v", tc.new, tc.want, err)
+		}
+		events := ChangesSelected(old, current, onlyF(old), onlyF(current), Modules{})
+		if classification(events) != tc.want || (tc.want == "breaking" &&
+			(len(events) != 1 || events[0].Symbol != "F" || events[0].RuleID != "type.changed")) {
 			t.Errorf("%s to %s: want %s, got %+v", tc.old, tc.new, tc.want, events)
 		}
 	}
@@ -240,6 +275,11 @@ func TestFindingSubjects(t *testing.T) {
 			old:  "type S[T any] struct{};var V S[int]",
 			new:  "type S[T comparable] struct{};var V S[int]",
 			want: []string{"breaking type.parameter.constraint.narrowed S: The permitted type arguments changed."},
+		},
+		"respelling an interface only reports the changed sequence": {
+			old:  `import "iter";func F(interface{any}){};func G(interface{any},iter.Seq[int]){}`,
+			new:  `import "iter";func F(interface{}){};func G(interface{},iter.Seq[string]){}`,
+			want: []string{"breaking type.changed G: changed from func(interface{any}, iter.Seq[int]) to func(interface{}, iter.Seq[string])"},
 		},
 		"new interface embedded": {
 			old:  "type I interface{M()}",

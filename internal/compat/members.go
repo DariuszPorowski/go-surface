@@ -27,8 +27,13 @@ func (c comparison) overlooked(a, b types.Type) bool {
 		after, ok := match[1].(*types.Named)
 		return !ok || before.Obj().Name() != after.Obj().Name()
 	})
-	// If apidiff replaced nothing here, comparing the names was enough.
-	return !replaced || !c.same(a, b)
+	// Only a replacement here can require matches from other declarations.
+	// Still compare the flattened methods: respelling an interface alone
+	// isn't a change, but a different type argument beside it can be.
+	if !replaced {
+		c.matched = nil
+	}
+	return !c.same(a, b)
 }
 
 // missedChanges reports what apidiff misses in the declaration old, or reports

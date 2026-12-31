@@ -9,6 +9,12 @@ import (
 // as a map key. A slice, map or function field rules out every argument.
 // Pointers and channels are comparable regardless of their element type.
 func (c comparison) comparableWhen(t types.Type, required map[int]bool) bool {
+	return c.comparableWith(t, required, types.Comparable)
+}
+
+// A map key may contain interface fields; a strictly comparable constraint
+// term may not. Apply the same test to every component, even inside an array.
+func (c comparison) comparableWith(t types.Type, required map[int]bool, test func(types.Type) bool) bool {
 	if param, ok := types.Unalias(t).(*types.TypeParam); ok {
 		// Inside a constraint term, a parameter could be comparable. Its
 		// enclosing slice, map or function never is. Don't follow recursive
@@ -19,21 +25,21 @@ func (c comparison) comparableWhen(t types.Type, required map[int]bool) bool {
 		required[param.Index()] = true
 		set := c.typeSet(param.Constraint())
 		return set.all || slices.ContainsFunc(set.terms, func(t term) bool {
-			return c.comparableWhen(t.typ, nil)
+			return c.comparableWith(t.typ, nil, test)
 		})
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
 		for field := range u.Fields() {
-			if !c.comparableWhen(field.Type(), required) {
+			if !c.comparableWith(field.Type(), required, test) {
 				return false
 			}
 		}
 		return true
 	case *types.Array:
-		return c.comparableWhen(u.Elem(), required)
+		return c.comparableWith(u.Elem(), required, test)
 	default:
-		return types.Comparable(t)
+		return test(t)
 	}
 }
 

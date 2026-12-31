@@ -439,6 +439,15 @@ func (c comparison) concreteType(pkg *types.Package, name string) *types.Named {
 // types of the compared packages match by name, type parameters by position.
 func (c comparison) same(a, b types.Type) bool {
 	a, b = types.Unalias(a), types.Unalias(b)
+	if c.hints != nil && !c.likeApidiff {
+		// A term can be on either side of a subset check.
+		if x, ok := a.(*types.Named); ok && x.Obj().Pkg() == c.old {
+			return c.sameTermName(x, b)
+		}
+		if y, ok := b.(*types.Named); ok && y.Obj().Pkg() == c.old {
+			return c.sameTermName(y, a)
+		}
+	}
 	switch x := a.(type) {
 	case *types.Basic:
 		y, ok := b.(*types.Basic)
@@ -513,20 +522,16 @@ func (c comparison) same(a, b types.Type) bool {
 			}
 		}
 		c.comparing = &interfacePair{x, y, c.comparing}
-		for i := range min(x.NumMethods(), y.NumMethods()) {
+		if c.matches != nil {
+			return c.matchInterface(x, y)
+		}
+		if x.NumMethods() != y.NumMethods() || x.NumEmbeddeds() != y.NumEmbeddeds() {
+			return false
+		}
+		for i := range x.NumMethods() {
 			if !c.sameName(x.Method(i), y.Method(i)) || !c.same(x.Method(i).Type(), y.Method(i).Type()) {
 				return false
 			}
-		}
-		if x.NumMethods() != y.NumMethods() {
-			return false
-		}
-		if c.matches != nil {
-			// Like apidiff, ignore how the interfaces are written.
-			return (x.IsMethodSet() && y.IsMethodSet()) || (c.byName().constraintSubset(x, y) && c.byName().constraintSubset(y, x))
-		}
-		if x.NumEmbeddeds() != y.NumEmbeddeds() {
-			return false
 		}
 		for i := 0; i < x.NumEmbeddeds(); i++ {
 			if !c.same(x.EmbeddedType(i), y.EmbeddedType(i)) {
@@ -550,6 +555,32 @@ func (c comparison) same(a, b types.Type) bool {
 	}
 }
 
+// apidiff leaves the compared packages' private methods unqualified. A private
+// method from an embedded foreign interface keeps its package path.
+func (c comparison) methodID(m *types.Func) string {
+	if m.Pkg() == c.old || m.Pkg() == c.new {
+		return m.Name()
+	}
+	return m.Id()
+}
+
+func (c comparison) matchInterface(old, current *types.Interface) bool {
+	// The first use of a private type establishes its match, even if a later
+	// method disagrees. go/types orders private methods by their full IDs.
+	order := func(a, b *types.Func) int { return strings.Compare(c.methodID(a), c.methodID(b)) }
+	before, after := slices.SortedFunc(old.Methods(), order), slices.SortedFunc(current.Methods(), order)
+	for i, m := range before {
+		if i >= len(after) || order(m, after[i]) != 0 || !c.same(m.Type(), after[i].Type()) {
+			return false
+		}
+	}
+	if len(before) != len(after) {
+		return false
+	}
+	a, b := c.matchTerms(old), c.matchTerms(current)
+	return c.termsSubset(a, b) && c.termsSubset(b, a)
+}
+
 // sameMatch is same for a type of the compared package while overlooked runs.
 // With likeApidiff, it matches old with b if apidiff would, and records that.
 // Without it, old must have the same match everywhere in the declaration, also
@@ -567,7 +598,7 @@ func (c comparison) sameMatch(old *types.Named, b types.Type) bool {
 		return findMatch(matches, pair[0])
 	}
 	match := find(*c.matches)
-	if match == nil && !c.likeApidiff {
+	if match == nil && !c.likeApidiff && c.matched != nil {
 		match = find(c.matched())
 	}
 	current, named := b.(*types.Named)
@@ -578,13 +609,12 @@ func (c comparison) sameMatch(old *types.Named, b types.Type) bool {
 		}
 	case c.likeApidiff:
 		*c.matches = append(*c.matches, pair)
-		if c.compared != nil {
+		if c.hints != nil {
 			// apidiff compares the definitions right away.
 			if !c.matchDefinitions(pair[0], pair[1]) {
 				*c.matches = slices.DeleteFunc(*c.matches, func(match [2]types.Type) bool { return match[0] == pair[0] })
 				return false
 			}
-			*c.compared = append(*c.compared, pair)
 		}
 	case !named || old.Obj().Name() != current.Obj().Name():
 		return false
@@ -634,12 +664,14 @@ func (c comparison) pairing(old *types.Named, b types.Type) (pair [2]types.Type,
 // their match. Matches it might not get to are left out: accepting one could
 // hide a change that nothing reports.
 func (c comparison) matchedTypes() [][2]types.Type {
-	c.likeApidiff, c.matches, c.compared = true, new([][2]types.Type), new([][2]types.Type)
+	c.likeApidiff = true
+	c.hints = &termHints{known: map[*types.Named]types.Type{}}
 	defined := func(object types.Object) bool {
 		name, ok := object.(*types.TypeName)
 		return ok && !name.IsAlias()
 	}
 	// The first match of a type counts, and apidiff starts with defined types.
+	var uses [][2]types.Type
 	for _, first := range []bool{true, false} {
 		for _, name := range c.old.Scope().Names() {
 			a, b := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
@@ -649,11 +681,128 @@ func (c comparison) matchedTypes() [][2]types.Type {
 			_, function := a.(*types.Func)
 			_, variable := b.(*types.Var)
 			if reflect.TypeOf(a) == reflect.TypeOf(b) || (function && variable) {
-				c.matchUse(a.Type(), b.Type())
+				uses = append(uses, [2]types.Type{a.Type(), b.Type()})
 			}
 		}
 	}
-	return *c.compared
+	for {
+		c.matches = new([][2]types.Type)
+		c.hints.old = map[*types.Named]bool{}
+		c.hints.new = map[string]*types.Named{}
+		for _, use := range uses {
+			c.matchUse(use[0], use[1])
+		}
+		if !c.learnTerms() {
+			return *c.matches
+		}
+	}
+}
+
+// A term such as ~[]a may precede the declaration that shows a was renamed.
+// Prefer that evidence to a same-name type which also appears in a new term.
+type termHints struct {
+	known map[*types.Named]types.Type
+	old   map[*types.Named]bool // true if first seen before its match
+	new   map[string]*types.Named
+}
+
+// A type may occur in both sets even when the terms have different shapes.
+// Record names while building the sets, before a subset check can stop early.
+func (c comparison) noteTerm(t types.Type) {
+	if c.hints == nil {
+		return
+	}
+	record := func(n *types.Named) {
+		if n.Obj().Exported() {
+			return
+		}
+		origin := n.Origin()
+		switch n.Obj().Pkg() {
+		case c.old:
+			if _, seen := c.hints.old[origin]; !seen && c.hints.known[origin] == nil {
+				c.hints.old[origin] = findMatch(*c.matches, origin) == nil
+			}
+		case c.new:
+			c.hints.new[n.Obj().Name()] = origin
+		}
+	}
+	refs := references{named: record}
+	refs.visit(t)
+	if n, ok := types.Unalias(t).(*types.Named); ok {
+		refs.visit(n.Underlying())
+	}
+}
+
+func (c comparison) sameTermName(old *types.Named, current types.Type) bool {
+	origin := old.Origin()
+	var target types.Type
+	if old.Obj().Exported() {
+		obj, ok := c.new.Scope().Lookup(old.Obj().Name()).(*types.TypeName)
+		if !ok || (obj.IsAlias() && typeParameters(obj.Type()).Len() > 0) {
+			return false
+		}
+		target = types.Unalias(obj.Type())
+	} else {
+		target = c.hints.known[origin]
+		if target == nil {
+			target = findMatch(*c.matches, origin)
+		}
+	}
+	// A defined type can correspond to a basic type or to another local
+	// definition, not to an arbitrary type that took over the exported name.
+	if _, basic := target.(*types.Basic); basic {
+		return types.Identical(target, current)
+	}
+	next, ok := target.(*types.Named)
+	if !ok || next.Obj().Pkg() != c.new {
+		return false
+	}
+	if old.TypeArgs().Len() == 0 {
+		return types.Identical(next, current)
+	}
+	named, ok := current.(*types.Named)
+	return ok && next.Origin() == named.Origin() && c.sameList(old.TypeArgs(), named.TypeArgs())
+}
+
+// As in apidiff, reserve all hinted names not reached by another use before
+// checking their definitions. Repeat the walk only when a new hint is fixed.
+func (c comparison) learnTerms() bool {
+	start := len(*c.matches)
+	for old, target := range c.hints.known {
+		if findMatch(*c.matches, old) == nil {
+			*c.matches = append(*c.matches, [2]types.Type{old, target})
+		}
+	}
+	pending := (*c.matches)[start:]
+	slices.SortFunc(pending, func(a, b [2]types.Type) int {
+		return strings.Compare(a[0].(*types.Named).Obj().Name(), b[0].(*types.Named).Obj().Name())
+	})
+	for _, pair := range pending {
+		c.matchDefinitions(pair[0], pair[1])
+	}
+	repeat := false
+	for old, early := range c.hints.old {
+		if target := findMatch(*c.matches, old); target != nil {
+			c.hints.known[old] = target
+			repeat = repeat || early
+		}
+	}
+	if !repeat {
+		for old := range c.hints.old {
+			if target := c.hints.new[old.Obj().Name()]; target != nil && c.hints.known[old] == nil {
+				c.hints.known[old] = target
+				repeat = true
+			}
+		}
+	}
+	return repeat
+}
+
+func (c comparison) matchTerms(t *types.Interface) termSet {
+	if t.IsMethodSet() {
+		return termSet{all: true}
+	}
+	return c.byName().collectTerms(t, c.noteTerm)
 }
 
 // matchUse records the matches in the old and new type of a declaration, field
@@ -664,44 +813,69 @@ func (c comparison) matchUse(a, b types.Type) {
 		case *types.Signature:
 			return t.TypeParams()
 		case *types.Alias:
-			return t.TypeParams()
+			// An instance still carries its alias's parameters, but only the
+			// declaration compares them. A use compares the substituted type.
+			if t.TypeArgs().Len() == 0 {
+				return t.TypeParams()
+			}
 		}
 		return nil
 	}
 	if old, current := parameters(a), parameters(b); old.Len() == current.Len() {
-		c.matchConstraints(old, current)
+		_, inferable := a.(*types.Signature)
+		c.matchConstraints(old, current, inferable)
+		// A constraint change stops the constraint list, not the signature.
 		c.same(a, b)
 	}
 }
 
-// matchConstraints records the matches in the methods of constraints, up to the
-// first one that rejects more types, and reports whether there was none.
-// apidiff compares terms such as ~[]T by the matches it has, so they don't add
-// any.
-func (c comparison) matchConstraints(old, current *types.TypeParamList) bool {
+// matchConstraints stops where apidiff stops: at a rejected constraint or a
+// widening that loses inference of another function or method type argument.
+func (c comparison) matchConstraints(old, current *types.TypeParamList, inferable bool) bool {
 	if old.Len() != current.Len() {
 		return false
 	}
 	c.declared = [2]*types.TypeParamList{old, current}
 	for i := range old.Len() {
-		a, b := types.Unalias(old.At(i).Constraint()), types.Unalias(current.At(i).Constraint())
-		_, okOld := a.(*types.Named)
-		_, okNew := b.(*types.Named)
-		if okOld && okNew {
-			if c.same(a, b) {
-				continue
+		a, b := old.At(i).Constraint(), current.At(i).Constraint()
+		if c.same(a, b) {
+			// Inference still examines the terms of a corresponding named
+			// constraint, but a change to its definition doesn't stop the list.
+			if _, named := types.Unalias(a).(*types.Named); named && inferable {
+				c.matchTerms(interfaceOf(a))
+				c.matchTerms(interfaceOf(b))
 			}
+			continue
 		}
-		before := slices.Collect(a.Underlying().(*types.Interface).Methods())
-		for after := range b.Underlying().(*types.Interface).Methods() {
-			k := slices.IndexFunc(before, func(m *types.Func) bool { return c.sameName(m, after) })
-			if k < 0 || !c.same(before[k].Type(), after.Type()) {
+		// After attempting correspondence in method ID order, apidiff checks
+		// whether the new constraint merely dropped requirements.
+		before, after := interfaceOf(a), interfaceOf(b)
+		removed := map[string]*types.Func{}
+		for m := range before.Methods() {
+			removed[c.methodID(m)] = m
+		}
+		for m := range after.Methods() {
+			id := c.methodID(m)
+			if prior := removed[id]; prior == nil || !c.same(prior.Type(), m.Type()) {
 				return false
 			}
+			delete(removed, id)
 		}
-		terms := !a.Underlying().(*types.Interface).IsMethodSet() || !b.Underlying().(*types.Interface).IsMethodSet()
-		if terms && !c.byName().constraintSubset(a, b) {
+		from, to := c.matchTerms(before), c.matchTerms(after)
+		if !c.termsSubset(from, to) {
 			return false
+		}
+		if !inferable {
+			continue
+		}
+		other := func(p *types.TypeParam) bool { return p != old.At(i) && c.declares(p) }
+		if core := from.core(); core != nil && to.core() == nil && mentions(core, other) {
+			return false
+		}
+		for _, m := range removed {
+			if mentions(m.Type(), other) {
+				return false
+			}
 		}
 	}
 	return true
@@ -716,7 +890,7 @@ func (c comparison) matchDefinitions(a, b types.Type) bool {
 		return true
 	}
 	c.declared, c.comparing = [2]*types.TypeParamList{}, nil
-	if !c.matchConstraints(x.TypeParams(), y.TypeParams()) {
+	if !c.matchConstraints(x.TypeParams(), y.TypeParams(), false) {
 		return false
 	}
 	if reflect.TypeOf(x.Underlying()) != reflect.TypeOf(y.Underlying()) {
@@ -764,12 +938,17 @@ func (c comparison) matchDefinitions(a, b types.Type) bool {
 			}
 		}
 	}
+	if iface, ok := x.Underlying().(*types.Interface); ok {
+		// A named constraint's terms can also mention private types.
+		c.matchTerms(iface)
+		c.matchTerms(interfaceOf(y))
+	}
 	return true
 }
 
 // byName makes same match types of the compared package by name again.
 func (c comparison) byName() comparison {
-	c.likeApidiff, c.matches, c.compared = false, nil, nil
+	c.likeApidiff, c.matches, c.hints = false, nil, nil
 	return c
 }
 
@@ -898,6 +1077,23 @@ type term struct {
 type termSet struct {
 	all   bool
 	terms []term
+	// While matching, comparable can restrict a term such as ~[1]E to
+	// some instances. Such a constraint has no core type for inference.
+	comparable bool
+}
+
+// Inference can use a constraint's underlying type only when all terms share it.
+func (s termSet) core() types.Type {
+	if s.all || s.comparable || len(s.terms) == 0 {
+		return nil
+	}
+	core := s.terms[0].typ.Underlying()
+	for _, t := range s.terms[1:] {
+		if !types.Identical(core, t.typ.Underlying()) {
+			return nil
+		}
+	}
+	return core
 }
 
 func (c comparison) termSubset(a, b term) bool {
@@ -931,6 +1127,12 @@ func (c comparison) intersect(a, b termSet) termSet {
 }
 
 func (c comparison) typeSet(t types.Type) termSet {
+	return c.collectTerms(t, nil)
+}
+
+// When recording terms for apidiff, method requirements are checked separately.
+// The ordinary constraint check filters out unsatisfied terms.
+func (c comparison) collectTerms(t types.Type, record func(types.Type)) termSet {
 	t = types.Unalias(t)
 	if union, ok := t.(*types.Union); ok {
 		result := termSet{}
@@ -938,12 +1140,15 @@ func (c comparison) typeSet(t types.Type) termSet {
 			// A term that is itself a constraint, such as Integer in
 			// Integer | Float, contributes its whole type set.
 			if _, nested := term0.Type().Underlying().(*types.Interface); nested && !term0.Tilde() {
-				inner := c.typeSet(term0.Type())
+				inner := c.collectTerms(term0.Type(), record)
 				if inner.all {
 					return inner
 				}
 				result.terms = append(result.terms, inner.terms...)
 				continue
+			}
+			if record != nil {
+				record(term0.Type())
 			}
 			result.terms = append(result.terms, term{term0.Type(), term0.Tilde()})
 		}
@@ -951,8 +1156,22 @@ func (c comparison) typeSet(t types.Type) termSet {
 	}
 	if iface, ok := t.Underlying().(*types.Interface); ok {
 		result := termSet{all: true}
+		requiresComparable := false
 		for etyp := range iface.EmbeddedTypes() {
-			result = c.intersect(result, c.typeSet(etyp))
+			embedded := c.collectTerms(etyp, record)
+			requiresComparable = requiresComparable || embedded.comparable
+			result = c.intersect(result, embedded)
+		}
+		if record != nil {
+			if result.all {
+				result.comparable = iface.IsComparable()
+			} else if requiresComparable {
+				result.terms = slices.DeleteFunc(result.terms, func(t term) bool {
+					return !c.comparableWith(t.typ, map[int]bool{}, strictlyComparable)
+				})
+				result.comparable = result.needsComparableFilter()
+			}
+			return result
 		}
 		if !result.all {
 			filtered := result.terms[:0]
@@ -966,7 +1185,18 @@ func (c comparison) typeSet(t types.Type) termSet {
 		}
 		return result
 	}
+	if record != nil {
+		record(t)
+	}
 	return termSet{terms: []term{{typ: t}}}
+}
+
+func strictlyComparable(t types.Type) bool {
+	return types.Implements(t, interfaceOf(types.Universe.Lookup("comparable").Type()))
+}
+
+func (s termSet) needsComparableFilter() bool {
+	return s.all || slices.ContainsFunc(s.terms, func(t term) bool { return !strictlyComparable(t.typ) })
 }
 
 // constraintSubset reports whether every type argument permitted by old is
@@ -997,6 +1227,18 @@ func (c comparison) constraintSubset(old, new types.Type) bool {
 				return false
 			}
 		}
+	}
+	return c.termsSubset(a, b)
+}
+
+func (c comparison) termsSubset(a, b termSet) bool {
+	// Comparing terms can consult existing matches but never establish one.
+	c.likeApidiff = false
+	if c.hints == nil {
+		c.matches = nil
+	}
+	if b.comparable && !a.comparable && a.needsComparableFilter() {
+		return false
 	}
 	if b.all {
 		return true
