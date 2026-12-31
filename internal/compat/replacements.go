@@ -38,7 +38,7 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 	// Compare each surviving use, not the union of reachable names: Use may
 	// change its parameter even though Readers still returns the old type.
 	var match func(types.Type, types.Type)
-	match = matchUses(old, current, func(a, b types.Type) bool {
+	match = matchUses(old, current, nil, func(a, b types.Type) bool {
 		x, okOld := a.(*types.Named)
 		y, okNew := b.(*types.Named)
 		if !okOld || !okNew {
@@ -76,8 +76,9 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 // matchUses returns a function that walks the old and new types of a use. It
 // calls visit once for each pair that callers reach alike. If visit returns
 // true and both are of the same kind, it goes on to their components. The
-// visitor decides which type arguments, if any, to follow.
-func matchUses(old, current *types.Package, visit func(a, b types.Type) bool) func(a, b types.Type) {
+// visitor decides which type arguments, if any, to follow. A generic method
+// visitor can keep the receiver substitutions before cycle normalization.
+func matchUses(old, current *types.Package, genericMethod func(a, b *types.Func), visit func(a, b types.Type) bool) func(a, b types.Type) {
 	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
 	matchFields := func(a, b types.Type) {
@@ -100,7 +101,12 @@ func matchUses(old, current *types.Package, visit func(a, b types.Type) bool) fu
 			}
 			other, _, _ := types.LookupFieldOrMethod(b, true, nil, method.Obj().Name())
 			if fn, ok := other.(*types.Func); ok {
-				match(methodSignature(method.Obj().(*types.Func)), methodSignature(fn))
+				m := method.Obj().(*types.Func)
+				if genericMethod != nil && m.Signature().TypeParams().Len()+fn.Signature().TypeParams().Len() > 0 {
+					genericMethod(m, fn)
+				} else {
+					match(methodSignature(m), methodSignature(fn))
+				}
 			}
 		}
 	}

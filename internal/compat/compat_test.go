@@ -236,7 +236,7 @@ func TestFindingSubjects(t *testing.T) {
 		"private instance moves to another result": {
 			old:  "type id[T any] int;func A[T any]()(id[T],int){return 0,0};func F(id[int]){}",
 			new:  "type id[T any] int;func A[T any]()(int,id[T]){return 0,0};func F(int){}",
-			want: []string{"breaking type.changed A: changed from func[T any]() (id[T], int) to func[T any]() (int, id[T])"},
+			want: []string{"breaking type.changed A: changed from func[T any]() (id[T], int) to func[T any]() (int, id[T])", "breaking type.changed F: changed from func(id[int]) to func(int)"},
 		},
 		"new field is not the old generic field": {
 			old:  "type id[T any] int;type Box[T any] struct{V id[T]};func F(id[int]){}",
@@ -272,11 +272,33 @@ func TestGenericMethods(t *testing.T) {
 	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
 		t.Skip("methods can have type parameters since Go 1.27")
 	}
-	const recursive = "type id[T any] int;type R[A any] struct{};func(R[A])Next[T any]()R[T]{panic(0)};func(R[A])Get[T any]()id[T]{return 0};"
-	before := checkVersion(t, "go1.27", recursive+"func F(id[int]){}", nil)
-	after := checkVersion(t, "go1.27", recursive+"func F(int){}", nil)
-	if events := Changes(before, after, Modules{}); len(events) != 1 || events[0].Symbol != "F" || events[0].Compatibility != Breaking {
-		t.Errorf("generic method on recursive receiver: %+v", events)
+	for _, tc := range []struct{ name, source, client, want string }{
+		{"recursive", "type R[A any] struct{};func(R[A])Next[T any]()R[T]{panic(0)};func(R[A])Get[T any]()id[T]{return 0}",
+			"api.R[bool]{}.Next[string]().Get[int]()", "breaking"},
+		{"receiver", "type R[T any] struct{};func(R[T])Get[U any]()id[T]{return 0}",
+			"api.R[int]{}.Get[string]()", "breaking"},
+		{"dependent method", "type R[T any] struct{};func(R[T])Get[U ~[]T]()id[T]{return 0}",
+			"api.R[int]{}.Get[[]int]()", "breaking"},
+		{"restricted receiver", "type R[T ~string] struct{};func(R[T])Get[U any]()id[T]{return 0}", "1", "none"},
+		{"second path", "type R struct{};type r[T any] struct{};func(R)A[T ~string]()r[T]{panic(0)};func(R)B[T any]()r[T]{panic(0)};func(r[T])Get[U any]()id[T]{return 0}",
+			"api.R{}.B[int]().Get[bool]()", "breaking"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "type id[T any] int;" + tc.source + ";func F"
+			before := checkVersion(t, "go1.27", src+"(id[int]){}", nil)
+			after := checkVersion(t, "go1.27", src+"(int){}", nil)
+			client := "func f(){api.F(" + tc.client + ")}"
+			if err := checkConsumer(before, client); err != nil {
+				t.Fatal(err)
+			}
+			if err := checkConsumer(after, client); (err != nil) != (tc.want == "breaking") {
+				t.Fatalf("client after change: %v", err)
+			}
+			if events := Changes(before, after, Modules{}); classification(events) != tc.want ||
+				(tc.want == "breaking" && (len(events) != 1 || events[0].Symbol != "F")) {
+				t.Errorf("want %s, got %+v", tc.want, events)
+			}
+		})
 	}
 	const narrow, wide = "type T struct{};func(T)M[P int|string](P){}", "type T struct{};func(T)M[P int|string|bool](P){}"
 	for _, tc := range []struct{ old, new, want string }{
@@ -293,6 +315,30 @@ func TestGenericMethods(t *testing.T) {
 		if got := summarize(Changes(old, new, Modules{})); got != tc.want {
 			t.Errorf("got:\n%s\nwant:\n%s", got, tc.want)
 		}
+	}
+}
+
+func TestUncomparedPrivateReplacement(t *testing.T) {
+	const pre = `import "iter";type id[T any] int;func All()iter.Seq[holder]{return nil};`
+	for _, tc := range []struct{ name, decl string }{
+		{"underlying", "type holder []%s"},
+		{"field", "type holder struct{V %s}"},
+		{"method", "type holder struct{};func(holder)M(%s){}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, test := range []struct{ other, replacement, want string }{
+				{"", "int", "none"},
+				{"", "string", "breaking"},
+				{"func A[T any,U interface{M()}]()id[T]{return 0};", "int", "unknown"},
+				{"func A[T any]()id[T]{return 0};", "int", "breaking"},
+			} {
+				old := checkAPI(t, pre+test.other+fmt.Sprintf(tc.decl, "id[int]"))
+				current := checkAPI(t, pre+test.other+fmt.Sprintf(tc.decl, test.replacement))
+				if events := Changes(old, current, Modules{}); classification(events) != test.want {
+					t.Errorf("%s: want %s, got %+v", test.other, test.want, events)
+				}
+			}
+		})
 	}
 }
 

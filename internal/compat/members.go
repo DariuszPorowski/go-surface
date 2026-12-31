@@ -9,14 +9,15 @@ import (
 // overlooked classifies differences between a and b that apidiff doesn't
 // notice. It matches types of other packages by package and name, so Box[int]
 // is Box[string], and an instance of a generic type, such as ID[User], with the
-// basic type it is defined as.
-func (c comparison) overlooked(a, b types.Type) Compatibility {
+// basic type it is defined as. The second result distinguishes a match,
+// including an unobservable replacement, from a change left to apidiff.
+func (c comparison) overlooked(a, b types.Type) (Compatibility, bool) {
 	class := Compatible
 	c.missed = &class
 	if !c.same(a, b) {
-		return Compatible // The difference is visible to apidiff.
+		return Compatible, false
 	}
-	return class
+	return class, true
 }
 
 // missedChanges reports what apidiff misses in the declaration old, or reports
@@ -66,7 +67,7 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 	}
 	a, b := defined(old), defined(current)
 	if a == nil || b == nil {
-		if class := c.overlooked(old.Type(), current.Type()); class != Compatible {
+		if class, _ := c.overlooked(old.Type(), current.Type()); class != Compatible {
 			events = append(events, c.changedType(old.Name(), "", old, current, class))
 		}
 		return events
@@ -104,8 +105,8 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 				OldObject: old, NewObject: sealing, New: typeText(sealing, c.new), Reason: "added unexported method"})
 		}
 	default:
-		class := c.overlooked(a.Underlying(), b.Underlying())
-		if !compared && !c.same(a.Underlying(), b.Underlying()) && class == Compatible {
+		class, matched := c.overlooked(a.Underlying(), b.Underlying())
+		if !matched && !compared {
 			class = Breaking
 		}
 		if class != Compatible {
@@ -173,8 +174,8 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				removed("field.removed", field)
 				continue
 			}
-			class := c.overlooked(field.Type(), next.Type())
-			if class == Compatible && !compared && !c.same(field.Type(), next.Type()) {
+			class, matched := c.overlooked(field.Type(), next.Type())
+			if !matched && !compared {
 				class = Breaking
 			}
 			if class != Compatible {
@@ -217,8 +218,8 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				removed(rule, m)
 				continue
 			}
-			class := c.overlooked(m.Type(), current.Type())
-			if class == Compatible && !c.same(m.Type(), current.Type()) && (!compared || !c.changedWhereDeclared(m)) {
+			class, matched := c.overlooked(m.Type(), current.Type())
+			if !matched && (!compared || !c.changedWhereDeclared(m)) {
 				class = Breaking
 			}
 			if class != Compatible {

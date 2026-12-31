@@ -132,8 +132,16 @@ Callers can use a private generic type without naming it. For example, if
 `Box[T]` has a field `V id[T]`, changing `F(id[int])` to `F(int)` breaks
 `F(Box[int]{}.V)`. go-surface checks whether the same use still gives callers
 the private type. A new `Box` or a field hidden by another selector doesn't
-count. Callers can also use an exported alias or infer a type argument from
-another declaration.
+count. An exported alias can let callers infer an argument even when the
+type it names is private. A value of that type alone doesn't let callers
+write its name as an explicit type argument.
+
+Passing a function as a value can also reveal a break that a direct call
+would miss. For example, a helper taking `func() R` and `func(R)` lets Go
+infer `R` from the result of one function and the parameter of the other.
+If both functions are generic, go-surface checks whether their constraints
+allow matching types. The second type argument of one function can supply
+the first argument of the other.
 
 If the field doesn't determine all the type arguments, go-surface tries a
 limited set of candidates against both versions' constraints. If the search

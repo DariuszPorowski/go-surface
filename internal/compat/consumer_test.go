@@ -101,7 +101,7 @@ func checkConsumer(api *types.Package, source string) error {
 	if err != nil {
 		return err
 	}
-	config := types.Config{GoVersion: "go1.26", Importer: consumerImporter{api}}
+	config := types.Config{GoVersion: api.GoVersion(), Importer: consumerImporter{api}}
 	_, err = config.Check("example.com/consumer", fset, []*ast.File{file}, nil)
 	return err
 }
@@ -127,6 +127,7 @@ func TestPrivateProducerArguments(t *testing.T) {
 		box    = "type Box[T any] struct{V id[T]};"
 		hidden = box + "type hidden int;"
 		wrap   = hidden + "type wrap[T any] int;func X()wrap[hidden]{return 0};"
+		sealed = "type hidden int;func(hidden)seal(){};func X()hidden{return 0};func A[T any,U interface{~int;seal()}]"
 		call   = "func f(){api.F(1)}"
 		infer  = "func box[T any](T)(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}"
 	)
@@ -137,6 +138,17 @@ func TestPrivateProducerArguments(t *testing.T) {
 			"func box[T any](api.Public[T])(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}", "breaking"},
 		{"unused alias argument", wrap + "type Public[T,U any]=wrap[T];", "hidden",
 			"func box[T any](api.Public[T,int])(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}", "breaking"},
+		{"named alias argument", wrap + "type Token struct{};type Public[T any,U Token]=wrap[T];", "hidden",
+			"func box[T any](api.Public[T,api.Token])(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}", "breaking"},
+		{"pointer alias", hidden + "type wrap[T any] int;type Public[T any]=*wrap[T];func X()*wrap[hidden]{return nil};", "hidden",
+			"func box[T any](api.Public[T])(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}", "breaking"},
+		{"generic alias source", "type wrap[T any] int;type Public[T any]=wrap[T];func A[T any]()wrap[id[T]]{return 0};", "int",
+			"func unwrap[T any](api.Public[T])(v T){return};func f(){api.F(unwrap(api.A[int]()))}", "breaking"},
+		{"alias after substitution", "type wrap[T any] int;type Only interface{id[int]};type Public[T Only]=wrap[T];func A[T any]()wrap[id[T]]{return 0};", "int",
+			"func unwrap[T api.Only](api.Public[T])(v T){return};func f(){api.F(unwrap(api.A[int]()))}", "breaking"},
+		{"alternate alias", "type wrap[T any] int;type First[T ~string]=wrap[T];type Public[T any]=wrap[T];func A[T any]()wrap[id[T]]{return 0};", "int",
+			"func unwrap[T any](api.Public[T])(v T){return};func f(){api.F(unwrap(api.A[int]()))}", "breaking"},
+		{"generic alias constraint", "type wrap[T any] int;type Public[T ~string]=wrap[T];func A[T any]()wrap[id[T]]{return 0};", "int", call, "none"},
 		{"private alias", hidden + "type other[T any] int;type wrap[T any]=other[T];func G(wrap[hidden]){};", "hidden", call, "none"},
 		{"different instance", box + "type hidden[T any] int;func X()hidden[string]{return 0};", "hidden[int]", call, "none"},
 		{"exact instance", box + "type hidden[T any] int;func X()hidden[int]{return 0};", "hidden[int]", infer, "breaking"},
@@ -166,6 +178,19 @@ func TestPrivateProducerArguments(t *testing.T) {
 		{"nested inference needs a source", hidden + "type priv[T any] int;func X[T any]()priv[T]{return 0};", "priv[hidden]", call, "none"},
 		{"context infers argument", hidden + "func A[T any]()id[T]{return 0};", "hidden",
 			"func apply[R any](mk func()R,use func(R)){use(mk())};func f(){apply(api.A,api.F)}", "breaking"},
+		{"context through named argument", "type hidden int;type Box[T any] struct{};func A[T any]()Box[id[T]]{panic(0)};", "hidden",
+			"func h[R any](func()api.Box[R],func(R)){};func f(){h(api.A,api.F)}", "breaking"},
+		{"context through struct", "type hidden int;func A[T any]()struct{V id[T]}{panic(0)};", "hidden",
+			"func h[R any](func()struct{V R},func(R)){};func f(){h(api.A,api.F)}", "breaking"},
+		{"context with extra argument", "type hidden int;func A[T,U any](U)id[T]{return 0};", "hidden",
+			"func h[R any](func(int)R,func(R)){};func f(){h(api.A,api.F)}", "breaking"},
+		{"unspellable struct context", "type hidden int;func A[T any]()struct{V id[T];x int}{panic(0)};", "hidden", call, "none"},
+		{"cannot write unused argument", sealed + "()id[T]{return 0};", "int", call, "none"},
+		{"unusable private input", sealed + "(w[U])id[T]{return 0};type w[T any] int;", "int", call, "none"},
+		{"can infer used argument", sealed + "(U)id[T]{return 0};", "int",
+			"func f(){api.F(api.A[int](api.X()))}", "breaking"},
+		{"can name unused argument", sealed + "()id[T]{return 0};type Public=hidden;", "int",
+			"func f(){api.F(api.A[int,api.Public]())}", "breaking"},
 		{"dependent argument", "type Box[T any,U ~[]T] struct{V id[T]};", "int",
 			"func f(){api.F(api.Box[int,[]int]{}.V)}", "breaking"},
 		{"empty constraint", "type Box[T any,U interface{~int;~string}] struct{V id[T]};", "int", call, "none"},
@@ -210,6 +235,11 @@ func TestSurvivingProducer(t *testing.T) {
 			"int", "func f(){api.F(api.A[int]())}", "breaking"},
 		{"generic to ordinary", id + "func A[T any](T)id[T]{return 0};", id + "func A(int)id[int]{return 0};",
 			"int", "func f(){api.F(api.A(1))}", "breaking"},
+		{"contextual result", id + "func A[T any]()id[T]{return 0};", id + "func A()id[int]{return 0};",
+			"int", "func h[R any](func()R,func(R)){};func f(){h(api.A,api.F)}", "breaking"},
+		{"context requires whole signature", id + "func A[T any]()id[T]{return 0};", id + "func A(int)id[int]{return 0};", "int", "", "none"},
+		{"moved result", id + "func A[T any]()(id[T],int){return 0,0};", id + "func A[T any]()(int,id[T]){return 0,0};",
+			"int", "func h[T any,G interface{~func()(T,int)|~func()(int,T)}](func(T),G){};func f(){h(api.F,api.A[int])}", "breaking"},
 		{"cannot infer suffix", id + "func A[T,U any]()id[T]{return 0};", id + "func A[T any]()id[T]{return 0};", "int", "", "none"},
 		{"conflicting suffix", id + "func A[T,U any](U)id[U]{return 0};", id + "func A[T any](string)id[T]{return 0};", "int", "", "none"},
 		{"named suffix", id + "type N int;func A[T any,U N](U)id[T]{return 0};", id + "type N int;func A[T any](N)id[T]{return 0};",

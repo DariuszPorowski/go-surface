@@ -452,6 +452,10 @@ func (c comparison) same(a, b types.Type) bool {
 			if !basic || c.missed == nil || x.TypeArgs().Len() == 0 || x.Obj().Pkg() != c.old {
 				return false
 			}
+			if !types.Identical(x.Underlying(), b) {
+				*c.missed = Breaking
+				return true
+			}
 			if *c.missed != Breaking {
 				class := c.replacedInstance(x)
 				if class != Compatible {
@@ -491,6 +495,7 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Signature)
 		if ok && x.TypeParams().Len()+y.TypeParams().Len() > 0 {
 			c.declared = [2]*types.TypeParamList{x.TypeParams(), y.TypeParams()}
+			c.consumer = x
 		}
 		return ok && x.Variadic() == y.Variadic() && c.sameTuple(x.Params(), y.Params()) && c.sameTuple(x.Results(), y.Results())
 	case *types.Tuple:

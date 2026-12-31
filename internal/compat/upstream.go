@@ -26,6 +26,8 @@ type comparison struct {
 	selectedOld, selectedNew map[string]Access
 	// While matching like apidiff, collect the strongest overlooked change.
 	missed *Compatibility
+	// The enclosing generic function may constrain other arguments as well.
+	consumer *types.Signature
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.

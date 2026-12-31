@@ -384,7 +384,7 @@ func (c comparison) witnesses(concrete, iface relationSide, oldIface *types.Inte
 func (c comparison) combinations(params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) func(yield func([]types.Type, []types.Type) bool) {
 	candidates := make([][][2]types.Type, len(params))
 	for i, param := range params {
-		candidates[i] = c.argumentCandidates(param, inferred[param])
+		candidates[i] = c.argumentCandidates(param, inferred[param], nil)
 	}
 	return combinations(candidates)
 }
@@ -425,7 +425,7 @@ func combinations(candidates [][][2]types.Type) func(yield func([]types.Type, []
 func (c comparison) bind(pattern, concrete types.Type, params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) {
 	pattern, concrete = types.Unalias(pattern), types.Unalias(concrete)
 	if param, ok := pattern.(*types.TypeParam); ok {
-		if slices.Contains(params, param) && !mentionsTypeParam(concrete) {
+		if slices.Contains(params, param) && !mentions(concrete, func(p *types.TypeParam) bool { return slices.Contains(params, p) }) {
 			if !slices.ContainsFunc(inferred[param], func(t types.Type) bool { return types.Identical(t, concrete) }) {
 				inferred[param] = append(inferred[param], concrete)
 			}
@@ -502,14 +502,15 @@ func (c comparison) bind(pattern, concrete types.Type, params []*types.TypeParam
 // argumentCandidates lists corresponding old and new types to try for a type
 // parameter: types inferred from the relation's signatures, then predeclared
 // int and string, then the package's own non-generic named types. Types
-// without a new-snapshot counterpart are skipped.
-func (c comparison) argumentCandidates(param *types.TypeParam, inferred []types.Type) [][2]types.Type {
+// without a new-snapshot counterpart are skipped. Reject known mismatches
+// before applying the limit, so they don't crowd out usable arguments.
+func (c comparison) argumentCandidates(param *types.TypeParam, inferred []types.Type, accept func(types.Type, types.Type) bool) [][2]types.Type {
 	var candidates [][2]types.Type
 	add := func(t types.Type) {
 		if len(candidates) >= maxArgumentCandidates || slices.ContainsFunc(candidates, func(have [2]types.Type) bool { return types.Identical(have[0], t) }) {
 			return
 		}
-		if counterpart, ok := c.counterpart(t); ok {
+		if counterpart, ok := c.counterpart(t); ok && (accept == nil || accept(t, counterpart)) {
 			candidates = append(candidates, [2]types.Type{t, counterpart})
 		}
 	}
@@ -524,6 +525,9 @@ func (c comparison) argumentCandidates(param *types.TypeParam, inferred []types.
 	add(types.Typ[types.Int])
 	add(types.Typ[types.String])
 	for _, name := range c.old.Scope().Names() {
+		if len(candidates) == maxArgumentCandidates {
+			break
+		}
 		if object, ok := c.old.Scope().Lookup(name).(*types.TypeName); ok && !object.IsAlias() {
 			if named, ok := object.Type().(*types.Named); ok && named.TypeParams().Len() == 0 {
 				add(named)
