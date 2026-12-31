@@ -94,8 +94,8 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 				match(before.Type(), after.Type())
 			}
 		}
-		if before, after, ok := alignShapes(a, b); ok {
-			match(before, after)
+		for _, pair := range alignShapes(a, b) {
+			match(pair[0], pair[1])
 		}
 		if reflect.TypeOf(a) != reflect.TypeOf(b) {
 			return false
@@ -121,34 +121,62 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 // alignShapes takes one step toward the types that the same expression reaches
 // through a and b. Callers can index [1]T and []T alike, for example, or use a
 // defined type like its underlying type.
-func alignShapes(a, b types.Type) (types.Type, types.Type, bool) {
-	type container interface{ Elem() types.Type }
+func alignShapes(a, b types.Type) [][2]types.Type {
 	x, namedOld := a.(*types.Named)
 	y, namedNew := b.(*types.Named)
 	if namedOld && namedNew {
-		return x.Underlying(), y.Underlying(), true
+		return [][2]types.Type{{x.Underlying(), y.Underlying()}}
 	}
 	if reflect.TypeOf(a) == reflect.TypeOf(b) {
-		return nil, nil, false
+		return nil
 	}
 	if p, ok := a.(*types.Pointer); ok {
-		return p.Elem(), b, true
+		return [][2]types.Type{{p.Elem(), b}}
 	}
 	if p, ok := b.(*types.Pointer); ok {
-		return a, p.Elem(), true
+		return [][2]types.Type{{a, p.Elem()}}
 	}
 	if namedOld {
-		return x.Underlying(), b, true
+		return [][2]types.Type{{x.Underlying(), b}}
 	}
 	if namedNew {
-		return a, y.Underlying(), true
+		return [][2]types.Type{{a, y.Underlying()}}
 	}
-	before, okOld := a.(container)
-	after, okNew := b.(container)
-	if !okOld || !okNew {
-		return nil, nil, false
+	var pairs [][2]types.Type
+	before, after := rangeTypes(a), rangeTypes(b)
+	for i := range min(len(before), len(after)) {
+		pairs = append(pairs, [2]types.Type{before[i], after[i]})
 	}
-	return before.Elem(), after.Elem(), true
+	return pairs
+}
+
+// rangeTypes returns the types of the values that a range over t yields. The
+// second one is also the type of an indexed element.
+func rangeTypes(t types.Type) []types.Type {
+	switch t := t.(type) {
+	case *types.Array:
+		return []types.Type{types.Typ[types.Int], t.Elem()}
+	case *types.Slice:
+		return []types.Type{types.Typ[types.Int], t.Elem()}
+	case *types.Map:
+		return []types.Type{t.Key(), t.Elem()}
+	case *types.Chan:
+		return []types.Type{t.Elem()}
+	case *types.Signature:
+		if t.Params().Len() != 1 || t.Results().Len() != 0 {
+			return nil
+		}
+		yield, ok := t.Params().At(0).Type().Underlying().(*types.Signature)
+		if !ok {
+			return nil
+		}
+		var values []types.Type
+		for value := range yield.Params().Variables() {
+			values = append(values, value.Type())
+		}
+		return values
+	}
+	return nil
 }
 
 // exportedSelectors returns the names of the exported fields and methods that

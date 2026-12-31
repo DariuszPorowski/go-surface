@@ -60,6 +60,7 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 		{"*B[T]", "struct{V other[T]}", "breaking"}, {"*B[T]", "struct{V int}", "none"},
 		{"B[T]", "box.Box[other[T]]", "breaking"}, {"B[T]", "box.Box[int]", "none"},
 		{"R[T]", "box.Box[other[T]]", "breaking"}, {"R[T]", "box.Box[int]", "none"},
+		{"map[id[T]]bool", "chan other[T]", "breaking"}, {"map[id[T]]bool", "chan int", "none"},
 		{"interface{M()id[T]}", "R[T]", "breaking"}, {"R[T]", "struct{M func()other[T]}", "breaking"},
 	} {
 		old := checkSnapshot(t, ids+"func X()a{return 0};func A[T any](T)"+tc.old+"{panic(0)};func F(id[a]){}", support)
@@ -68,14 +69,14 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			t.Errorf("A returns %s instead of %s: want %s, got %+v", tc.new, tc.old, tc.want, events)
 		}
 	}
-	// Only a constraint outside the selection shows that a was renamed to b.
+	// Only a declaration outside the selection shows that a was renamed to b.
 	const uses = `import "iter";type a int;type b int;type h int;type k int;`
-	for _, constrained := range []string{"func G[T interface{M(%s)}](T){}", "type G[T interface{m(%s)}] struct{}", "type G[T interface{M(%s)}]=[]T"} {
-		old := checkAPI(t, uses+"func F(h,iter.Seq[a]){};"+fmt.Sprintf(constrained, "a"))
+	for _, declaration := range []string{"func G[T interface{M(%s)}](T){}", "type G[T interface{m(%s)}] struct{}", "type G[T interface{M(%s)}]=[]T", "var V interface{m(%s)}"} {
+		old := checkAPI(t, uses+"func F(h,iter.Seq[a]){};"+fmt.Sprintf(declaration, "a"))
 		for argument, want := range map[string]string{"b": "none", "a": "breaking"} {
-			current := checkAPI(t, uses+"func F(k,iter.Seq[b]){};"+fmt.Sprintf(constrained, argument))
+			current := checkAPI(t, uses+"func F(k,iter.Seq[b]){};"+fmt.Sprintf(declaration, argument))
 			if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != want {
-				t.Errorf("%s with %s: want %s, got %+v", constrained, argument, want, events)
+				t.Errorf("%s with %s: want %s, got %+v", declaration, argument, want, events)
 			}
 		}
 	}
