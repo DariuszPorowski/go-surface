@@ -36,6 +36,9 @@ go-surface follows semantic versioning. Before v1.0.0, a minor release can
 change the CLI, library API, JSON report (schema version `0`) or
 compatibility policy (`go-public-source-v0`).
 
+CI runs on pull requests and on pushes to `main`. To check a branch without a
+pull request, start the `ci` workflow manually.
+
 CI runs native tests on Ubuntu (linux/amd64) with the toolchain in `go.mod`.
 A separate job builds all packages and runs compatibility tests with the
 exact minimum version in the `go` directive. `Required CI` passes only if
