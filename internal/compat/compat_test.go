@@ -53,12 +53,14 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	}
 	// A isn't selected, so its own change isn't reported. Callers can still
 	// pass F what they get from A in the same way, unless it is now an int.
-	const ids = `import "example.com/api/box";type a int;type b int;type id[T any] int;type other[T any] int;type B[T any] struct{V id[T]};var _ box.Box[int];`
-	support := map[string]string{"box": "type Box[T any] struct{V T}"}
+	const ids = `import "example.com/api/box";type a int;type b int;type id[T any] int;type other[T any] int;type B[T any] struct{V id[T]};type R[T any] int;func(R[T])M()id[T]{return 0};var _ box.Box[int];`
+	support := map[string]string{"box": "type Box[T any] struct{V T};func(Box[T])M()T{panic(0)}"}
 	for _, tc := range []struct{ old, new, want string }{
 		{"[1]id[T]", "[]id[T]", "breaking"}, {"[1]id[T]", "[]other[T]", "breaking"}, {"[1]id[T]", "[]int", "none"},
 		{"*B[T]", "struct{V other[T]}", "breaking"}, {"*B[T]", "struct{V int}", "none"},
 		{"B[T]", "box.Box[other[T]]", "breaking"}, {"B[T]", "box.Box[int]", "none"},
+		{"R[T]", "box.Box[other[T]]", "breaking"}, {"R[T]", "box.Box[int]", "none"},
+		{"interface{M()id[T]}", "R[T]", "breaking"}, {"R[T]", "struct{M func()other[T]}", "breaking"},
 	} {
 		old := checkSnapshot(t, ids+"func X()a{return 0};func A[T any](T)"+tc.old+"{panic(0)};func F(id[a]){}", support)
 		current := checkSnapshot(t, ids+"func X()b{return 0};func A[T any](T)"+tc.new+"{panic(0)};func F(int){}", support)

@@ -80,8 +80,22 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 	var kept keptSources
 	var match func(a, b types.Type)
 	match = matchUses(old, current, func(a, b types.Type) bool {
-		if x, y, ok := alignShapes(old, current, a, b); ok {
-			match(x, y)
+		x, namedOld := a.(*types.Named)
+		y, namedNew := b.(*types.Named)
+		if namedOld && namedNew && x.Obj().Pkg() != old && y.Obj().Pkg() != current {
+			return true // Only their type arguments can be private instances.
+		}
+		// A method can replace a field of function type, and a concrete type
+		// an interface, without breaking calls such as A[int]().M().
+		for name := range exportedSelectors(a) {
+			before, _, _ := types.LookupFieldOrMethod(a, true, nil, name)
+			after, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
+			if before != nil && after != nil {
+				match(before.Type(), after.Type())
+			}
+		}
+		if before, after, ok := alignShapes(a, b); ok {
+			match(before, after)
 		}
 		if reflect.TypeOf(a) != reflect.TypeOf(b) {
 			return false
@@ -105,16 +119,14 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 }
 
 // alignShapes takes one step toward the types that the same expression reaches
-// through a and b if they have different shapes: callers can index [1]T and
-// []T alike, and select S.F through *S or an unnamed struct.
-func alignShapes(old, current *types.Package, a, b types.Type) (types.Type, types.Type, bool) {
+// through a and b. Callers can index [1]T and []T alike, for example, or use a
+// defined type like its underlying type.
+func alignShapes(a, b types.Type) (types.Type, types.Type, bool) {
 	type container interface{ Elem() types.Type }
 	x, namedOld := a.(*types.Named)
 	y, namedNew := b.(*types.Named)
 	if namedOld && namedNew {
-		// matchUses only looks into types of the compared package.
-		moved := (x.Obj().Pkg() == old) != (y.Obj().Pkg() == current)
-		return x.Underlying(), y.Underlying(), moved
+		return x.Underlying(), y.Underlying(), true
 	}
 	if reflect.TypeOf(a) == reflect.TypeOf(b) {
 		return nil, nil, false
@@ -137,6 +149,21 @@ func alignShapes(old, current *types.Package, a, b types.Type) (types.Type, type
 		return nil, nil, false
 	}
 	return before.Elem(), after.Elem(), true
+}
+
+// exportedSelectors returns the names of the exported fields and methods that
+// callers can select on an addressable value of type t.
+func exportedSelectors(t types.Type) map[string]bool {
+	names := exportedFieldNames(t)
+	if !types.IsInterface(t) {
+		t = types.NewPointer(t)
+	}
+	for method := range types.NewMethodSet(t).Methods() {
+		if method.Obj().Exported() {
+			names[method.Obj().Name()] = true
+		}
+	}
+	return names
 }
 
 // exportedUses pairs the types of the exported declarations in both versions.
