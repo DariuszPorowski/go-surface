@@ -78,17 +78,12 @@ type keptSources struct {
 // Pairing uses rather than names keeps track of renamed private types.
 func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 	var kept keptSources
-	match := matchUses(old, current, func(a, b types.Type) bool {
+	var match func(a, b types.Type)
+	match = matchUses(old, current, func(a, b types.Type) bool {
+		if x, y, ok := alignShapes(old, current, a, b); ok {
+			match(x, y)
+		}
 		if reflect.TypeOf(a) != reflect.TypeOf(b) {
-			// Callers can index [1]id[T] and []id[T] alike, for example.
-			before, after := newExposer(), newExposer()
-			before.visit(a, true)
-			after.visit(b, true)
-			for name, access := range before.exposure[old.Path()] {
-				if len(after.exposure[current.Path()][name].instances) > 0 {
-					kept.instances = append(kept.instances, access.instances...)
-				}
-			}
 			return false
 		}
 		switch x := a.(type) {
@@ -107,6 +102,41 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 		match(use[0], use[1])
 	}
 	return kept
+}
+
+// alignShapes takes one step toward the types that the same expression reaches
+// through a and b if they have different shapes: callers can index [1]T and
+// []T alike, and select S.F through *S or an unnamed struct.
+func alignShapes(old, current *types.Package, a, b types.Type) (types.Type, types.Type, bool) {
+	type container interface{ Elem() types.Type }
+	x, namedOld := a.(*types.Named)
+	y, namedNew := b.(*types.Named)
+	if namedOld && namedNew {
+		// matchUses only looks into types of the compared package.
+		moved := (x.Obj().Pkg() == old) != (y.Obj().Pkg() == current)
+		return x.Underlying(), y.Underlying(), moved
+	}
+	if reflect.TypeOf(a) == reflect.TypeOf(b) {
+		return nil, nil, false
+	}
+	if p, ok := a.(*types.Pointer); ok {
+		return p.Elem(), b, true
+	}
+	if p, ok := b.(*types.Pointer); ok {
+		return a, p.Elem(), true
+	}
+	if namedOld {
+		return x.Underlying(), b, true
+	}
+	if namedNew {
+		return a, y.Underlying(), true
+	}
+	before, okOld := a.(container)
+	after, okNew := b.(container)
+	if !okOld || !okNew {
+		return nil, nil, false
+	}
+	return before.Elem(), after.Elem(), true
 }
 
 // exportedUses pairs the types of the exported declarations in both versions.

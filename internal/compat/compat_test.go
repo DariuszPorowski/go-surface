@@ -52,12 +52,18 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 		}
 	}
 	// A isn't selected, so its own change isn't reported. Callers can still
-	// pass F the result of A(X())[0], which stays private unless it is int.
-	old = checkAPI(t, "type a int;type id[T any] int;func X()a{return 0};func A[T any](T)[1]id[T]{panic(0)};func F(id[a]){}")
-	for result, want := range map[string]string{"[]id[T]": "breaking", "[]int": "none"} {
-		current := checkAPI(t, "type b int;type id[T any] int;func X()b{return 0};func A[T any](T)"+result+"{panic(0)};func F(int){}")
-		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != want {
-			t.Errorf("A returns %s: want %s, got %+v", result, want, events)
+	// pass F what they get from A in the same way, unless it is now an int.
+	const ids = `import "example.com/api/box";type a int;type b int;type id[T any] int;type other[T any] int;type B[T any] struct{V id[T]};var _ box.Box[int];`
+	support := map[string]string{"box": "type Box[T any] struct{V T}"}
+	for _, tc := range []struct{ old, new, want string }{
+		{"[1]id[T]", "[]id[T]", "breaking"}, {"[1]id[T]", "[]other[T]", "breaking"}, {"[1]id[T]", "[]int", "none"},
+		{"*B[T]", "struct{V other[T]}", "breaking"}, {"*B[T]", "struct{V int}", "none"},
+		{"B[T]", "box.Box[other[T]]", "breaking"}, {"B[T]", "box.Box[int]", "none"},
+	} {
+		old := checkSnapshot(t, ids+"func X()a{return 0};func A[T any](T)"+tc.old+"{panic(0)};func F(id[a]){}", support)
+		current := checkSnapshot(t, ids+"func X()b{return 0};func A[T any](T)"+tc.new+"{panic(0)};func F(int){}", support)
+		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != tc.want {
+			t.Errorf("A returns %s instead of %s: want %s, got %+v", tc.new, tc.old, tc.want, events)
 		}
 	}
 	// Only a constraint outside the selection shows that a was renamed to b.
