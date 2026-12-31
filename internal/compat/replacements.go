@@ -37,6 +37,70 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 
 	// Compare each surviving use, not the union of reachable names: Use may
 	// change its parameter even though Readers still returns the old type.
+	match := matchUses(old, current, func(a, b types.Type) {
+		x, ok := a.(*types.Named)
+		if !ok {
+			return
+		}
+		y := b.(*types.Named)
+		if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
+			return
+		}
+		if from, to := x.Obj().Name(), y.Obj().Name(); from != to {
+			if access, ok := next[to]; ok {
+				access.replacesHeld = selected[to].replacesHeld || (access.Held && previous[from].Held)
+				selected[to] = access
+			}
+		}
+	})
+	for name, prior := range previous {
+		// Follow inaccessible embeddings through the enclosing selectors,
+		// not as independent roots that bypass shadowing or ambiguity.
+		if !prior.Held || !next[name].Held {
+			continue
+		}
+		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)
+		if a == nil || b == nil {
+			continue
+		}
+		match(a.Type(), b.Type())
+	}
+	return selected
+}
+
+// privateSources pairs the old and new types of each surviving use that can
+// supply an instance of a private generic type: the instances themselves and
+// the signatures of generic functions. Pairing uses rather than names keeps
+// track of private types that were renamed.
+func privateSources(old, current *types.Package) [][2]types.Type {
+	var sources [][2]types.Type
+	match := matchUses(old, current, func(a, b types.Type) {
+		switch x := a.(type) {
+		case *types.Named:
+			if x.TypeArgs().Len() == 0 || x.Obj().Pkg() != old || x.Obj().Exported() {
+				return
+			}
+		case *types.Signature:
+			if x.TypeParams().Len() == 0 || x.Results().Len() == 0 {
+				return
+			}
+		default:
+			return
+		}
+		sources = append(sources, [2]types.Type{a, b})
+	})
+	for _, name := range old.Scope().Names() {
+		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)
+		if a.Exported() && b != nil {
+			match(a.Type(), b.Type())
+		}
+	}
+	return sources
+}
+
+// matchUses returns a function that walks the old and new types of a use. It
+// calls visit once for each pair of the same kind that callers reach alike.
+func matchUses(old, current *types.Package, visit func(a, b types.Type)) func(a, b types.Type) {
 	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
 	matchFields := func(a, b types.Type) {
@@ -70,6 +134,7 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 			return
 		}
 		seen[pair] = true
+		visit(a, b)
 		switch x := a.(type) {
 		case *types.Named:
 			y := b.(*types.Named)
@@ -78,12 +143,6 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 			}
 			if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
 				return
-			}
-			if from, to := x.Obj().Name(), y.Obj().Name(); from != to {
-				if access, ok := next[to]; ok {
-					access.replacesHeld = selected[to].replacesHeld || (access.Held && previous[from].Held)
-					selected[to] = access
-				}
 			}
 			if _, ok := x.Underlying().(*types.Struct); ok {
 				matchFields(x, y)
@@ -116,17 +175,5 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 			match(x.Elem(), b.(interface{ Elem() types.Type }).Elem())
 		}
 	}
-	for name, prior := range previous {
-		// Follow inaccessible embeddings through the enclosing selectors,
-		// not as independent roots that bypass shadowing or ambiguity.
-		if !prior.Held || !next[name].Held {
-			continue
-		}
-		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)
-		if a == nil || b == nil {
-			continue
-		}
-		match(a.Type(), b.Type())
-	}
-	return selected
+	return match
 }

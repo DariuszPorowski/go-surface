@@ -453,7 +453,14 @@ func (c comparison) same(a, b types.Type) bool {
 				(x.Obj().Exported() || c.exposedInstance(x) != nil || c.canProduce(x))
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
-			return false
+			if c.renames == nil || x.Obj().Exported() || x.Obj().Pkg() != c.old || y.Obj().Pkg() != c.new {
+				return false
+			}
+			if c.likeApidiff {
+				c.renames[x.Obj()] = y.Obj()
+			} else if c.renames[x.Obj()] != y.Obj() {
+				return false
+			}
 		}
 		if c.likeApidiff && x.Obj().Pkg() != c.old {
 			return true
@@ -535,7 +542,7 @@ func (c comparison) same(a, b types.Type) bool {
 
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
-	c.likeApidiff = false
+	c.likeApidiff, c.renames = false, nil
 	find := func(access Access) *types.Named {
 		for _, named := range access.instances {
 			if c.same(old, named) {
@@ -551,24 +558,32 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 	return find(c.newPublic().exposure[c.new.Path()][name])
 }
 
-// canProduce checks whether a call such as A[int]() can still supply the
-// private instance that another declaration replaced with a basic type. The
-// result can be that instance or lead to it, as in *A[int]() or A[int]()[0].
+// canProduce checks whether a use such as A[int]() supplied the private
+// instance that another declaration replaced with a basic type, and has not
+// changed to a basic type itself. The result can be that instance or lead to
+// it, as in *A[int]() or A[int]()[0]. The old API alone determines the type
+// arguments, so it doesn't matter if the new one renames a type among them.
 func (c comparison) canProduce(old *types.Named) bool {
-	target, ok := c.counterpart(old)
-	if !ok {
-		return false
-	}
-	reachable := func(sig *types.Signature) []*types.Named {
-		e := newExposer()
-		e.visit(sig.Results(), true)
-		return e.exposure[c.new.Path()][old.Obj().Name()].instances
-	}
-	for _, sig := range c.newPublic().producers {
+	for _, source := range c.sources() {
+		sig, ok := source[0].(*types.Signature)
+		if !ok {
+			if types.Identical(source[0], old) {
+				return true
+			}
+			continue
+		}
+		reachable := func(sig *types.Signature) (instances []*types.Named) {
+			matchUses(c.old, c.new, func(a, _ types.Type) {
+				if named, ok := a.(*types.Named); ok && named.Origin() == old.Origin() {
+					instances = append(instances, named)
+				}
+			})(sig.Results(), source[1].(*types.Signature).Results())
+			return instances
+		}
 		params := slices.Collect(sig.TypeParams().TypeParams())
 		for _, component := range reachable(sig) {
 			inferred := map[*types.TypeParam][]types.Type{}
-			c.bind(component, target, params, inferred)
+			c.bind(component, old, params, inferred)
 			args := make([]types.Type, 0, len(params))
 			for _, p := range params {
 				if len(inferred[p]) != 1 {
@@ -581,7 +596,7 @@ func (c comparison) canProduce(old *types.Named) bool {
 			}
 			instance, err := types.Instantiate(nil, sig, args, true)
 			if err == nil && slices.ContainsFunc(reachable(instance.(*types.Signature)), func(t *types.Named) bool {
-				return types.Identical(t, target)
+				return types.Identical(t, old)
 			}) {
 				return true
 			}
