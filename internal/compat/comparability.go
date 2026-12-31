@@ -78,7 +78,7 @@ func (c comparison) comparabilityChange(old, current *types.TypeName, instances 
 			}
 			b, ok := c.counterpart(a)
 			if !ok {
-				// Interface literals cannot be reconstructed by counterpart.
+				// Open type arguments may only be available in the new API.
 				named := c.exposedInstance(a)
 				if named == nil {
 					uncertain = []Event{event}

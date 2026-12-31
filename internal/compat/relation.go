@@ -529,6 +529,9 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 			}
 			return nil, false
 		}
+		if typeParameters(mapped.Type()).Len() != t.TypeArgs().Len() {
+			return nil, false
+		}
 		args := make([]types.Type, t.TypeArgs().Len())
 		for i := range args {
 			arg, ok := c.counterpart(t.TypeArgs().At(i))
@@ -555,9 +558,82 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		key, okKey := c.counterpart(t.Key())
 		elem, okElem := c.counterpart(t.Elem())
 		return types.NewMap(key, elem), okKey && okElem
+	case *types.Struct:
+		fields := make([]*types.Var, t.NumFields())
+		tags := make([]string, len(fields))
+		for i := range fields {
+			f := t.Field(i)
+			typ, ok := c.counterpart(f.Type())
+			pkg, mapped := c.memberPackage(f)
+			if !ok || !mapped {
+				return nil, false
+			}
+			fields[i] = types.NewField(f.Pos(), pkg, f.Name(), typ, f.Embedded())
+			tags[i] = t.Tag(i)
+		}
+		return types.NewStruct(fields, tags), true
+	case *types.Signature:
+		return c.counterpartSignature(t)
+	case *types.Interface:
+		if !t.IsMethodSet() {
+			return nil, false
+		}
+		// Rebuild explicit methods only. A promoted method can refer back
+		// to this literal through the named interface that it embeds.
+		var methods []*types.Func
+		for m := range t.ExplicitMethods() {
+			sig, ok := c.counterpartSignature(m.Signature())
+			pkg, mapped := c.memberPackage(m)
+			if !ok || !mapped {
+				return nil, false
+			}
+			methods = append(methods, types.NewFunc(m.Pos(), pkg, m.Name(), sig))
+		}
+		var embedded []types.Type
+		for elem := range t.EmbeddedTypes() {
+			mapped, ok := c.counterpart(elem)
+			if !ok || !types.IsInterface(mapped) {
+				return nil, false
+			}
+			embedded = append(embedded, mapped)
+		}
+		return types.NewInterfaceType(methods, embedded).Complete(), true
 	default:
 		return nil, false
 	}
+}
+
+// Only unexported members need a package for type identity.
+func (c comparison) memberPackage(member types.Object) (*types.Package, bool) {
+	if member.Exported() || member.Pkg() == nil {
+		return nil, true
+	}
+	pkg := c.newPackage(member.Pkg())
+	return pkg, pkg != nil
+}
+
+func (c comparison) counterpartSignature(sig *types.Signature) (*types.Signature, bool) {
+	if sig.TypeParams().Len() != 0 {
+		return nil, false
+	}
+	tuple := func(list *types.Tuple) (*types.Tuple, bool) {
+		vars := make([]*types.Var, list.Len())
+		for i := range vars {
+			v := list.At(i)
+			typ, ok := c.counterpart(v.Type())
+			if !ok {
+				return nil, false
+			}
+			vars[i] = types.NewVar(v.Pos(), nil, v.Name(), typ)
+		}
+		return types.NewTuple(vars...), true
+	}
+	params, okParams := tuple(sig.Params())
+	results, okResults := tuple(sig.Results())
+	if !okParams || !okResults {
+		return nil, false
+	}
+	return types.NewSignatureType(nil, nil, nil, params, results, sig.Variadic()), true
 }
 
 // newPackage finds the new-snapshot package corresponding to an old one: the
