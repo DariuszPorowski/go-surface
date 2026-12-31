@@ -36,10 +36,10 @@ go-surface follows semantic versioning. Before v1.0.0, a minor release can
 change the CLI, library API, JSON report (schema version `0`) or
 compatibility policy (`go-public-source-v0`).
 
-On branch pushes and pull requests, CI runs native tests with the toolchain
-in `go.mod`. A separate Linux job builds all packages and runs compatibility
-tests with the exact minimum version in the `go` directive. `Required CI`
-passes only if the full qualification workflow succeeds.
+CI runs native tests on Ubuntu (linux/amd64) with the toolchain in `go.mod`.
+A separate job builds all packages and runs compatibility tests with the
+exact minimum version in the `go` directive. `Required CI` passes only if
+all CI qualification jobs succeed.
 
 After each major Go release, update `minimumGo` in `internal/diff/load.go`,
 the `go` directive in `go.mod` and the minimum version in the docs together.
@@ -52,11 +52,12 @@ whether the comments there still apply.
 A `vX.Y.Z` tag starts the [release workflow](.github/workflows/release.yml).
 The commit must have passed CI on a push to `main`.
 
-1. The workflow reruns the checks and uses [GoReleaser](.goreleaser.yml)
-   to build a snapshot without write access. It builds archives for Linux,
-   macOS and Windows and a Linux [container image](Dockerfile), all for
-   amd64 and arm64. It runs the amd64 image and uses the Action to install
-   the archive on each OS.
+1. The workflow reruns the CI checks and adds native tests on macOS
+   (darwin/arm64) and Windows (windows/amd64). It uses
+   [GoReleaser](.goreleaser.yml) to build a snapshot without write access.
+   The snapshot includes archives for Linux, macOS and Windows and a Linux
+   [container image](Dockerfile), all for amd64 and arm64. The workflow runs
+   the amd64 image and uses the Action to install the archive on each OS.
 2. GoReleaser rebuilds the release, pushes the image to
    `ghcr.io/dariuszporowski/go-surface` with only its version tag and creates
    a draft. The workflow generates and verifies attestations for every
