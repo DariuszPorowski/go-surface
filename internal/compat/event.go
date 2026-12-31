@@ -122,7 +122,13 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, scope c
 			return e
 		})
 	}
-	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()]}
+	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()],
+		unimportable: scope == exposedDependency && internalPackage(new)}
+	c.sameSelector = sync.OnceValue(func() (pairs [][2]*types.Func) {
+		matchUses(old, new, c.public().exposure[old.Path()], c.newPublic().exposure[new.Path()], func(string, string) {},
+			func(from, to *types.Func) { pairs = append(pairs, [2]*types.Func{from, to}) })
+		return pairs
+	})
 	access := map[string]Access{}
 	maps.Copy(access, oldExposure[old.Path()])
 	for name, next := range c.selectedNew {

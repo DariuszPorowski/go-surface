@@ -16,15 +16,22 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
+	// The old and new methods that a selector finds in the same place.
+	sameSelector func() [][2]*types.Func
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
+	// unimportable is set for an internal package that only a dependency uses.
+	// Clients reach just what the selected API exposes of it.
+	unimportable bool
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
-	// likeUndecided makes same ignore only the replaced instances that clients
-	// may or may not be able to obtain (see replacedInstance).
-	likeUndecided bool
-	// arguments replaces type parameters in counterpart.
+	// ignored makes same ignore replaced instances of private generic types if
+	// replacedInstance returns one of these classes (see ignoresInstance).
+	ignored []Compatibility
+	// arguments replaces type parameters in counterpart, and abstract any type
+	// for which it returns another one.
 	arguments map[*types.TypeParam]types.Type
+	abstract  func(types.Type) types.Type
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.

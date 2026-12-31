@@ -449,17 +449,17 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Named)
 		if !ok {
 			_, basic := b.(*types.Basic)
-			if !basic || (!c.likeApidiff && !c.likeUndecided) || x.TypeArgs().Len() == 0 || x.Obj().Pkg() != c.old {
-				return false
-			}
-			class := c.replacedInstance(x)
-			return class == Unknown || (class == Breaking && c.likeApidiff)
+			return basic && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
+				(c.likeApidiff || (len(c.ignored) > 0 && slices.Contains(c.ignored, c.replacedInstance(x, b))))
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
 		}
 		if c.likeApidiff && x.Obj().Pkg() != c.old {
 			return true
+		}
+		if len(c.ignored) > 0 && x.Obj().Pkg() == c.old && !x.Obj().Exported() {
+			return c.ignoresInstance(x, y)
 		}
 		return c.sameList(x.TypeArgs(), y.TypeArgs())
 	case *types.Pointer:
@@ -538,7 +538,6 @@ func (c comparison) same(a, b types.Type) bool {
 
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
-	c.likeApidiff, c.likeUndecided = false, false
 	find := func(access Access) *types.Named {
 		for _, named := range access.instances {
 			if c.same(old, named) {

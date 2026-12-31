@@ -2,7 +2,7 @@ package compat
 
 import (
 	"go/types"
-	"slices"
+	"strconv"
 )
 
 // Exposure records how clients reach each package-level object, by package
@@ -74,8 +74,13 @@ type exposer struct {
 	exposure Exposure
 	// Unnamed structs and interfaces can supply promoted methods, too.
 	unnamed []types.Type
-	// Generic results can supply private instances not written out in the API.
-	producers []*types.Func
+	// Generic declarations can supply private instances not written out in the
+	// API.
+	producers []*producer
+	produced  map[types.Object]bool
+	// What canProduce has worked out about this version of the package.
+	clients clientFacts
+	expansion
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -84,14 +89,46 @@ type exposer struct {
 }
 
 func newExposer() *exposer {
-	return &exposer{exposure: Exposure{}, visited: map[types.Type]int{}}
+	return &exposer{exposure: Exposure{}, visited: map[types.Type]int{}, produced: map[types.Object]bool{}}
 }
 
 func (e *exposer) produce(object types.Object) {
-	fn, ok := object.(*types.Func)
-	if ok && fn.Signature().TypeParams().Len() != 0 && fn.Signature().Results().Len() != 0 && !slices.Contains(e.producers, fn) {
-		e.producers = append(e.producers, fn)
+	if p := newProducer(object); p != nil && !e.produced[object] {
+		e.produced[object] = true
+		e.producers = append(e.producers, p)
 	}
+}
+
+const maxExpansions = 200
+
+// expansion stops at types that generic methods lead to over and over again.
+// The List[U] that func (List[T]) Map[U any](func(T) U) List[U] returns has a
+// Map method with a type parameter of its own, and so on.
+type expansion struct {
+	params map[*types.TypeParam]bool
+	seen   map[string]bool
+}
+
+func (e *expansion) enter(method *types.Signature) {
+	for p := range method.TypeParams().TypeParams() {
+		if e.params == nil {
+			e.params, e.seen = map[*types.TypeParam]bool{}, map[string]bool{}
+		}
+		e.params[p] = true
+	}
+}
+
+// repeats reports whether another call had an instance that looks like t and
+// the same key. Methods that each replace one of many type parameters lead to
+// every combination, so there is a limit.
+func (e *expansion) repeats(t types.Type, key string) bool {
+	if e.params == nil || !mentions(t, func(t types.Type) bool { p, ok := t.(*types.TypeParam); return ok && e.params[p] }) {
+		return false
+	}
+	key += types.TypeString(t, nil)
+	repeated := e.seen[key] || len(e.seen) >= maxExpansions
+	e.seen[key] = true
+	return repeated
 }
 
 func (e *exposer) record(object types.Object, access Access) {
@@ -154,6 +191,9 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			access.instances = []*types.Named{t}
 		}
 		e.record(t.Obj(), access)
+		if e.repeats(t, strconv.Itoa(level)) {
+			return
+		}
 		e.constraints(t.TypeParams())
 		for argument := range t.TypeArgs().Types() {
 			e.visit(argument, members)
@@ -171,6 +211,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 					if members {
 						e.produce(method.Obj())
 					}
+					e.enter(method.Obj().(*types.Func).Signature())
 					e.visit(method.Obj().Type(), members)
 				}
 			}

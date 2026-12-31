@@ -531,8 +531,13 @@ func (c comparison) argumentCandidates(param *types.TypeParam, inferred []types.
 // counterpart maps an old-snapshot type to the corresponding new-snapshot
 // type. Named types of the compared package correspond by name, those of other
 // packages by import path; predeclared and universe types are shared. It also
-// replaces the type parameters in arguments, even within a constraint.
+// makes the replacements in arguments and abstract, even within a constraint.
 func (c comparison) counterpart(t types.Type) (types.Type, bool) {
+	if c.abstract != nil {
+		if replacement := c.abstract(t); replacement != nil {
+			return replacement, true
+		}
+	}
 	switch t := t.(type) {
 	case *types.Basic:
 		return t, true

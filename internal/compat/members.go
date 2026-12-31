@@ -10,19 +10,25 @@ import (
 // matches types of other packages by package and name, so Box[int] is
 // Box[string], and an instance of a generic type, such as ID[User], with the
 // basic type it is defined as. The result is Compatible if a and b don't differ
-// or apidiff reports the change.
-func (c comparison) overlooked(a, b types.Type) Compatibility {
+// or the change can't affect clients. Other changes are Compatible, too, if
+// apidiff has compared a and b and reports them.
+func (c comparison) overlooked(a, b types.Type, compared bool) Compatibility {
 	if c.same(a, b) {
 		return Compatible
 	}
 	lenient := c
 	lenient.likeApidiff = true
 	if !lenient.same(a, b) {
-		return Compatible
+		if compared {
+			return Compatible
+		}
+		return Breaking
 	}
-	c.likeUndecided = true
-	if c.same(a, b) {
-		return Unknown
+	// One instance that clients can't obtain doesn't hide another change.
+	for _, class := range []Compatibility{Compatible, Unknown} {
+		if c.ignored = append(c.ignored, class); c.same(a, b) {
+			return class
+		}
 	}
 	return Breaking
 }
@@ -74,7 +80,7 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 	}
 	a, b := defined(old), defined(current)
 	if a == nil || b == nil {
-		if class := c.overlooked(old.Type(), current.Type()); class != Compatible {
+		if class := c.overlooked(old.Type(), current.Type(), true); class != Compatible {
 			events = append(events, c.changedType(old.Name(), "", old, current, class))
 		}
 		return events
@@ -112,11 +118,7 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 				OldObject: old, NewObject: sealing, New: typeText(sealing, c.new), Reason: "added unexported method"})
 		}
 	default:
-		class := c.overlooked(a.Underlying(), b.Underlying())
-		if class == Compatible && !compared && !c.same(a.Underlying(), b.Underlying()) {
-			class = Breaking
-		}
-		if class != Compatible {
+		if class := c.overlooked(a.Underlying(), b.Underlying(), compared); class != Compatible {
 			before, after := definition(a, c.old), definition(b, c.new)
 			event := Event{RuleID: "type.changed", Compatibility: class, Symbol: old.Name(),
 				OldObject: old, NewObject: current, Old: &before, New: &after, Reason: changedReason(before, after, class)}
@@ -181,11 +183,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				removed("field.removed", field)
 				continue
 			}
-			class := c.overlooked(field.Type(), next.Type())
-			if class == Compatible && !compared && !c.same(field.Type(), next.Type()) {
-				class = Breaking
-			}
-			if class != Compatible {
+			if class := c.overlooked(field.Type(), next.Type(), compared); class != Compatible {
 				events = append(events, c.changedType(old.Name(), name, field, next, class))
 			}
 		}
@@ -225,11 +223,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				removed(rule, m)
 				continue
 			}
-			class := c.overlooked(m.Type(), current.Type())
-			if class == Compatible && !c.same(m.Type(), current.Type()) && (!compared || !c.changedWhereDeclared(m)) {
-				class = Breaking
-			}
-			if class != Compatible {
+			if class := c.overlooked(m.Type(), current.Type(), compared && c.changedWhereDeclared(m)); class != Compatible {
 				events = append(events, c.changedType(old.Name(), m.Name(), m, current, class))
 			}
 			parameters, _ := c.parameters(Event{Symbol: old.Name(), Member: m.Name(), OldObject: m, NewObject: current},

@@ -40,16 +40,18 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 			access.replacesHeld = selected[to].replacesHeld || (access.Held && previous[from].Held)
 			selected[to] = access
 		}
-	})
+	}, func(*types.Func, *types.Func) {})
 	return selected
 }
 
-// matchUses calls pair with the name of each type that a surviving declaration
-// uses and the name of the type now in its place. It compares each use, not the
-// union of reachable names: Use may change its parameter even though Readers
-// still returns the old type.
-func matchUses(old, current *types.Package, previous, next map[string]Access, pair func(from, to string)) {
+// matchUses calls named with the name of each type that a surviving declaration
+// uses and the name of the type now in its place, and method with the methods
+// that the same selector finds. It compares each use, not the union of
+// reachable names: Use may change its parameter even though Readers still
+// returns the old type.
+func matchUses(old, current *types.Package, previous, next map[string]Access, named func(from, to string), method func(from, to *types.Func)) {
 	seen := map[[2]types.Type]bool{}
+	var methods expansion
 	var match func(types.Type, types.Type)
 	matchFields := func(a, b types.Type) {
 		// A private embedding can change names or move without changing
@@ -65,13 +67,16 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, pa
 		}
 	}
 	matchMethods := func(a, b types.Type) {
-		for method := range types.NewMethodSet(a).Methods() {
-			if !method.Obj().Exported() {
+		for selection := range types.NewMethodSet(a).Methods() {
+			fn := selection.Obj().(*types.Func)
+			if !fn.Exported() {
 				continue
 			}
-			other, _, _ := types.LookupFieldOrMethod(b, true, nil, method.Obj().Name())
-			if fn, ok := other.(*types.Func); ok {
-				match(method.Obj().Type(), fn.Type())
+			other, _, _ := types.LookupFieldOrMethod(b, true, nil, fn.Name())
+			if other, ok := other.(*types.Func); ok {
+				method(fn, other)
+				methods.enter(fn.Signature())
+				match(fn.Type(), other.Type())
 			}
 		}
 	}
@@ -85,13 +90,16 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, pa
 		switch x := a.(type) {
 		case *types.Named:
 			y := b.(*types.Named)
+			if methods.repeats(x, types.TypeString(y, nil)) {
+				return
+			}
 			for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
 				match(x.TypeArgs().At(i), y.TypeArgs().At(i))
 			}
 			if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
 				return
 			}
-			pair(x.Obj().Name(), y.Obj().Name())
+			named(x.Obj().Name(), y.Obj().Name())
 			if _, ok := x.Underlying().(*types.Struct); ok {
 				matchFields(x, y)
 			} else {
