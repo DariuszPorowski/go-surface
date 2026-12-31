@@ -38,12 +38,9 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 	// Compare each surviving use, not the union of reachable names: Use may
 	// change its parameter even though Readers still returns the old type.
 	match := matchUses(old, current, func(a, b types.Type) {
-		x, ok := a.(*types.Named)
-		if !ok {
-			return
-		}
-		y := b.(*types.Named)
-		if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
+		x, okOld := a.(*types.Named)
+		y, okNew := b.(*types.Named)
+		if !okOld || !okNew || x.Obj().Pkg() != old || y.Obj().Pkg() != current {
 			return
 		}
 		if from, to := x.Obj().Name(), y.Obj().Name(); from != to {
@@ -68,38 +65,63 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 	return selected
 }
 
-// privateSources pairs the old and new types of each surviving use that can
-// supply an instance of a private generic type: the instances themselves and
-// the signatures of generic functions. Pairing uses rather than names keeps
-// track of private types that were renamed.
-func privateSources(old, current *types.Package) [][2]types.Type {
-	var sources [][2]types.Type
+// keptSources holds what can still supply an instance of a private generic
+// type: old instances that callers now get as another defined type, and the
+// old and new signatures of generic functions with results.
+type keptSources struct {
+	instances []*types.Named
+	functions [][2]*types.Signature
+}
+
+// keptUses finds the sources in uses, which are pairs of old and new types.
+// Pairing uses rather than names keeps track of renamed private types.
+func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
+	var kept keptSources
 	match := matchUses(old, current, func(a, b types.Type) {
-		switch x := a.(type) {
-		case *types.Named:
-			if x.TypeArgs().Len() == 0 || x.Obj().Pkg() != old || x.Obj().Exported() {
-				return
+		if reflect.TypeOf(a) != reflect.TypeOf(b) {
+			// Callers can index [1]id[T] and []id[T] alike, for example.
+			before, after := newExposer(), newExposer()
+			before.visit(a, true)
+			after.visit(b, true)
+			for name, access := range before.exposure[old.Path()] {
+				if len(after.exposure[current.Path()][name].instances) > 0 {
+					kept.instances = append(kept.instances, access.instances...)
+				}
 			}
-		case *types.Signature:
-			if x.TypeParams().Len() == 0 || x.Results().Len() == 0 {
-				return
-			}
-		default:
 			return
 		}
-		sources = append(sources, [2]types.Type{a, b})
+		switch x := a.(type) {
+		case *types.Named:
+			if x.TypeArgs().Len() > 0 && x.Obj().Pkg() == old && !x.Obj().Exported() {
+				kept.instances = append(kept.instances, x)
+			}
+		case *types.Signature:
+			if x.TypeParams().Len() > 0 && x.Results().Len() > 0 {
+				kept.functions = append(kept.functions, [2]*types.Signature{x, b.(*types.Signature)})
+			}
+		}
 	})
+	for _, use := range uses {
+		match(use[0], use[1])
+	}
+	return kept
+}
+
+// exportedUses pairs the types of the exported declarations in both versions.
+func exportedUses(old, current *types.Package) [][2]types.Type {
+	var uses [][2]types.Type
 	for _, name := range old.Scope().Names() {
 		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)
 		if a.Exported() && b != nil {
-			match(a.Type(), b.Type())
+			uses = append(uses, [2]types.Type{a.Type(), b.Type()})
 		}
 	}
-	return sources
+	return uses
 }
 
 // matchUses returns a function that walks the old and new types of a use. It
-// calls visit once for each pair of the same kind that callers reach alike.
+// calls visit once for each pair that callers reach alike, and goes on to
+// their components if both are of the same kind.
 func matchUses(old, current *types.Package, visit func(a, b types.Type)) func(a, b types.Type) {
 	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
@@ -130,11 +152,14 @@ func matchUses(old, current *types.Package, visit func(a, b types.Type)) func(a,
 	match = func(a, b types.Type) {
 		a, b = types.Unalias(a), types.Unalias(b)
 		pair := [2]types.Type{a, b}
-		if reflect.TypeOf(a) != reflect.TypeOf(b) || seen[pair] {
+		if seen[pair] {
 			return
 		}
 		seen[pair] = true
 		visit(a, b)
+		if reflect.TypeOf(a) != reflect.TypeOf(b) {
+			return
+		}
 		switch x := a.(type) {
 		case *types.Named:
 			y := b.(*types.Named)

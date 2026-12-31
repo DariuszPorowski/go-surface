@@ -9,13 +9,14 @@ import (
 // overlooked reports whether a and b differ only in ways that apidiff doesn't
 // notice. It matches types of other packages by package and name, so Box[int]
 // is Box[string], and an instance of a generic type, such as ID[User], with the
-// basic type it is defined as. A renamed private type is not such a difference,
-// but it must not hide one in the same signature.
+// basic type it is defined as. If callers can't notice that a type was replaced,
+// such as a renamed private one, it is not such a difference, but it must not
+// hide one in the same signature.
 func (c comparison) overlooked(a, b types.Type) bool {
 	if c.same(a, b) {
 		return false
 	}
-	c.renames = map[*types.TypeName]*types.TypeName{}
+	c.matches = new([][2]types.Type)
 	apidiff := c
 	apidiff.likeApidiff = true
 	return apidiff.same(a, b) && !c.same(a, b)

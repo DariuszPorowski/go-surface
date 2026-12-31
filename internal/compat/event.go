@@ -123,7 +123,7 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, scope c
 		})
 	}
 	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()],
-		sources: sync.OnceValue(func() [][2]types.Type { return privateSources(old, new) })}
+		kept: sync.OnceValue(func() keptSources { return keptUses(old, new, exportedUses(old, new)...) })}
 	access := map[string]Access{}
 	maps.Copy(access, oldExposure[old.Path()])
 	for name, next := range c.selectedNew {

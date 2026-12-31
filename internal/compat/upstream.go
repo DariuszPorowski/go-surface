@@ -16,16 +16,15 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
-	// Surviving uses that can supply private instances (see privateSources).
-	sources func() [][2]types.Type
+	// What can still supply private instances in the whole package.
+	kept func() keptSources
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
-	// renames, if set, lets same match private types with different names.
-	// With likeApidiff, same records those that apidiff compares; without it,
-	// same accepts only the recorded ones.
-	renames map[*types.TypeName]*types.TypeName
+	// matches, if set, holds the old types of the compared package that apidiff
+	// matches in a declaration, each with its new type (see sameMatch).
+	matches *[][2]types.Type
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.

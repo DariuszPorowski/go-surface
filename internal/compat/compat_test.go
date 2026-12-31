@@ -51,6 +51,15 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			t.Errorf("moving V hid the removal of V.M: %+v", events)
 		}
 	}
+	// A isn't selected, so its own change isn't reported. Callers can still
+	// pass F the result of A(X())[0], which stays private unless it is int.
+	old = checkAPI(t, "type a int;type id[T any] int;func X()a{return 0};func A[T any](T)[1]id[T]{panic(0)};func F(id[a]){}")
+	for result, want := range map[string]string{"[]id[T]": "breaking", "[]int": "none"} {
+		current := checkAPI(t, "type b int;type id[T any] int;func X()b{return 0};func A[T any](T)"+result+"{panic(0)};func F(int){}")
+		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != want {
+			t.Errorf("A returns %s: want %s, got %+v", result, want, events)
+		}
+	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {

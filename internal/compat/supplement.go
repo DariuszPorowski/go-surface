@@ -446,26 +446,14 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.TypeParam)
 		return ok && x.Index() == y.Index() && c.declares(x) == c.declares(y)
 	case *types.Named:
+		if c.matches != nil && x.Obj().Pkg() == c.old {
+			return c.sameMatch(x, b)
+		}
 		y, ok := b.(*types.Named)
-		if !ok {
-			_, basic := b.(*types.Basic)
-			return basic && c.likeApidiff && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
-				(x.Obj().Exported() || c.exposedInstance(x) != nil || c.canProduce(x))
+		if !ok || x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
+			return false
 		}
-		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
-			if c.renames == nil || x.Obj().Exported() || x.Obj().Pkg() != c.old || y.Obj().Pkg() != c.new {
-				return false
-			}
-			if c.likeApidiff {
-				c.renames[x.Obj()] = y.Obj()
-			} else if c.renames[x.Obj()] != y.Obj() {
-				return false
-			}
-		}
-		if c.likeApidiff && x.Obj().Pkg() != c.old {
-			return true
-		}
-		return c.sameList(x.TypeArgs(), y.TypeArgs())
+		return c.likeApidiff || c.sameList(x.TypeArgs(), y.TypeArgs())
 	case *types.Pointer:
 		y, ok := b.(*types.Pointer)
 		return ok && c.same(x.Elem(), y.Elem())
@@ -540,9 +528,68 @@ func (c comparison) same(a, b types.Type) bool {
 	}
 }
 
+// sameMatch is same for a type of the compared package while overlooked runs.
+// With likeApidiff, it matches old with b if apidiff would, and records that.
+// Without it, old must have the recorded match everywhere in the declaration,
+// also in type arguments of other packages' types, which apidiff ignores.
+// Those keep their name if there is no recorded match.
+func (c comparison) sameMatch(old *types.Named, b types.Type) bool {
+	var key, value types.Type = old, b
+	match := c.match(old)
+	current, named := b.(*types.Named)
+	if named {
+		key, value = old.Origin(), current.Origin()
+		if match == nil {
+			match = c.match(key)
+		}
+	}
+	instance := old.TypeArgs().Len() > 0
+	switch {
+	case match != nil:
+		if !types.Identical(match, value) {
+			return false
+		}
+	case c.likeApidiff:
+		if _, basic := b.(*types.Basic); !basic && (!named || current.Obj().Pkg() != c.new) {
+			return false
+		}
+		if old.Obj().Exported() && (named || !instance) {
+			// The exported name has to refer to the new type.
+			object, ok := c.new.Scope().Lookup(old.Obj().Name()).(*types.TypeName)
+			if !ok {
+				return false
+			}
+			target := types.Unalias(object.Type())
+			if t, ok := target.(*types.Named); ok {
+				target = t.Origin()
+			}
+			if !types.Identical(target, value) {
+				return false
+			}
+		}
+		*c.matches = append(*c.matches, [2]types.Type{key, value})
+	case !named || old.Obj().Name() != current.Obj().Name() || current.Obj().Pkg() != c.new:
+		return false
+	}
+	if named {
+		return c.sameList(old.TypeArgs(), current.TypeArgs())
+	}
+	// Unlike apidiff, reject the basic type if callers can still get old.
+	return c.likeApidiff || !instance || (!old.Obj().Exported() && c.exposedInstance(old) == nil && !c.canProduce(old))
+}
+
+func (c comparison) match(old types.Type) types.Type {
+	for _, match := range *c.matches {
+		if types.Identical(match[0], old) {
+			return match[1]
+		}
+	}
+	return nil
+}
+
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
-	c.likeApidiff, c.renames = false, nil
+	c.likeApidiff, c.matches = false, nil
 	find := func(access Access) *types.Named {
 		for _, named := range access.instances {
 			if c.same(old, named) {
@@ -564,24 +611,17 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 // it, as in *A[int]() or A[int]()[0]. The old API alone determines the type
 // arguments, so it doesn't matter if the new one renames a type among them.
 func (c comparison) canProduce(old *types.Named) bool {
-	for _, source := range c.sources() {
-		sig, ok := source[0].(*types.Signature)
-		if !ok {
-			if types.Identical(source[0], old) {
-				return true
-			}
-			continue
-		}
-		reachable := func(sig *types.Signature) (instances []*types.Named) {
-			matchUses(c.old, c.new, func(a, _ types.Type) {
-				if named, ok := a.(*types.Named); ok && named.Origin() == old.Origin() {
-					instances = append(instances, named)
-				}
-			})(sig.Results(), source[1].(*types.Signature).Results())
-			return instances
-		}
+	supplies := func(instances []*types.Named) bool {
+		return slices.ContainsFunc(instances, func(t *types.Named) bool { return types.Identical(t, old) })
+	}
+	kept := c.kept()
+	if supplies(kept.instances) {
+		return true
+	}
+	for _, function := range kept.functions {
+		sig, results := function[0], function[1].Results()
 		params := slices.Collect(sig.TypeParams().TypeParams())
-		for _, component := range reachable(sig) {
+		for _, component := range keptUses(c.old, c.new, [2]types.Type{sig.Results(), results}).instances {
 			inferred := map[*types.TypeParam][]types.Type{}
 			c.bind(component, old, params, inferred)
 			args := make([]types.Type, 0, len(params))
@@ -595,9 +635,7 @@ func (c comparison) canProduce(old *types.Named) bool {
 				continue
 			}
 			instance, err := types.Instantiate(nil, sig, args, true)
-			if err == nil && slices.ContainsFunc(reachable(instance.(*types.Signature)), func(t *types.Named) bool {
-				return types.Identical(t, old)
-			}) {
+			if err == nil && supplies(keptUses(c.old, c.new, [2]types.Type{instance.(*types.Signature).Results(), results}).instances) {
 				return true
 			}
 		}
