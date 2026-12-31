@@ -80,10 +80,8 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 	var kept keptSources
 	var match func(a, b types.Type)
 	match = matchUses(old, current, func(a, b types.Type) bool {
-		x, namedOld := a.(*types.Named)
-		y, namedNew := b.(*types.Named)
-		if namedOld && namedNew && x.Obj().Pkg() != old && y.Obj().Pkg() != current {
-			return true // Only their type arguments can be private instances.
+		if x, ok := a.(*types.Named); ok && x.Obj().Pkg() != old && x.TypeArgs().Len() == 0 {
+			return false // Another package can't refer to the private types.
 		}
 		// A method can replace a field of function type, and a concrete type
 		// an interface, without breaking calls such as A[int]().M().
@@ -105,6 +103,13 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 			if x.TypeArgs().Len() > 0 && x.Obj().Pkg() == old && !x.Obj().Exported() {
 				kept.instances = append(kept.instances, x)
 			}
+			// Type arguments only correspond by position in the same type. The
+			// selectors above cover what callers reach through another one.
+			before, after := x.Obj(), b.(*types.Named).Obj()
+			if before.Pkg() == nil || after.Pkg() == nil || before.Name() != after.Name() {
+				return false
+			}
+			return before.Pkg().Path() == after.Pkg().Path() || (before.Pkg() == old && after.Pkg() == current)
 		case *types.Signature:
 			if x.TypeParams().Len() > 0 && x.Results().Len() > 0 {
 				kept.functions = append(kept.functions, [2]*types.Signature{x, b.(*types.Signature)})

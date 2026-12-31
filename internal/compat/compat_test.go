@@ -54,12 +54,14 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	// A isn't selected, so its own change isn't reported. Callers can still
 	// pass F what they get from A in the same way, unless it is now an int.
 	const ids = `import "example.com/api/box";type a int;type b int;type id[T any] int;type other[T any] int;type B[T any] struct{V id[T]};type R[T any] int;func(R[T])M()id[T]{return 0};var _ box.Box[int];`
-	support := map[string]string{"box": "type Box[T any] struct{V T};func(Box[T])M()T{panic(0)}"}
+	support := map[string]string{"box": "type Box[T any] struct{V T};func(Box[T])M()T{panic(0)};type Pair[A,B any] struct{V B};type Swap[A,B any] struct{V B}"}
 	for _, tc := range []struct{ old, new, want string }{
 		{"[1]id[T]", "[]id[T]", "breaking"}, {"[1]id[T]", "[]other[T]", "breaking"}, {"[1]id[T]", "[]int", "none"},
 		{"*B[T]", "struct{V other[T]}", "breaking"}, {"*B[T]", "struct{V int}", "none"},
 		{"B[T]", "box.Box[other[T]]", "breaking"}, {"B[T]", "box.Box[int]", "none"},
 		{"R[T]", "box.Box[other[T]]", "breaking"}, {"R[T]", "box.Box[int]", "none"},
+		{"box.Pair[T,id[T]]", "box.Box[other[T]]", "breaking"}, {"box.Pair[T,id[T]]", "box.Box[int]", "none"},
+		{"box.Pair[id[T],id[T]]", "box.Swap[other[T],int]", "none"},
 		{"map[id[T]]bool", "chan other[T]", "breaking"}, {"map[id[T]]bool", "chan int", "none"},
 		{"interface{M()id[T]}", "R[T]", "breaking"}, {"R[T]", "struct{M func()other[T]}", "breaking"},
 	} {
@@ -71,7 +73,7 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	}
 	// Only a declaration outside the selection shows that a was renamed to b.
 	const uses = `import "iter";type a int;type b int;type h int;type k int;`
-	for _, declaration := range []string{"func G[T interface{M(%s)}](T){}", "type G[T interface{m(%s)}] struct{}", "type G[T interface{M(%s)}]=[]T", "var V interface{m(%s)}"} {
+	for _, declaration := range []string{"func G[T interface{M(%s)}](T){}", "type G[T interface{m(%s)}] struct{}", "type G[T interface{M(%s)}]=[]T", "var V interface{m(%s)}", "type raw=interface{m(%s)};type N raw;var V raw"} {
 		old := checkAPI(t, uses+"func F(h,iter.Seq[a]){};"+fmt.Sprintf(declaration, "a"))
 		for argument, want := range map[string]string{"b": "none", "a": "breaking"} {
 			current := checkAPI(t, uses+"func F(k,iter.Seq[b]){};"+fmt.Sprintf(declaration, argument))

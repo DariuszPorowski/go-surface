@@ -605,10 +605,10 @@ func (c comparison) pairing(old *types.Named, b types.Type) (pair [2]types.Type,
 func (c comparison) matchedTypes() [][2]types.Type {
 	var matches [][2]types.Type
 	var match func(a, b types.Type)
-	methods := func(a, b types.Type) {
+	methods := func(a, b types.Type, unexported bool) {
 		for before := range a.Underlying().(*types.Interface).Methods() {
 			for after := range b.Underlying().(*types.Interface).Methods() {
-				if c.sameName(before, after) {
+				if c.sameName(before, after) && (unexported || before.Exported()) {
 					match(before.Type(), after.Type())
 				}
 			}
@@ -624,11 +624,10 @@ func (c comparison) matchedTypes() [][2]types.Type {
 			if okOld && okNew {
 				match(a, b)
 			} else {
-				methods(a, b)
+				methods(a, b, true)
 			}
 		}
 	}
-	defined := map[types.Type]bool{}
 	match = matchUses(c.old, c.new, func(a, b types.Type) bool {
 		switch x := a.(type) {
 		case *types.Named:
@@ -643,18 +642,24 @@ func (c comparison) matchedTypes() [][2]types.Type {
 				return types.Identical(known, pair[1])
 			}
 			matches = append(matches, pair)
-			defined[x.Underlying()] = true
 			constraints(x.TypeParams(), typeParameters(b))
+			if y, ok := b.(*types.Named); ok && types.IsInterface(x) && types.IsInterface(y) {
+				// Only in unnamed interfaces does it compare unexported methods.
+				for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
+					match(x.TypeArgs().At(i), y.TypeArgs().At(i))
+				}
+				methods(x, y, false)
+				return false
+			}
 		case *types.Signature:
 			if y, ok := b.(*types.Signature); ok {
 				constraints(x.TypeParams(), y.TypeParams())
 			}
 		case *types.Interface:
-			// Only in unnamed interfaces does it compare unexported methods.
-			if _, ok := b.(*types.Interface); ok && !defined[x] {
-				methods(x, b)
-				return false
+			if _, ok := b.(*types.Interface); ok {
+				methods(x, b, true)
 			}
+			return false
 		case *types.Struct:
 			// Selectors would lead into embedded types of other packages.
 			if y, ok := b.(*types.Struct); ok {
