@@ -552,21 +552,23 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 }
 
 // canProduce checks whether a call such as A[int]() can still supply the
-// private instance that another declaration replaced with a basic type.
+// private instance that another declaration replaced with a basic type. The
+// result can be that instance or lead to it, as in *A[int]() or A[int]()[0].
 func (c comparison) canProduce(old *types.Named) bool {
 	target, ok := c.counterpart(old)
 	if !ok {
 		return false
 	}
+	reachable := func(sig *types.Signature) []*types.Named {
+		e := newExposer()
+		e.visit(sig.Results(), true)
+		return e.exposure[c.new.Path()][old.Obj().Name()].instances
+	}
 	for _, sig := range c.newPublic().producers {
-		for i := range sig.Results().Len() {
-			result, ok := types.Unalias(sig.Results().At(i).Type()).(*types.Named)
-			if !ok || result.Obj().Pkg() != c.new || result.Obj().Name() != old.Obj().Name() {
-				continue
-			}
-			params := slices.Collect(sig.TypeParams().TypeParams())
+		params := slices.Collect(sig.TypeParams().TypeParams())
+		for _, component := range reachable(sig) {
 			inferred := map[*types.TypeParam][]types.Type{}
-			c.bind(result, target, params, inferred)
+			c.bind(component, target, params, inferred)
 			args := make([]types.Type, 0, len(params))
 			for _, p := range params {
 				if len(inferred[p]) != 1 {
@@ -578,7 +580,9 @@ func (c comparison) canProduce(old *types.Named) bool {
 				continue
 			}
 			instance, err := types.Instantiate(nil, sig, args, true)
-			if err == nil && types.Identical(instance.(*types.Signature).Results().At(i).Type(), target) {
+			if err == nil && slices.ContainsFunc(reachable(instance.(*types.Signature)), func(t *types.Named) bool {
+				return types.Identical(t, target)
+			}) {
 				return true
 			}
 		}
