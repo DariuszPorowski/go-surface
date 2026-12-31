@@ -122,6 +122,139 @@ func classification(events []Event) string {
 	return class
 }
 
+func TestPrivateProducerArguments(t *testing.T) {
+	const (
+		box    = "type Box[T any] struct{V id[T]};"
+		hidden = box + "type hidden int;"
+		wrap   = hidden + "type wrap[T any] int;func X()wrap[hidden]{return 0};"
+		call   = "func f(){api.F(1)}"
+		infer  = "func box[T any](T)(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}"
+	)
+	for _, tc := range []struct {
+		name, api, arg, client, want string
+	}{
+		{"exported pattern", wrap + "type Public[T any]=wrap[T];", "hidden",
+			"func box[T any](api.Public[T])(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}", "breaking"},
+		{"unused alias argument", wrap + "type Public[T,U any]=wrap[T];", "hidden",
+			"func box[T any](api.Public[T,int])(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}", "breaking"},
+		{"private alias", hidden + "type other[T any] int;type wrap[T any]=other[T];func G(wrap[hidden]){};", "hidden", call, "none"},
+		{"different instance", box + "type hidden[T any] int;func X()hidden[string]{return 0};", "hidden[int]", call, "none"},
+		{"exact instance", box + "type hidden[T any] int;func X()hidden[int]{return 0};", "hidden[int]", infer, "breaking"},
+		{"private field", box, "struct{x int}", call, "none"},
+		{"private method", box, "interface{m()}", call, "none"},
+		{"alias of whole argument", hidden + "type Public=struct{v hidden};", "Public",
+			"func f(){api.F(api.Box[api.Public]{}.V)}", "breaking"},
+		{"alias inside argument", hidden + "type Public=struct{v hidden};", "[]Public",
+			"func f(){api.F(api.Box[[]api.Public]{}.V)}", "breaking"},
+		{"inferred whole argument", box + "func X()struct{x int}{panic(0)};", "struct{x int}", infer, "breaking"},
+		{"restricted alias", wrap + "type Public[T ~string]=wrap[T];", "hidden", call, "none"},
+		{"nested exported pattern", hidden + "type wrap[T any] int;type Public[T any]=wrap[[]T];func X()wrap[[]hidden]{return 0};", "hidden",
+			"func box[T any](api.Public[T])(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}", "breaking"},
+		{"struct pattern", hidden + "type Public[T any]=struct{x T};func X()struct{x hidden}{panic(0)};", "hidden",
+			"func box[T any](api.Public[T])(b api.Box[T]){return};func f(){api.F(box(api.X()).V)}", "breaking"},
+		{"alias discards argument", hidden + "type Public[T any]=int;func X()Public[hidden]{return 0};", "hidden", call, "none"},
+		{"source constraint", box + "type hidden[T any] int;func X[T ~string]()hidden[T]{return 0};", "hidden[int]", call, "none"},
+		{"generic source", box + "type hidden[T any] int;func X[T ~int]()hidden[T]{return 0};", "hidden[int]",
+			"func box[T any](T)(b api.Box[T]){return};func f(){api.F(box(api.X[int]()).V)}", "breaking"},
+		{"private receiver method", "type h[T any] struct{V id[T]};type outer[T any] struct{h[T]};func(outer[T])V()int{return 1};func A[T any]()outer[T]{panic(0)};",
+			"int", "func f(){api.F(1);_=api.A[int]().V()}", "none"},
+		{"recursive interface", box + "type I interface{M()I};", "interface{I}",
+			"func f(){api.F(api.Box[interface{api.I}]{}.V)}", "breaking"},
+		{"unrelated open argument", "type Box[T ~string,U any] struct{V id[T]};", "int", call, "none"},
+		{"private with open argument", "type hidden int;type Box[T,U any] struct{V id[T]};", "hidden", call, "none"},
+		{"selection cannot infer argument", hidden + "func A[T any]()Box[T]{panic(0)};", "hidden", call, "none"},
+		{"nested inference needs a source", hidden + "type priv[T any] int;func X[T any]()priv[T]{return 0};", "priv[hidden]", call, "none"},
+		{"context infers argument", hidden + "func A[T any]()id[T]{return 0};", "hidden",
+			"func apply[R any](mk func()R,use func(R)){use(mk())};func f(){apply(api.A,api.F)}", "breaking"},
+		{"dependent argument", "type Box[T any,U ~[]T] struct{V id[T]};", "int",
+			"func f(){api.F(api.Box[int,[]int]{}.V)}", "breaking"},
+		{"empty constraint", "type Box[T any,U interface{~int;~string}] struct{V id[T]};", "int", call, "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "type id[T any] int;"
+			old := checkAPI(t, id+tc.api+"func F(id["+tc.arg+"]){}")
+			current := checkAPI(t, id+tc.api+"func F(int){}")
+			if err := checkConsumer(old, tc.client); err != nil {
+				t.Fatal(err)
+			}
+			if err := checkConsumer(current, tc.client); (err != nil) != (tc.want == "breaking") {
+				t.Fatalf("client after change: %v", err)
+			}
+			if events := Changes(old, current, Modules{}); classification(events) != tc.want ||
+				(tc.want != "none" && (len(events) != 1 || events[0].Symbol != "F" || events[0].RuleID != "type.changed")) {
+				t.Errorf("want %s, got %+v", tc.want, events)
+			}
+		})
+	}
+}
+
+// Compare F alone: changes to other declarations must not mask a missed
+// break or count as evidence that F itself broke a caller.
+func TestSurvivingProducer(t *testing.T) {
+	const (
+		id      = "type id[T any] int;"
+		box     = id + "type hidden int;type Box[T any] struct{V id[T]};"
+		embed   = id + "type hidden[T any] struct{V id[T]};func A[T any]()"
+		partial = id + "func A[T,U any](U)id[T]{return 0};"
+		fixed   = id + "func A[T any](int)id[T]{return 0};"
+	)
+	onlyF := func(pkg *types.Package) Exposure {
+		return Expose([]*types.Package{pkg}, func(o types.Object) bool { return o.Name() == "F" })
+	}
+	for _, tc := range []struct {
+		name, before, after, arg, client, want string
+	}{
+		{"shorter list", partial, fixed, "int", "func f(){api.F(api.A[int](1))}", "breaking"},
+		{"longer list", fixed, partial, "int", "func f(){api.F(api.A[int](1))}", "breaking"},
+		{"single type suffix", id + "func A[T any,U int]()id[T]{return 0};", id + "func A[T any]()id[T]{return 0};",
+			"int", "func f(){api.F(api.A[int]())}", "breaking"},
+		{"generic to ordinary", id + "func A[T any](T)id[T]{return 0};", id + "func A(int)id[int]{return 0};",
+			"int", "func f(){api.F(api.A(1))}", "breaking"},
+		{"cannot infer suffix", id + "func A[T,U any]()id[T]{return 0};", id + "func A[T any]()id[T]{return 0};", "int", "", "none"},
+		{"conflicting suffix", id + "func A[T,U any](U)id[U]{return 0};", id + "func A[T any](string)id[T]{return 0};", "int", "", "none"},
+		{"named suffix", id + "type N int;func A[T any,U N](U)id[T]{return 0};", id + "type N int;func A[T any](N)id[T]{return 0};",
+			"int", "func f(){api.F(api.A[int](api.N(1)))}", "breaking"},
+		{"dropped import", `import "time";` + box, box, "time.Time",
+			`import "time";func f(){api.F(api.Box[time.Time]{}.V)}`, "breaking"},
+		{"changed source", box + "func X()hidden{return 0};", box + "func X()int{return 0};", "hidden", "", "none"},
+		{"replaced source", box + "func X()hidden{return 0};", box + "func Y()hidden{return 0};", "hidden", "", "none"},
+		{"new source only", box, box + "func X()hidden{return 0};", "hidden", "func f(){api.F(1)}", "none"},
+		{"wrapped result", id + "func A[T any]()id[T]{return 0};", id + "func A[T any]()*id[T]{return nil};", "int",
+			"func h[T any,R interface{~int|~*T}](func(T),func()R){};func f(){h(api.F,api.A[int])}", "breaking"},
+		{"slice result", id + "func A[T any]()id[T]{return 0};", id + "func A[T any]()[]id[T]{return nil};", "int",
+			"func h[T any,R interface{~int|~[]T}](func(T),func()R){};func f(){h(api.F,api.A[int])}", "breaking"},
+		{"added concrete source", id, id + "func A()id[int]{return 0};", "int", "func f(){api.F(1)}", "none"},
+		{"concrete shadow", embed + "[1]struct{hidden[int];V int}{panic(0)};", embed + "[]struct{hidden[int];V int}{panic(0)};", "int",
+			"func f(){api.F(1);var _ int=api.A[int]()[0].V}", "none"},
+		{"shadowed field", embed + "[1]struct{hidden[T];V int}{panic(0)};", embed + "[]struct{hidden[T];V int}{panic(0)};", "int",
+			"func f(){api.F(1);var _ int=api.A[int]()[0].V}", "none"},
+		{"moved field", embed + "[1]struct{V id[T]}{panic(0)};", embed + "[]struct{W id[T]}{panic(0)};", "int", "", "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sig := "func F(id[" + tc.arg + "]){}"
+			old, current := checkAPI(t, tc.before+sig), checkAPI(t, tc.after+"func F(int){}")
+			if tc.client != "" {
+				if err := checkConsumer(old, tc.client); err != nil {
+					t.Fatal(err)
+				}
+				if tc.want == "breaking" && tc.arg == "int" {
+					if err := checkConsumer(checkAPI(t, tc.after+sig), tc.client); err != nil {
+						t.Fatalf("producer change alone breaks the client: %v", err)
+					}
+				}
+				if err := checkConsumer(current, tc.client); (err != nil) != (tc.want == "breaking") {
+					t.Fatalf("client after change: %v", err)
+				}
+			}
+			events := ChangesSelected(old, current, onlyF(old), onlyF(current), Modules{})
+			if classification(events) != tc.want || (tc.want == "breaking" &&
+				(len(events) != 1 || events[0].Symbol != "F" || events[0].RuleID != "type.changed")) {
+				t.Errorf("want %s, got %+v", tc.want, events)
+			}
+		})
+	}
+}
+
 func TestCompilerBackedConformance(t *testing.T) {
 	families := map[string]bool{}
 	for _, fixture := range testutil.Cases(t) {

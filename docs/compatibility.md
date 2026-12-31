@@ -128,6 +128,18 @@ These cases share the rule ID `type.parameter.constraint.widened`. An
 Widening an exported constraint interface is breaking. Generic code may
 rely on operations that some of the newly allowed types don't support.
 
+Callers can use a private generic type without naming it. For example, if
+`Box[T]` has a field `V id[T]`, changing `F(id[int])` to `F(int)` breaks
+`F(Box[int]{}.V)`. go-surface checks whether the same use still gives callers
+the private type. A new `Box` or a field hidden by another selector doesn't
+count. Callers can also use an exported alias or infer a type argument from
+another declaration.
+
+If the field doesn't determine all the type arguments, go-surface tries a
+limited set of candidates against both versions' constraints. If the search
+can't establish whether callers can supply the remaining arguments, the
+`type.changed` finding is `unknown` and the check exits with code 2.
+
 When declarations alone don't show whether a generic type still implements
 an interface, go-surface tries a limited set of type arguments. If a case
 that used to work now fails, it reports `interface.implementation.lost`.

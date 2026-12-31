@@ -14,8 +14,8 @@ const (
 )
 
 // relationSide is one declaration of a type/interface implementation
-// relationship: a generic or non-generic named type or alias, with the type
-// parameters it is instantiated over.
+// relationship, or a producer (including a function signature), with the
+// type parameters it is instantiated over.
 type relationSide struct {
 	object types.Object
 	origin types.Type
@@ -290,15 +290,14 @@ func (c comparison) relevantSignatures(oldBase, newBase types.Type, oldIface, ne
 
 // mentionsTypeParam reports whether t refers to any type parameter.
 func mentionsTypeParam(t types.Type) bool {
-	return mentions(t, func(t types.Type) bool { _, ok := t.(*types.TypeParam); return ok })
+	return mentions(t, func(*types.TypeParam) bool { return true })
 }
 
-// mentions reports whether match accepts t or a type that t is written with.
-func mentions(t types.Type, match func(types.Type) bool) bool {
-	if match(t) {
-		return true
-	}
+// mentions reports whether t refers to a type parameter that match accepts.
+func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
 	switch t := t.(type) {
+	case *types.TypeParam:
+		return match(t)
 	case *types.Alias:
 		return mentions(types.Unalias(t), match)
 	case *types.Named:
@@ -386,15 +385,21 @@ func (c comparison) combinations(params []*types.TypeParam, inferred map[*types.
 	candidates := make([][][2]types.Type, len(params))
 	for i, param := range params {
 		candidates[i] = c.argumentCandidates(param, inferred[param])
+	}
+	return combinations(candidates)
+}
+
+func combinations(candidates [][][2]types.Type) func(yield func([]types.Type, []types.Type) bool) {
+	for i := range candidates {
 		if len(candidates[i]) == 0 {
 			return func(func([]types.Type, []types.Type) bool) {}
 		}
 	}
 	return func(yield func([]types.Type, []types.Type) bool) {
-		index := make([]int, len(params))
+		index := make([]int, len(candidates))
 		for range maxWitnessCombinations {
-			oldArgs, newArgs := make([]types.Type, len(params)), make([]types.Type, len(params))
-			for i := range params {
+			oldArgs, newArgs := make([]types.Type, len(candidates)), make([]types.Type, len(candidates))
+			for i := range candidates {
 				oldArgs[i], newArgs[i] = candidates[i][index[i]][0], candidates[i][index[i]][1]
 			}
 			if !yield(oldArgs, newArgs) {
@@ -535,6 +540,9 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 	switch t := t.(type) {
 	case *types.Basic:
 		return t, true
+	case *types.TypeParam:
+		arg, ok := c.arguments[t]
+		return arg, ok
 	case *types.Alias:
 		return c.counterpart(types.Unalias(t))
 	case *types.Named:
@@ -542,13 +550,17 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		if object.Pkg() == nil {
 			return t, true
 		}
-		pkg := c.newPackage(object.Pkg())
-		if pkg == nil {
-			return nil, false
-		}
-		mapped, ok := pkg.Scope().Lookup(object.Name()).(*types.TypeName)
-		if !ok {
-			return nil, false
+		mapped := object
+		if c.arguments == nil {
+			pkg := c.newPackage(object.Pkg())
+			if pkg == nil {
+				return nil, false
+			}
+			var ok bool
+			mapped, ok = pkg.Scope().Lookup(object.Name()).(*types.TypeName)
+			if !ok {
+				return nil, false
+			}
 		}
 		if t.TypeArgs().Len() == 0 {
 			if named, ok := mapped.Type().(*types.Named); ok && named.TypeParams().Len() == 0 {
@@ -686,5 +698,11 @@ func (c comparison) newPackage(old *types.Package) *types.Package {
 		}
 		return nil
 	}
-	return find(c.new)
+	pkg := find(c.new)
+	if pkg == nil && c.clientTypes {
+		// An external type argument can outlive the API's last import of
+		// its package. The caller still imports it independently.
+		return old
+	}
+	return pkg
 }

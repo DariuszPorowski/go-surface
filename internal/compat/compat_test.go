@@ -238,6 +238,16 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type id[T any] int;func A[T any]()(int,id[T]){return 0,0};func F(int){}",
 			want: []string{"breaking type.changed A: changed from func[T any]() (id[T], int) to func[T any]() (int, id[T])"},
 		},
+		"new field is not the old generic field": {
+			old:  "type id[T any] int;type Box[T any] struct{V id[T]};func F(id[int]){}",
+			new:  "type id[T any] int;type Box[T any] struct{V int;W id[T]};func F(int){}",
+			want: []string{"compatible field.added Box.W: added"},
+		},
+		"unavailable instance does not hide another break": {
+			old:  "type id[T any] int;func A[T ~int]()id[T]{return 0};func F(id[string],id[int]){}",
+			new:  "type id[T any] int;func A[T ~int]()id[T]{return 0};func F(int,int){}",
+			want: []string{"breaking type.changed F: changed from func(id[string], id[int]) to func(int, int)"},
+		},
 		"alias of another type": {
 			old:  "type A int;type B int;type T=A;func F(T){}",
 			new:  "type A int;type B int;type T=B;func F(T){}",
@@ -261,6 +271,12 @@ func TestFindingSubjects(t *testing.T) {
 func TestGenericMethods(t *testing.T) {
 	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
 		t.Skip("methods can have type parameters since Go 1.27")
+	}
+	const recursive = "type id[T any] int;type R[A any] struct{};func(R[A])Next[T any]()R[T]{panic(0)};func(R[A])Get[T any]()id[T]{return 0};"
+	before := checkVersion(t, "go1.27", recursive+"func F(id[int]){}", nil)
+	after := checkVersion(t, "go1.27", recursive+"func F(int){}", nil)
+	if events := Changes(before, after, Modules{}); len(events) != 1 || events[0].Symbol != "F" || events[0].Compatibility != Breaking {
+		t.Errorf("generic method on recursive receiver: %+v", events)
 	}
 	const narrow, wide = "type T struct{};func(T)M[P int|string](P){}", "type T struct{};func(T)M[P int|string|bool](P){}"
 	for _, tc := range []struct{ old, new, want string }{

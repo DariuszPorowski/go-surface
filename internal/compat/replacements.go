@@ -4,7 +4,6 @@ import (
 	"go/types"
 	"maps"
 	"reflect"
-	"slices"
 )
 
 // pairedExposure tracks types that replace a value in an existing API use.
@@ -38,10 +37,17 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 
 	// Compare each surviving use, not the union of reachable names: Use may
 	// change its parameter even though Readers still returns the old type.
-	match := matchUses(old, current, func(a, b types.Type) bool {
+	var match func(types.Type, types.Type)
+	match = matchUses(old, current, func(a, b types.Type) bool {
 		x, okOld := a.(*types.Named)
 		y, okNew := b.(*types.Named)
-		if !okOld || !okNew || x.Obj().Pkg() != old || y.Obj().Pkg() != current {
+		if !okOld || !okNew {
+			return true
+		}
+		for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
+			match(x.TypeArgs().At(i), y.TypeArgs().At(i))
+		}
+		if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
 			return true
 		}
 		if from, to := x.Obj().Name(), y.Obj().Name(); from != to {
@@ -67,39 +73,10 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 	return selected
 }
 
-// producers pairs the generic functions, methods and exported generic types
-// that both versions have. They can supply private instances that aren't
-// written out in the API.
-func producers(old, current *types.Package) [][2]relationSide {
-	var pairs [][2]relationSide
-	match := matchUses(old, current, func(a, b types.Type) bool {
-		x, okOld := a.(*types.Signature)
-		y, okNew := b.(*types.Signature)
-		if okOld && okNew && x.TypeParams().Len() > 0 && x.TypeParams().Len() == y.TypeParams().Len() {
-			pairs = append(pairs, [2]relationSide{
-				{origin: x, params: slices.Collect(x.TypeParams().TypeParams())},
-				{origin: y, params: slices.Collect(y.TypeParams().TypeParams())},
-			})
-		}
-		return true
-	})
-	for _, name := range old.Scope().Names() {
-		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)
-		if !a.Exported() || b == nil {
-			continue
-		}
-		x, y := declarationParameters(a.Type()), declarationParameters(b.Type())
-		if len(x) > 0 && len(x) == len(y) {
-			pairs = append(pairs, [2]relationSide{{a, a.Type(), x}, {b, b.Type(), y}})
-		}
-		match(a.Type(), b.Type())
-	}
-	return pairs
-}
-
 // matchUses returns a function that walks the old and new types of a use. It
 // calls visit once for each pair that callers reach alike. If visit returns
-// true and both are of the same kind, it goes on to their components.
+// true and both are of the same kind, it goes on to their components. The
+// visitor decides which type arguments, if any, to follow.
 func matchUses(old, current *types.Package, visit func(a, b types.Type) bool) func(a, b types.Type) {
 	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
@@ -123,7 +100,7 @@ func matchUses(old, current *types.Package, visit func(a, b types.Type) bool) fu
 			}
 			other, _, _ := types.LookupFieldOrMethod(b, true, nil, method.Obj().Name())
 			if fn, ok := other.(*types.Func); ok {
-				match(method.Obj().Type(), fn.Type())
+				match(methodSignature(method.Obj().(*types.Func)), methodSignature(fn))
 			}
 		}
 	}
@@ -140,9 +117,6 @@ func matchUses(old, current *types.Package, visit func(a, b types.Type) bool) fu
 		switch x := a.(type) {
 		case *types.Named:
 			y := b.(*types.Named)
-			for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
-				match(x.TypeArgs().At(i), y.TypeArgs().At(i))
-			}
 			if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
 				return
 			}

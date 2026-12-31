@@ -16,12 +16,16 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
-	// Generic declarations that can supply private instances on both sides.
-	producers func() [][2]relationSide
+	// Corresponding uses through which clients can obtain a private type.
+	producers func() []producer
+	// clientTypes permits client imports that the API no longer needs.
+	clientTypes bool
+	// Substitutions within one snapshot, when matching a generic use.
+	arguments map[*types.TypeParam]types.Type
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
-	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
-	likeApidiff bool
+	// While matching like apidiff, collect the strongest overlooked change.
+	missed *Compatibility
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.

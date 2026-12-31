@@ -75,9 +75,6 @@ type exposer struct {
 	visited map[types.Type]int
 	// If only is set, types of other packages are not visited.
 	only *types.Package
-	// If inferable is set, the type arguments of private types are not visited.
-	// Clients can't write the types, so they can't infer the arguments either.
-	inferable bool
 }
 
 func newExposer() *exposer {
@@ -145,10 +142,8 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		}
 		e.record(t.Obj(), access)
 		e.constraints(t.TypeParams())
-		if !e.inferable || t.Obj().Exported() {
-			for argument := range t.TypeArgs().Types() {
-				e.visit(argument, members)
-			}
+		for argument := range t.TypeArgs().Types() {
+			e.visit(argument, members)
 		}
 		// Clients hold a defined struct or interface under its own name.
 		switch underlying := t.Underlying().(type) {
@@ -160,7 +155,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
 				if method.Obj().Exported() {
-					e.visit(method.Obj().Type(), members)
+					e.visit(methodSignature(method.Obj().(*types.Func)), members)
 				}
 			}
 		}
@@ -227,6 +222,20 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			e.visit(term.Type(), members)
 		}
 	}
+}
+
+// Walking R[A].Next[T]() R[T] produces a fresh T on each visit, defeating
+// pointer-based cycle detection. For open receivers look up the method
+// on the declaration's R[A]. Unlike the origin signature, this one has
+// the receiver parameters substituted, as types.Instantiate requires.
+func methodSignature(method *types.Func) *types.Signature {
+	sig := method.Signature()
+	if sig.TypeParams().Len() > 0 && sig.Recv() != nil && mentionsTypeParam(sig.Recv().Type()) {
+		recv := method.Origin().Signature().Recv().Type()
+		fn, _, _ := types.LookupFieldOrMethod(recv, true, method.Pkg(), method.Name())
+		return fn.(*types.Func).Signature()
+	}
+	return sig
 }
 
 // Names returns the names exposed in pkg; a nil pkg exposes nothing.
