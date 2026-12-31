@@ -37,11 +37,11 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 
 	// Compare each surviving use, not the union of reachable names: Use may
 	// change its parameter even though Readers still returns the old type.
-	match := matchUses(old, current, func(a, b types.Type) {
+	match := matchUses(old, current, func(a, b types.Type) bool {
 		x, okOld := a.(*types.Named)
 		y, okNew := b.(*types.Named)
 		if !okOld || !okNew || x.Obj().Pkg() != old || y.Obj().Pkg() != current {
-			return
+			return true
 		}
 		if from, to := x.Obj().Name(), y.Obj().Name(); from != to {
 			if access, ok := next[to]; ok {
@@ -49,6 +49,7 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 				selected[to] = access
 			}
 		}
+		return true
 	})
 	for name, prior := range previous {
 		// Follow inaccessible embeddings through the enclosing selectors,
@@ -77,7 +78,7 @@ type keptSources struct {
 // Pairing uses rather than names keeps track of renamed private types.
 func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 	var kept keptSources
-	match := matchUses(old, current, func(a, b types.Type) {
+	match := matchUses(old, current, func(a, b types.Type) bool {
 		if reflect.TypeOf(a) != reflect.TypeOf(b) {
 			// Callers can index [1]id[T] and []id[T] alike, for example.
 			before, after := newExposer(), newExposer()
@@ -88,7 +89,7 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 					kept.instances = append(kept.instances, access.instances...)
 				}
 			}
-			return
+			return false
 		}
 		switch x := a.(type) {
 		case *types.Named:
@@ -100,6 +101,7 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 				kept.functions = append(kept.functions, [2]*types.Signature{x, b.(*types.Signature)})
 			}
 		}
+		return true
 	})
 	for _, use := range uses {
 		match(use[0], use[1])
@@ -120,9 +122,9 @@ func exportedUses(old, current *types.Package) [][2]types.Type {
 }
 
 // matchUses returns a function that walks the old and new types of a use. It
-// calls visit once for each pair that callers reach alike, and goes on to
-// their components if both are of the same kind.
-func matchUses(old, current *types.Package, visit func(a, b types.Type)) func(a, b types.Type) {
+// calls visit once for each pair that callers reach alike. If visit returns
+// true and both are of the same kind, it goes on to their components.
+func matchUses(old, current *types.Package, visit func(a, b types.Type) bool) func(a, b types.Type) {
 	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
 	matchFields := func(a, b types.Type) {
@@ -156,8 +158,7 @@ func matchUses(old, current *types.Package, visit func(a, b types.Type)) func(a,
 			return
 		}
 		seen[pair] = true
-		visit(a, b)
-		if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		if !visit(a, b) || reflect.TypeOf(a) != reflect.TypeOf(b) {
 			return
 		}
 		switch x := a.(type) {

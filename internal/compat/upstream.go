@@ -25,6 +25,8 @@ type comparison struct {
 	// matches, if set, holds the old types of the compared package that apidiff
 	// matches in a declaration, each with its new type (see sameMatch).
 	matches *[][2]types.Type
+	// matched returns the ones it matches in the whole exported API.
+	matched func() [][2]types.Type
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.

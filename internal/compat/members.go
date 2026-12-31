@@ -19,7 +19,16 @@ func (c comparison) overlooked(a, b types.Type) bool {
 	c.matches = new([][2]types.Type)
 	apidiff := c
 	apidiff.likeApidiff = true
-	return apidiff.same(a, b) && !c.same(a, b)
+	if !apidiff.same(a, b) {
+		return false
+	}
+	replaced := slices.ContainsFunc(*c.matches, func(match [2]types.Type) bool {
+		before, _ := match[0].(*types.Named)
+		after, ok := match[1].(*types.Named)
+		return !ok || before.Obj().Name() != after.Obj().Name()
+	})
+	// If apidiff replaced nothing here, comparing the names was enough.
+	return !replaced || !c.same(a, b)
 }
 
 // missedChanges reports what apidiff misses in the declaration old, or reports

@@ -530,56 +530,114 @@ func (c comparison) same(a, b types.Type) bool {
 
 // sameMatch is same for a type of the compared package while overlooked runs.
 // With likeApidiff, it matches old with b if apidiff would, and records that.
-// Without it, old must have the recorded match everywhere in the declaration,
-// also in type arguments of other packages' types, which apidiff ignores.
-// Those keep their name if there is no recorded match.
+// Without it, old must have the same match everywhere in the declaration, also
+// in type arguments of other packages' types, which apidiff ignores. If the
+// declaration has no match for old, the rest of the API decides, then its name.
 func (c comparison) sameMatch(old *types.Named, b types.Type) bool {
-	var key, value types.Type = old, b
-	match := c.match(old)
-	current, named := b.(*types.Named)
-	if named {
-		key, value = old.Origin(), current.Origin()
-		if match == nil {
-			match = c.match(key)
-		}
+	pair, ok := c.pairing(old, b)
+	if !ok {
+		return false
 	}
-	instance := old.TypeArgs().Len() > 0
+	find := func(matches [][2]types.Type) types.Type {
+		if match := findMatch(matches, old); match != nil {
+			return match
+		}
+		return findMatch(matches, pair[0])
+	}
+	match := find(*c.matches)
+	if match == nil && !c.likeApidiff {
+		match = find(c.matched())
+	}
+	current, named := b.(*types.Named)
 	switch {
 	case match != nil:
-		if !types.Identical(match, value) {
+		if !types.Identical(match, pair[1]) {
 			return false
 		}
 	case c.likeApidiff:
-		if _, basic := b.(*types.Basic); !basic && (!named || current.Obj().Pkg() != c.new) {
-			return false
-		}
-		if old.Obj().Exported() && (named || !instance) {
-			// The exported name has to refer to the new type.
-			object, ok := c.new.Scope().Lookup(old.Obj().Name()).(*types.TypeName)
-			if !ok {
-				return false
-			}
-			target := types.Unalias(object.Type())
-			if t, ok := target.(*types.Named); ok {
-				target = t.Origin()
-			}
-			if !types.Identical(target, value) {
-				return false
-			}
-		}
-		*c.matches = append(*c.matches, [2]types.Type{key, value})
-	case !named || old.Obj().Name() != current.Obj().Name() || current.Obj().Pkg() != c.new:
+		*c.matches = append(*c.matches, pair)
+	case !named || old.Obj().Name() != current.Obj().Name():
 		return false
 	}
 	if named {
 		return c.sameList(old.TypeArgs(), current.TypeArgs())
 	}
 	// Unlike apidiff, reject the basic type if callers can still get old.
-	return c.likeApidiff || !instance || (!old.Obj().Exported() && c.exposedInstance(old) == nil && !c.canProduce(old))
+	return c.likeApidiff || old.TypeArgs().Len() == 0 ||
+		(!old.Obj().Exported() && c.exposedInstance(old) == nil && !c.canProduce(old))
 }
 
-func (c comparison) match(old types.Type) types.Type {
-	for _, match := range *c.matches {
+// pairing returns the types that apidiff records if it matches old, a type of
+// the compared package, with b. Instances match by their generic types.
+func (c comparison) pairing(old *types.Named, b types.Type) (pair [2]types.Type, ok bool) {
+	pair = [2]types.Type{old, b}
+	switch b := b.(type) {
+	case *types.Named:
+		if b.Obj().Pkg() != c.new {
+			return pair, false
+		}
+		pair = [2]types.Type{old.Origin(), b.Origin()}
+	case *types.Basic:
+		if old.TypeArgs().Len() > 0 {
+			return pair, true
+		}
+	default:
+		return pair, false
+	}
+	if !old.Obj().Exported() {
+		return pair, true
+	}
+	// An exported name has to refer to the new type.
+	object, ok := c.new.Scope().Lookup(old.Obj().Name()).(*types.TypeName)
+	if !ok {
+		return pair, false
+	}
+	target := types.Unalias(object.Type())
+	if named, ok := target.(*types.Named); ok {
+		target = named.Origin()
+	}
+	return pair, types.Identical(target, pair[1])
+}
+
+// matchedTypes returns the matches that apidiff finds in the exported API. It
+// compares the definitions of these types and reports uses that contradict
+// their match.
+func (c comparison) matchedTypes() [][2]types.Type {
+	var matches [][2]types.Type
+	var match func(a, b types.Type)
+	match = matchUses(c.old, c.new, func(a, b types.Type) bool {
+		switch x := a.(type) {
+		case *types.Named:
+			if x.Obj().Pkg() != c.old {
+				return false
+			}
+			pair, ok := c.pairing(x, b)
+			if !ok {
+				return false
+			}
+			if known := findMatch(matches, pair[0]); known != nil {
+				return types.Identical(known, pair[1])
+			}
+			matches = append(matches, pair)
+		case *types.Struct:
+			// Selectors would lead into embedded types of other packages.
+			if y, ok := b.(*types.Struct); ok {
+				for i := range min(x.NumFields(), y.NumFields()) {
+					match(x.Field(i).Type(), y.Field(i).Type())
+				}
+			}
+			return false
+		}
+		return true
+	})
+	for _, use := range exportedUses(c.old, c.new) {
+		match(use[0], use[1])
+	}
+	return matches
+}
+
+func findMatch(matches [][2]types.Type, old types.Type) types.Type {
+	for _, match := range matches {
 		if types.Identical(match[0], old) {
 			return match[1]
 		}
