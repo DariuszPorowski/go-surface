@@ -3,6 +3,7 @@ package compat
 import (
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 )
 
@@ -54,7 +55,7 @@ func (c comparison) canProduce(old *types.Named) Compatibility {
 }
 
 // sameProducer reports whether two functions or methods correspond. An
-// unexported receiver can have a new name.
+// unexported receiver can have a new name if the same declarations use it.
 func (c comparison) sameProducer(old, current *types.Func) bool {
 	if old.Name() != current.Name() || !c.samePackage(old.Pkg(), current.Pkg()) {
 		return false
@@ -63,7 +64,16 @@ func (c comparison) sameProducer(old, current *types.Func) bool {
 		return old.Signature().Recv() == current.Signature().Recv()
 	}
 	a, b := receiverName(old), receiverName(current)
-	return a != nil && b != nil && (a.Name() == b.Name() || (!a.Exported() && !b.Exported()))
+	if a == nil || b == nil {
+		return false
+	}
+	same := a.Name() == b.Name()
+	if !same && !a.Exported() && !b.Exported() {
+		matchUses(c.old, c.new, c.public().exposure[c.old.Path()], c.newPublic().exposure[c.new.Path()], func(from, to string) {
+			same = same || (from == a.Name() && to == b.Name())
+		})
+	}
+	return same
 }
 
 // supplies checks whether clients of pkg can obtain target by calling a generic
@@ -77,18 +87,74 @@ func supplies(pkg *types.Package, sig *types.Signature, target *types.Named) Com
 	for _, component := range e.exposure[pkg.Path()][target.Obj().Name()].instances {
 		// Both sides are the same version, so counterpart only substitutes.
 		c := comparison{old: pkg, new: pkg}
-		var ok bool
-		if c.arguments, ok = c.match(component, target, params); !ok {
+		determined, ok := c.match(component, target, params)
+		if !ok {
 			continue
 		}
-		switch c.completeArguments(sig, params) {
-		case Breaking:
-			return Breaking
-		case Unknown:
-			class = Unknown
+		c.arguments = maps.Clone(determined)
+		found, chosen := c.completeArguments(params)
+		if found == Compatible {
+			continue
 		}
+		// Go infers the arguments that the instance determines from the context
+		// of the call, unless clients have to select the instance.
+		if !directResult(sig, component) {
+			chosen = slices.AppendSeq(chosen, maps.Keys(determined))
+		}
+		if found == Breaking && c.callable(sig, params, chosen) {
+			return Breaking
+		}
+		class = Unknown
 	}
 	return class
+}
+
+// directResult reports whether sig returns t or a pointer, slice, array, map or
+// channel of it.
+func directResult(sig *types.Signature, t types.Type) bool {
+	for v := range sig.Results().Variables() {
+		result := types.Unalias(v.Type())
+		for !types.Identical(result, t) {
+			container, ok := result.(interface{ Elem() types.Type })
+			if !ok {
+				break
+			}
+			result = types.Unalias(container.Elem())
+		}
+		if types.Identical(result, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// callable reports whether clients can write the type arguments of a call. They
+// can leave out only those after the last one of needed that Go can't infer
+// from the parameters.
+func (c comparison) callable(sig *types.Signature, params, needed []*types.TypeParam) bool {
+	explicit := 0
+	for i, p := range params {
+		if slices.Contains(needed, p) && !c.inferable(sig, params, p) {
+			explicit = i + 1
+		}
+	}
+	return !slices.ContainsFunc(params[:explicit], func(p *types.TypeParam) bool { return private(c.arguments[p]) })
+}
+
+// inferable reports whether the parameters of sig determine p. One of type
+// interface{ C[P] } doesn't if C has no methods.
+func (c comparison) inferable(sig *types.Signature, params []*types.TypeParam, p *types.TypeParam) bool {
+	c.arguments = map[*types.TypeParam]types.Type{}
+	for _, other := range params {
+		c.arguments[other] = other
+	}
+	c.arguments[p] = types.Typ[types.Int]
+	for v := range sig.Params().Variables() {
+		if changed, ok := c.counterpart(v.Type()); ok && !types.Identical(changed, v.Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 // match finds the type arguments that make pattern identical to concrete. It
@@ -110,12 +176,11 @@ func (c comparison) match(pattern, concrete types.Type, params []*types.TypePara
 
 // completeArguments adds the type arguments that the instance a producer
 // returns doesn't determine, such as U in A[T, U any]() id[T]. It returns
-// Breaking if clients can supply them all, Compatible if no types satisfy the
-// constraints and Unknown if it finds neither.
-func (c comparison) completeArguments(sig *types.Signature, params []*types.TypeParam) Compatibility {
+// Breaking if it finds them all, Compatible if no types satisfy the constraints
+// and Unknown otherwise, along with the parameters whose arguments it chose.
+func (c comparison) completeArguments(params []*types.TypeParam) (class Compatibility, chosen []*types.TypeParam) {
 	// Once we choose an argument, another choice might have worked.
 	unsatisfied := Compatible
-	explicit := 0 // Clients have to write this many arguments.
 	for {
 		var open []*types.TypeParam
 		resolved, inferred := true, false
@@ -126,17 +191,17 @@ func (c comparison) completeArguments(sig *types.Signature, params []*types.Type
 			switch {
 			case arg == nil:
 				if ok && c.unsatisfiable(constraint) {
-					return unsatisfied
+					return unsatisfied, chosen
 				}
 				open = append(open, p)
 			case ok:
 				if !types.Satisfies(arg, constraint.Underlying().(*types.Interface)) {
-					return unsatisfied
+					return unsatisfied, chosen
 				}
 			default:
 				added, possible := c.inferFrom(p.Constraint(), arg, params)
 				if !possible {
-					return unsatisfied
+					return unsatisfied, chosen
 				}
 				inferred = inferred || added
 			}
@@ -144,21 +209,14 @@ func (c comparison) completeArguments(sig *types.Signature, params []*types.Type
 		if inferred {
 			continue
 		}
-		if len(open) == 0 {
-			if !resolved || slices.ContainsFunc(params[:explicit], func(p *types.TypeParam) bool { return private(c.arguments[p]) }) {
-				return Unknown
-			}
-			return Breaking
+		if len(open) == 0 && resolved {
+			return Breaking, chosen
 		}
-		chosen := slices.IndexFunc(open, c.chooseArgument)
-		if chosen < 0 {
-			return Unknown
+		next := slices.IndexFunc(open, c.chooseArgument)
+		if next < 0 {
+			return Unknown, chosen
 		}
-		// Go can infer an argument from the parameters or, for one that the
-		// instance determines, from the context of the call.
-		if p := open[chosen]; !mentions(sig.Params(), func(t types.Type) bool { return t == p }) {
-			explicit = max(explicit, p.Index()+1)
-		}
+		chosen = append(chosen, open[next])
 		unsatisfied = Unknown
 	}
 }
@@ -281,12 +339,17 @@ func (c comparison) chooseArgument(p *types.TypeParam) bool {
 	return false
 }
 
-// private reports whether t is written with a name that clients can't use.
+// private reports whether clients can't write t because it has an unexported
+// name. An exported alias can stand for an unexported type.
 func private(t types.Type) bool {
 	return mentions(t, func(t types.Type) bool {
 		switch t := t.(type) {
 		case *types.Named:
-			return t.Obj().Pkg() != nil && !t.Obj().Exported()
+			pkg := t.Obj().Pkg()
+			return pkg != nil && !t.Obj().Exported() && !slices.ContainsFunc(pkg.Scope().Names(), func(name string) bool {
+				alias, ok := pkg.Scope().Lookup(name).(*types.TypeName)
+				return ok && alias.Exported() && types.Identical(alias.Type(), t)
+			})
 		case *types.Struct:
 			for field := range t.Fields() {
 				if !field.Exported() {

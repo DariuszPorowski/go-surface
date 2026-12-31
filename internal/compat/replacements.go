@@ -35,8 +35,20 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 		selected = maps.Clone(next)
 	}
 
-	// Compare each surviving use, not the union of reachable names: Use may
-	// change its parameter even though Readers still returns the old type.
+	matchUses(old, current, previous, next, func(from, to string) {
+		if access, ok := next[to]; ok && from != to {
+			access.replacesHeld = selected[to].replacesHeld || (access.Held && previous[from].Held)
+			selected[to] = access
+		}
+	})
+	return selected
+}
+
+// matchUses calls pair with the name of each type that a surviving declaration
+// uses and the name of the type now in its place. It compares each use, not the
+// union of reachable names: Use may change its parameter even though Readers
+// still returns the old type.
+func matchUses(old, current *types.Package, previous, next map[string]Access, pair func(from, to string)) {
 	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
 	matchFields := func(a, b types.Type) {
@@ -65,11 +77,11 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 	}
 	match = func(a, b types.Type) {
 		a, b = types.Unalias(a), types.Unalias(b)
-		pair := [2]types.Type{a, b}
-		if reflect.TypeOf(a) != reflect.TypeOf(b) || seen[pair] {
+		key := [2]types.Type{a, b}
+		if reflect.TypeOf(a) != reflect.TypeOf(b) || seen[key] {
 			return
 		}
-		seen[pair] = true
+		seen[key] = true
 		switch x := a.(type) {
 		case *types.Named:
 			y := b.(*types.Named)
@@ -79,12 +91,7 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 			if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
 				return
 			}
-			if from, to := x.Obj().Name(), y.Obj().Name(); from != to {
-				if access, ok := next[to]; ok {
-					access.replacesHeld = selected[to].replacesHeld || (access.Held && previous[from].Held)
-					selected[to] = access
-				}
-			}
+			pair(x.Obj().Name(), y.Obj().Name())
 			if _, ok := x.Underlying().(*types.Struct); ok {
 				matchFields(x, y)
 			} else {
@@ -128,5 +135,4 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 		}
 		match(a.Type(), b.Type())
 	}
-	return selected
 }

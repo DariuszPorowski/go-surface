@@ -234,6 +234,16 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type id[T any] int;type hidden int;func A[T,U any]()id[T]{return 0};func F(int){}",
 			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
 		},
+		"private argument before one that a parameter ignores": {
+			old:  "type id[T any] int;type hidden int;type C[U any] interface{};func A[T,U any](interface{C[U]})id[T]{return 0};func F(id[hidden]){}",
+			new:  "type id[T any] int;type hidden int;type C[U any] interface{};func A[T,U any](interface{C[U]})id[T]{return 0};func F(int){}",
+			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
+		},
+		"private argument of an instance in a field": {
+			old:  "type id[T any] int;type hidden int;type node[T any] struct{V id[T]};func A[T any]()node[T]{panic(0)};func F(id[hidden]){}",
+			new:  "type id[T any] int;type hidden int;type node[T any] struct{V id[T]};func A[T any]()node[T]{panic(0)};func F(int){}",
+			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
+		},
 		"alias of another type": {
 			old:  "type A int;type B int;type T=A;func F(T){}",
 			new:  "type A int;type B int;type T=B;func F(T){}",
@@ -273,6 +283,13 @@ func TestGenericMethods(t *testing.T) {
 		{"type id[T any] int;type T struct{};func F(id[int]){}", "type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(int){}", "compatible method.added T.M: added"},
 		{"type id[T any] int;type t struct{};func New()t{return t{}};func(t)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type u struct{};func New()u{return u{}};func(u)M[P,Q any]()id[P]{return 0};func F(int){}",
 			"breaking type.changed F: changed from func(id[int]) to func(int)"},
+		// Only the type that One returns had M before.
+		{"type id[T any] int;type a struct{};type b struct{};func One()a{return a{}};func Two()b{return b{}};func(a)M[P,Q any]()id[P]{return 0};func F(id[int]){}",
+			"type id[T any] int;type a struct{};type b struct{};func One()a{return a{}};func Two()b{return b{}};func(a)M[P,Q any]()int{return 0};func(b)M[P,Q any]()id[P]{return 0};func F(int){}",
+			"compatible method.added b.M: added"},
+		{"type id[T any] int;type a struct{};func One()a{return a{}};func(a)M[P,Q any]()id[P]{return 0};func F(id[int]){}",
+			"type id[T any] int;type c struct{};type b struct{};func One()c{return c{}};func Two()b{return b{}};func(c)M[P,Q any]()int{return 0};func(b)M[P,Q any]()id[P]{return 0};func F(int){}",
+			"compatible declaration.added Two: added"},
 	} {
 		old, new := checkVersion(t, "go1.27", tc.old, nil), checkVersion(t, "go1.27", tc.new, nil)
 		if got := summarize(Changes(old, new, Modules{})); got != tc.want {
