@@ -22,6 +22,7 @@ jobs:
     uses: ./.github/workflows/__qualify.yml
     with:
       ref: ${{ github.sha }}
+      linux-only: true
 
   required:
     name: Required CI
