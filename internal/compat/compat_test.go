@@ -82,18 +82,21 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			}
 		}
 	}
-	// apidiff compares the results of G even though its parameters changed.
-	old = checkAPI(t, uses+"func F(h,iter.Seq[a]){};func G(int)a{return 0}")
-	renamed := checkAPI(t, uses+"func F(k,iter.Seq[b]){};func G(string)b{return 0}")
-	if events := ChangesSelected(old, renamed, only(old, "F"), only(renamed, "F"), Modules{}); len(events) != 0 {
-		t.Errorf("a changed parameter hid a rename: %+v", events)
-	}
-	// apidiff stops at the added type parameter, so it doesn't compare a with b.
-	for _, declaration := range []string{"func G[T%s any]()%s{panic(0)}", "type G[T%s any] struct{V %s}", "type G[T%s any]=map[string]%s"} {
-		old := checkAPI(t, `import "iter";type a int;type h int;func F(h,iter.Seq[a]){};`+fmt.Sprintf(declaration, "", "a"))
-		current := checkAPI(t, `import "iter";type b string;type k int;func F(k,iter.Seq[b]){};`+fmt.Sprintf(declaration, ",U", "b"))
-		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != "breaking" {
-			t.Errorf("%s hid the changed element type: %+v", declaration, events)
+	for _, tc := range []struct{ old, new, definition, want string }{
+		// apidiff compares a with b despite another change.
+		{"func G(int)a{panic(0)}", "func G(string)b{panic(0)}", "int", "none"},
+		{"func G(interface{any},a){}", "func G(interface{},b){}", "int", "none"},
+		// It doesn't here, so nothing else reports that the definition changed.
+		{"func G[T any]()a{panic(0)}", "func G[T,U any]()b{panic(0)}", "string", "breaking"},
+		{"type G[T any] struct{V a}", "type G[T,U any] struct{V b}", "string", "breaking"},
+		{"type G[T any]=map[string]a", "type G[T,U any]=map[string]b", "string", "breaking"},
+		{"type G=interface{a}", "type G=interface{b}", "string", "breaking"},
+		{"type G[T ~int] struct{};func H()G[a]{panic(0)}", "type G[T ~string] struct{};func H()G[b]{panic(0)}", "string", "breaking"},
+	} {
+		old := checkAPI(t, `import "iter";type a int;type h int;func F(h,iter.Seq[a]){};`+tc.old)
+		current := checkAPI(t, `import "iter";type b `+tc.definition+`;type k int;func F(k,iter.Seq[b]){};`+tc.new)
+		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != tc.want {
+			t.Errorf("%s to %s: want %s, got %+v", tc.old, tc.new, tc.want, events)
 		}
 	}
 }

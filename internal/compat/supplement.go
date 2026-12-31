@@ -518,7 +518,14 @@ func (c comparison) same(a, b types.Type) bool {
 				return false
 			}
 		}
-		if x.NumMethods() != y.NumMethods() || x.NumEmbeddeds() != y.NumEmbeddeds() {
+		if x.NumMethods() != y.NumMethods() {
+			return false
+		}
+		if c.matches != nil {
+			// Like apidiff, ignore how the interfaces are written.
+			return (x.IsMethodSet() && y.IsMethodSet()) || (c.byName().constraintSubset(x, y) && c.byName().constraintSubset(y, x))
+		}
+		if x.NumEmbeddeds() != y.NumEmbeddeds() {
 			return false
 		}
 		for i := 0; i < x.NumEmbeddeds(); i++ {
@@ -574,6 +581,7 @@ func (c comparison) sameMatch(old *types.Named, b types.Type) bool {
 		if c.compared != nil {
 			// apidiff compares the definitions right away.
 			if !c.matchDefinitions(pair[0], pair[1]) {
+				*c.matches = slices.DeleteFunc(*c.matches, func(match [2]types.Type) bool { return match[0] == pair[0] })
 				return false
 			}
 			*c.compared = append(*c.compared, pair)
@@ -691,10 +699,8 @@ func (c comparison) matchConstraints(old, current *types.TypeParamList) bool {
 				return false
 			}
 		}
-		strict := c
-		strict.likeApidiff, strict.matches, strict.compared = false, nil, nil
 		terms := !a.Underlying().(*types.Interface).IsMethodSet() || !b.Underlying().(*types.Interface).IsMethodSet()
-		if terms && !strict.constraintSubset(a, b) {
+		if terms && !c.byName().constraintSubset(a, b) {
 			return false
 		}
 	}
@@ -745,6 +751,12 @@ func (c comparison) matchDefinitions(a, b types.Type) bool {
 	return true
 }
 
+// byName makes same match types of the compared package by name again.
+func (c comparison) byName() comparison {
+	c.likeApidiff, c.matches, c.compared = false, nil, nil
+	return c
+}
+
 func findMatch(matches [][2]types.Type, old types.Type) types.Type {
 	for _, match := range matches {
 		if types.Identical(match[0], old) {
@@ -756,7 +768,7 @@ func findMatch(matches [][2]types.Type, old types.Type) types.Type {
 
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
-	c.likeApidiff, c.matches, c.compared = false, nil, nil
+	c = c.byName()
 	find := func(access Access) *types.Named {
 		for _, named := range access.instances {
 			if c.same(old, named) {
