@@ -69,6 +69,16 @@ func TestFileContextAndIsolated(t *testing.T) {
 	if err := ValidateSelection(loaded, loaded, options); err == nil || !strings.Contains(err.Error(), `"api.go"`) {
 		t.Fatalf("missing file selector accepted: %v", err)
 	}
+	for _, file := range []string{"internal/api.go", "tool/main.go"} {
+		options.Scope.Selectors.Files = []string{file}
+		loaded, err := loadFixture(t, map[string]string{"internal/api.go": "package api\n", "tool/main.go": "package main\nfunc main(){}\n"}, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateSelection(loaded, loaded, options); err == nil || !strings.Contains(err.Error(), "skipped by default") {
+			t.Errorf("missing package policy explanation for %s: %v", file, err)
+		}
+	}
 }
 
 func TestModuleDiscovery(t *testing.T) {
@@ -160,7 +170,7 @@ func TestNestedModulesDiagnostic(t *testing.T) {
 	}
 	testutil.Write(t, old, "api.go", "package api\n")
 	result := analyzeFixturePair(t, old, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
-	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != NestedModules || !strings.HasSuffix(result.Diagnostics[0].Message, ": legacy, tools") ||
+	if len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != NestedModules || !strings.HasSuffix(result.Diagnostics[0].Message, "old: legacy, tools; new: tools") ||
 		result.Status != Complete || result.ExitCode() != 0 {
 		t.Fatalf("nested module skipped silently: %+v", result.Diagnostics)
 	}
@@ -174,8 +184,12 @@ func TestNestedModulesDiagnostic(t *testing.T) {
 	testutil.Write(t, root, "go.work", "go 1.26.0\nuse (\n .\n ./tools\n)\n")
 	testutil.Write(t, root, "tools/tools.go", "package tools\n")
 	mixed := analyzeFixturePair(t, old, root, LoadOptions{Scope: Scope{Kind: "module"}}, false)
-	if len(mixed.Diagnostics) != 1 || !strings.HasSuffix(mixed.Diagnostics[0].Message, ": legacy, tools") {
+	if len(mixed.Diagnostics) != 1 || !strings.HasSuffix(mixed.Diagnostics[0].Message, "old: legacy, tools") {
 		t.Fatalf("module skipped on one side: %+v", mixed.Diagnostics)
+	}
+	reverse := analyzeFixturePair(t, root, old, LoadOptions{Scope: Scope{Kind: "module"}}, false)
+	if len(reverse.Diagnostics) != 1 || !strings.HasSuffix(reverse.Diagnostics[0].Message, "new: legacy, tools") {
+		t.Fatalf("wrong side of the comparison: %+v", reverse.Diagnostics)
 	}
 }
 

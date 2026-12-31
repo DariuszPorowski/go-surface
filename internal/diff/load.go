@@ -765,7 +765,7 @@ func ValidateSelection(old, new *LoadedModule, options LoadOptions) error {
 				}
 			}
 			if !found {
-				return fmt.Errorf("file selector %q is missing or build-excluded on both sides", selector)
+				return fmt.Errorf("file selector %q matches no analyzed file on either side; it may be missing or build-excluded, and main, test-only and internal packages are skipped by default", selector)
 			}
 		}
 	}

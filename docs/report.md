@@ -127,7 +127,7 @@ available, the field is `null`.
 
 | Code | Meaning |
 | --- | --- |
-| `selection.nested-modules` | There's no `go.work`, so only the root module was checked. The message names nested modules that `--module` can select. The check can still be complete. To check only the root without this notice, use `--module .`. |
+| `selection.nested-modules` | For each side without a `go.work`, the message names nested modules the default check skipped. The other side may have selected them. The check can still be complete. Use `--module` to select modules explicitly, or `--module .` to check only the root without this notice. |
 | `analysis.unavailable` | A module could not be analyzed in a build context, for example because of a missing dependency, generated file or C compiler. |
 | `execution.worker` | The analysis process failed after it reported. |
 | `execution.lifecycle` | go-surface could not confirm that analysis processes had stopped, so it kept their temporary files. |

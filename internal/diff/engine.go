@@ -229,23 +229,25 @@ func AnalyzeSnapshots(ctx context.Context, old, new Snapshot, request Request) (
 	result.Scope.Selectors.OldFiles = slices.Clone(request.Load.IsolatedOld)
 	result.Scope.Selectors.NewFiles = slices.Clone(request.Load.IsolatedNew)
 	if request.Load.Scope.Kind == "module" && len(request.Load.Scope.Selectors.Modules)+len(request.Load.Mapping.Modules) == 0 {
-		var nested []string
-		for _, snapshot := range []Snapshot{old, new} {
+		var skipped []string
+		for i, snapshot := range []Snapshot{old, new} {
 			dirs, err := nestedModules(snapshot.Root)
 			if err != nil {
 				return nil, err
 			}
-			nested = append(nested, dirs...)
-		}
-		slices.Sort(nested)
-		nested = slices.Compact(nested)
-		if len(nested) > 0 {
-			names := strings.Join(nested[:min(3, len(nested))], ", ")
-			if len(nested) > 3 {
-				names += fmt.Sprintf(" and %d more", len(nested)-3)
+			if len(dirs) == 0 {
+				continue
 			}
+			slices.Sort(dirs)
+			names := strings.Join(dirs[:min(3, len(dirs))], ", ")
+			if len(dirs) > 3 {
+				names += fmt.Sprintf(" and %d more", len(dirs)-3)
+			}
+			skipped = append(skipped, []string{"old", "new"}[i]+": "+names)
+		}
+		if len(skipped) > 0 {
 			result.Diagnostics = append(result.Diagnostics, Diagnostic{Code: NestedModules,
-				Message: safeDiagnostic("Only the root module was checked. Use --module to select nested modules: " + names)})
+				Message: safeDiagnostic("Use --module to include nested modules skipped by default. " + strings.Join(skipped, "; "))})
 		}
 	}
 	var failures []error
