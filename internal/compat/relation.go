@@ -290,14 +290,15 @@ func (c comparison) relevantSignatures(oldBase, newBase types.Type, oldIface, ne
 
 // mentionsTypeParam reports whether t refers to any type parameter.
 func mentionsTypeParam(t types.Type) bool {
-	return mentions(t, func(*types.TypeParam) bool { return true })
+	return mentions(t, func(t types.Type) bool { _, ok := t.(*types.TypeParam); return ok })
 }
 
-// mentions reports whether t refers to a type parameter that match accepts.
-func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
+// mentions reports whether match accepts t or a type that t is written with.
+func mentions(t types.Type, match func(types.Type) bool) bool {
+	if match(t) {
+		return true
+	}
 	switch t := t.(type) {
-	case *types.TypeParam:
-		return match(t)
 	case *types.Alias:
 		return mentions(types.Unalias(t), match)
 	case *types.Named:
@@ -529,11 +530,15 @@ func (c comparison) argumentCandidates(param *types.TypeParam, inferred []types.
 
 // counterpart maps an old-snapshot type to the corresponding new-snapshot
 // type. Named types of the compared package correspond by name, those of other
-// packages by import path; predeclared and universe types are shared.
+// packages by import path; predeclared and universe types are shared. It also
+// replaces the type parameters in arguments, even within a constraint.
 func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 	switch t := t.(type) {
 	case *types.Basic:
 		return t, true
+	case *types.TypeParam:
+		arg, ok := c.arguments[t]
+		return arg, ok
 	case *types.Alias:
 		return c.counterpart(types.Unalias(t))
 	case *types.Named:
@@ -566,7 +571,8 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 			}
 			args[i] = arg
 		}
-		instance, err := types.Instantiate(nil, mapped.Type(), args, true)
+		// A constraint such as Ordered[T] can apply to T itself.
+		instance, err := types.Instantiate(nil, mapped.Type(), args, c.arguments == nil)
 		return instance, err == nil
 	case *types.Pointer:
 		elem, ok := c.counterpart(t.Elem())
@@ -601,7 +607,7 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 	case *types.Signature:
 		return c.counterpartSignature(t)
 	case *types.Interface:
-		if !t.IsMethodSet() {
+		if !t.IsMethodSet() && c.arguments == nil {
 			return nil, false
 		}
 		// Rebuild explicit methods only. A promoted method can refer back
@@ -618,12 +624,22 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		var embedded []types.Type
 		for elem := range t.EmbeddedTypes() {
 			mapped, ok := c.counterpart(elem)
-			if !ok || !types.IsInterface(mapped) {
+			if !ok || (types.IsInterface(elem) && !types.IsInterface(mapped)) {
 				return nil, false
 			}
 			embedded = append(embedded, mapped)
 		}
 		return types.NewInterfaceType(methods, embedded).Complete(), true
+	case *types.Union:
+		terms := make([]*types.Term, t.Len())
+		for i := range terms {
+			typ, ok := c.counterpart(t.Term(i).Type())
+			if !ok {
+				return nil, false
+			}
+			terms[i] = types.NewTerm(t.Term(i).Tilde(), typ)
+		}
+		return types.NewUnion(terms), true
 	default:
 		return nil, false
 	}

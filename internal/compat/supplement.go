@@ -299,11 +299,11 @@ func (c comparison) widenedInference(signature *types.Signature, params *types.T
 	}
 	inferable := func(j int) bool {
 		param := params.At(j)
-		if mentions(signature.Params(), func(p *types.TypeParam) bool { return p == param }) {
+		if mentions(signature.Params(), func(t types.Type) bool { return t == param }) {
 			return true
 		}
 		for k := range params.Len() {
-			if k != j && mentions(params.At(k).Constraint(), func(p *types.TypeParam) bool { return p == param }) {
+			if k != j && mentions(params.At(k).Constraint(), func(t types.Type) bool { return t == param }) {
 				return true
 			}
 		}
@@ -449,8 +449,11 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Named)
 		if !ok {
 			_, basic := b.(*types.Basic)
-			return basic && c.likeApidiff && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
-				(x.Obj().Exported() || c.exposedInstance(x) != nil || c.canProduce(x))
+			if !basic || (!c.likeApidiff && !c.likeUndecided) || x.TypeArgs().Len() == 0 || x.Obj().Pkg() != c.old {
+				return false
+			}
+			class := c.replacedInstance(x)
+			return class == Unknown || (class == Breaking && c.likeApidiff)
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
@@ -535,7 +538,7 @@ func (c comparison) same(a, b types.Type) bool {
 
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
-	c.likeApidiff = false
+	c.likeApidiff, c.likeUndecided = false, false
 	find := func(access Access) *types.Named {
 		for _, named := range access.instances {
 			if c.same(old, named) {
@@ -549,45 +552,6 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 		return named
 	}
 	return find(c.newPublic().exposure[c.new.Path()][name])
-}
-
-// canProduce checks whether a call such as A[int]() can still supply the
-// private instance that another declaration replaced with a basic type. The
-// result can be that instance or lead to it, as in *A[int]() or A[int]()[0].
-func (c comparison) canProduce(old *types.Named) bool {
-	target, ok := c.counterpart(old)
-	if !ok {
-		return false
-	}
-	reachable := func(sig *types.Signature) []*types.Named {
-		e := newExposer()
-		e.visit(sig.Results(), true)
-		return e.exposure[c.new.Path()][old.Obj().Name()].instances
-	}
-	for _, sig := range c.newPublic().producers {
-		params := slices.Collect(sig.TypeParams().TypeParams())
-		for _, component := range reachable(sig) {
-			inferred := map[*types.TypeParam][]types.Type{}
-			c.bind(component, target, params, inferred)
-			args := make([]types.Type, 0, len(params))
-			for _, p := range params {
-				if len(inferred[p]) != 1 {
-					break
-				}
-				args = append(args, inferred[p][0])
-			}
-			if len(args) != len(params) {
-				continue
-			}
-			instance, err := types.Instantiate(nil, sig, args, true)
-			if err == nil && slices.ContainsFunc(reachable(instance.(*types.Signature)), func(t *types.Named) bool {
-				return types.Identical(t, target)
-			}) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // declares reports whether the compared function or method itself, not its

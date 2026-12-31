@@ -20,6 +20,11 @@ type comparison struct {
 	selectedOld, selectedNew map[string]Access
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
+	// likeUndecided makes same ignore only the replaced instances that clients
+	// may or may not be able to obtain (see replacedInstance).
+	likeUndecided bool
+	// arguments replaces type parameters in counterpart.
+	arguments map[*types.TypeParam]types.Type
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.

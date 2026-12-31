@@ -128,6 +128,14 @@ These cases share the rule ID `type.parameter.constraint.widened`. An
 Widening an exported constraint interface is breaking. Generic code may
 rely on operations that some of the newly allowed types don't support.
 
+Suppose `F` takes a private `id[int]` and now takes `int`. Callers can't
+notice if nothing returns `id[int]` anymore. If `A[int]()` still does,
+`F(A[int]())` no longer compiles and go-surface reports `type.changed`.
+With `func A[T, U any]() id[T]`, callers have to supply `U` themselves, so
+go-surface checks whether any type satisfies its constraint. If it can't
+tell, for example because the constraint has an unexported method, it
+reports `type.changed` as `unknown`.
+
 When declarations alone don't show whether a generic type still implements
 an interface, go-surface tries a limited set of type arguments. If a case
 that used to work now fails, it reports `interface.implementation.lost`.
