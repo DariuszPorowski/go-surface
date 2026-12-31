@@ -115,6 +115,8 @@ func dependencyExposure(old, current *types.Package, before, after compat.Exposu
 			}
 		case *types.Struct:
 			matchFields(x, b)
+			// An addressable result also exposes promoted pointer methods.
+			matchMethods(types.NewPointer(x), b)
 		case *types.Map:
 			y := b.(*types.Map)
 			match(x.Key(), y.Key())

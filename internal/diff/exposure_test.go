@@ -262,6 +262,14 @@ func TestNestedDependencyReplacement(t *testing.T) {
 			"func(Client) Get() *oldClient { return nil }",
 			"func(Client) Get() *newClient { return nil }",
 		},
+		"promoted pointer method on anonymous result": {
+			"func(Client) Get() struct{ oldClient } { panic(0) }",
+			"func(Client) Get() struct{ newClient } { panic(0) }",
+		},
+		"promoted value method on anonymous result": {
+			"func(Client) Get() struct{ oldValue } { panic(0) }",
+			"func(Client) Get() struct{ newValue } { panic(0) }",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			roots := [2]string{t.TempDir(), t.TempDir()}
@@ -280,6 +288,10 @@ type oldClient struct{}
 type newClient struct{}
 func (*oldClient) Use(reader) {}
 func (*newClient) Use(source) {}
+type oldValue int
+type newValue int
+func (oldValue) Use(reader) {}
+func (newValue) Use(source) {}
 `+use[i]+"\n")
 			}
 			result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, false)
@@ -300,6 +312,7 @@ func TestEmbeddedDependencyInterface(t *testing.T) {
 		{"new use", "", "func(Client) Added(source){}", Additive},
 		{"shadowed field", "func(Client) Box() oldBox { panic(0) }", "func(Client) Box() newBox { panic(0) }", Additive},
 		{"ambiguous field", "func(Client) Box() oldPair { panic(0) }", "func(Client) Box() newPair { panic(0) }", Additive},
+		{"shadowed method", "func(Client) Get() struct{methodOld; Use int} { panic(0) }", "func(Client) Get() struct{methodNew; Use int} { panic(0) }", Additive},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			roots := [2]string{t.TempDir(), t.TempDir()}
@@ -313,6 +326,10 @@ type source interface{ Read(); `+[]string{"", "Close()"}[i]+` }
 func(Client) New() struct{ source } { panic(0) }
 type hiddenOld struct{ Value reader }
 type hiddenNew struct{ Value source }
+type methodOld struct{}
+type methodNew struct{}
+func (*methodOld) Use(reader) {}
+func (*methodNew) Use(source) {}
 type oldBox struct{ hiddenOld; Value int }
 type newBox struct{ hiddenNew; Value int }
 type other struct{ Value int }
