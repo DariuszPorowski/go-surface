@@ -20,7 +20,8 @@ import (
 // When a generic declaration's report is explained entirely by its type
 // parameters, the upstream whole-declaration change is replaced by the precise
 // parameter events, or by none when the constraints permit the same types.
-func (c comparison) supplement(reported []Event, selected map[string]bool, access map[string]Access) []Event {
+func (c comparison) supplement(reported []Event, selected map[string]bool) []Event {
+	access := c.selectedOld
 	names := slices.Sorted(maps.Keys(selected))
 	replaced, removed := map[[2]string]bool{}, map[[2]string]bool{} // by symbol and member
 	typeChanged, comparabilityLost := map[string]bool{}, map[string]bool{}
@@ -123,8 +124,8 @@ func (c comparison) supplement(reported []Event, selected map[string]bool, acces
 	added = append(added, c.implementations(implementers)...)
 	added = append(added, c.genericImplementations(implementers, reported)...)
 	superseded := func(event Event) bool {
-		if a := access[event.Symbol]; len(a.embeddings) > 0 && !a.Held {
-			if c.selectedNew[event.Symbol].ReplacesHeld && (event.RuleID == "interface.method.added" || event.RuleID == "interface.sealed") {
+		if access[event.Symbol].embeddingOnly() {
+			if c.selectedNew[event.Symbol].replacesHeld && (event.RuleID == "interface.method.added" || event.RuleID == "interface.sealed") {
 				return false
 			}
 			// apidiff can match renamed private fields that we couldn't pair.

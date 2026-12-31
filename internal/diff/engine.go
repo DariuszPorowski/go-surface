@@ -401,8 +401,7 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		}
 		oldPackage, newPackage := a.Types, b.Types
 		public := map[string]bool{}
-		selected := dependencyExposure(oldPackage, newPackage, oldExposure, newExposure)
-		events := compat.ChangesSelected(oldPackage, newPackage, oldExposure, selected, modules)
+		events := compat.DependencyChanges(oldPackage, newPackage, oldExposure, newExposure, modules)
 		for _, event := range events {
 			public[eventIdentity(event)] = true
 		}

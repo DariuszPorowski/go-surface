@@ -11,12 +11,13 @@ type Exposure map[string]map[string]Access
 // instances exposed by the selection.
 type Access struct {
 	Held bool
-	// ReplacesHeld marks a private type that takes the place of a value
-	// callers could already use through a surviving dependency declaration.
-	ReplacesHeld bool
+	// Set by pairedExposure when a surviving declaration changes types.
+	replacesHeld bool
 	embeddings   []embedding
 	instances    []*types.Named
 }
+
+func (a Access) embeddingOnly() bool { return !a.Held && len(a.embeddings) > 0 }
 
 type embedding struct {
 	outer *types.Struct
@@ -95,7 +96,6 @@ func (e Exposure) add(path, name string, access Access) {
 	}
 	prev := e[path][name]
 	prev.Held = prev.Held || access.Held
-	prev.ReplacesHeld = prev.ReplacesHeld || access.ReplacesHeld
 	prev.embeddings = append(prev.embeddings, access.embeddings...)
 	prev.instances = append(prev.instances, access.instances...)
 	e[path][name] = prev

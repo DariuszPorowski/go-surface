@@ -68,26 +68,43 @@ func (m Modules) samePackage(a, b string) bool {
 	return a == m.OldPath(b) || b == m.OldPath(a)
 }
 
+type comparisonScope int
+
+const (
+	wholePackage comparisonScope = iota
+	selectedDeclarations
+	exposedDependency
+)
+
 // Changes classifies the public API of old against new: the exported
 // declarations and the unexported types they expose (see [Expose]). A nil
 // side means the package is absent on that side.
 func Changes(old, new *types.Package, modules Modules) []Event {
-	return changes(old, new, Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil), false, modules)
+	return changes(old, new, Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil), wholePackage, modules)
 }
 
 // ChangesSelected classifies only what oldExposure and newExposure, computed
 // by [Expose] for selected declarations, expose in old and new.
 func ChangesSelected(old, new *types.Package, oldExposure, newExposure Exposure, modules Modules) []Event {
-	return changes(old, new, oldExposure, newExposure, true, modules)
+	return changes(old, new, oldExposure, newExposure, selectedDeclarations, modules)
 }
 
-func changes(old, new *types.Package, oldExposure, newExposure Exposure, restricted bool, modules Modules) []Event {
+// DependencyChanges compares uses that the selected API already exposed.
+func DependencyChanges(old, new *types.Package, oldExposure, newExposure Exposure, modules Modules) []Event {
+	return changes(old, new, oldExposure, newExposure, exposedDependency, modules)
+}
+
+func changes(old, new *types.Package, oldExposure, newExposure Exposure, scope comparisonScope, modules Modules) []Event {
 	if old == nil && new == nil {
 		return nil
 	}
+	if old != nil && new != nil {
+		next := pairedExposure(old, new, oldExposure[old.Path()], newExposure[new.Path()], scope == exposedDependency)
+		newExposure = Exposure{new.Path(): next}
+	}
 	selected := oldExposure.Names(old)
 	maps.Copy(selected, newExposure.Names(new))
-	if restricted && len(selected) == 0 {
+	if scope != wholePackage && len(selected) == 0 {
 		return nil
 	}
 	if old == nil {
@@ -143,12 +160,13 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, restric
 		}
 		// An implementation loss belongs to the selection only if callers
 		// could use both the implementing type and the interface.
-		if restricted && event.RuleID == "interface.implementation.lost" && old.Scope().Lookup(event.Member) != nil && !selected[event.Member] {
+		if scope != wholePackage && event.RuleID == "interface.implementation.lost" && old.Scope().Lookup(event.Member) != nil && !selected[event.Member] {
 			continue
 		}
 		reported = append(reported, event)
 	}
-	events = append(events, c.supplement(reported, selected, access)...)
+	c.selectedOld = access
+	events = append(events, c.supplement(reported, selected)...)
 	slices.SortFunc(events, func(a, b Event) int {
 		uninstantiated := func(e Event) int {
 			if e.Old != nil && strings.Contains(e.Reason, *e.Old) {

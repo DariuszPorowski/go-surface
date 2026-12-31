@@ -25,10 +25,11 @@ If your API already returned a dependency's type, removing one of its
 methods can break your callers. If the new version exposes that type for
 the first time, callers couldn't have relied on the method through your API.
 
-The same distinction applies to parameters and promoted fields. If `Use`
-now requires `Close()` as well as `Read()`, existing calls can break even
-if the stricter interface was already embedded elsewhere. A new method
-with that requirement doesn't change what existing calls accept.
+The same distinction applies to parameters and promoted fields in your
+package and its dependencies. If `Use` now requires `Close()` as well as
+`Read()`, existing calls can break even if the stricter interface was
+already embedded elsewhere. A new method with that requirement doesn't
+change what existing calls accept.
 
 Use `--compare-imports` (`compare-imports` in the Action) to list
 dependency-only changes separately.

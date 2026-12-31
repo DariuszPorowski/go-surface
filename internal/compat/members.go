@@ -149,7 +149,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 		events = append(events, event)
 	}
 	if _, ok := a.Underlying().(*types.Struct); ok {
-		for name := range ExportedFieldNames(a) {
+		for name := range exportedFieldNames(a) {
 			previous, path, _ := types.LookupFieldOrMethod(a, true, nil, name)
 			field, ok := previous.(*types.Var)
 			if !ok || !inScope(path) {
@@ -163,7 +163,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 			}
 		}
 		if !compared {
-			for name := range ExportedFieldNames(b) {
+			for name := range exportedFieldNames(b) {
 				next, path, _ := types.LookupFieldOrMethod(b, true, nil, name)
 				field, ok := next.(*types.Var)
 				if !ok || !inScope(path) {
@@ -229,7 +229,10 @@ func numericWidening(from, to types.BasicKind) bool {
 // type that declares it, even if another type now promotes a different method.
 func (c comparison) changedWhereDeclared(m *types.Func) bool {
 	declaring := receiverName(m)
-	if declaring == nil || declaring.Pkg() != c.old {
+	// A checked unnamed embedding can shadow this method. In that case
+	// the declaring type's finding is suppressed; report it on the type
+	// whose clients can still select the method.
+	if declaring == nil || declaring.Pkg() != c.old || c.selectedOld[declaring.Name()].embeddingOnly() {
 		return false
 	}
 	before, _ := memberOf(declaring, m.Name())
@@ -272,7 +275,7 @@ func (c comparison) addedMethods(old types.Object, a, b types.Type, compared boo
 // the new method m and did not have it before.
 func (c comparison) addedWhereDeclared(m *types.Func) bool {
 	declaring := receiverName(m)
-	if declaring == nil || declaring.Pkg() != c.new {
+	if declaring == nil || declaring.Pkg() != c.new || c.selectedOld[declaring.Name()].embeddingOnly() {
 		return false
 	}
 	before := c.old.Scope().Lookup(declaring.Name())
@@ -306,9 +309,9 @@ func receiverName(m *types.Func) *types.TypeName {
 	return nil
 }
 
-// ExportedFieldNames collects candidate field names across embedding levels.
+// exportedFieldNames collects candidate field names across embedding levels.
 // Callers must use types.LookupFieldOrMethod to resolve shadowing and ambiguity.
-func ExportedFieldNames(t types.Type) map[string]bool {
+func exportedFieldNames(t types.Type) map[string]bool {
 	names := map[string]bool{}
 	seen := map[*types.Struct]bool{}
 	var visit func(types.Type)

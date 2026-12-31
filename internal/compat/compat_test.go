@@ -156,6 +156,20 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type a int;type b int;func(a)M(){};func(b)M(){};var V struct{a;b}",
 			want: []string{"breaking method.value.removed a.M: removed"},
 		},
+		"method changed despite a shadowing field elsewhere": {
+			old:  "type hidden int;func(*hidden)M(){};type T struct{hidden};var V struct{hidden;M int}",
+			new:  "type hidden int;func(*hidden)M(int){};type T struct{hidden};var V struct{hidden;M int}",
+			want: []string{"breaking type.changed T.M: changed from func() to func(int)"},
+		},
+		"method added despite a shadowing field elsewhere": {
+			old:  "type hidden int;type T struct{hidden};var V struct{hidden;M int}",
+			new:  "type hidden int;func(hidden)M(){};type T struct{hidden};var V struct{hidden;M int}",
+			want: []string{"compatible method.added T.M: added"},
+		},
+		"method shadowed everywhere": {
+			old: "type hidden int;func(hidden)M(){};var V struct{hidden;M int}",
+			new: "type hidden int;func(hidden)M(int){};var V struct{hidden;M int}",
+		},
 		"only one of two enclosing structs loses comparability": {
 			old:  "type hidden struct{x int};var A struct{hidden;Data []int};var B struct{hidden}",
 			new:  "type hidden struct{x []int};var A struct{hidden;Data []int};var B struct{hidden}",

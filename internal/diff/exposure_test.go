@@ -250,6 +250,10 @@ func TestNestedDependencyReplacement(t *testing.T) {
 			"func(Client) Set(interface{ Use(reader) }) {}",
 			"func(Client) Set(interface{ Use(source) }) {}",
 		},
+		"exported replacement": {
+			"func(Client) Use(reader) {}",
+			"func(Client) Use(Source) {}",
+		},
 		"renamed result field": {
 			"func(Client) Box() oldBox { return oldBox{} }",
 			"func(Client) Box() newBox { return newBox{} }",
@@ -280,6 +284,7 @@ func TestNestedDependencyReplacement(t *testing.T) {
 type Client struct{}
 type reader interface{ Read() }
 type source interface{ Read(); Close() }
+type Source interface{ Read(); Close() }
 type oldBox struct{ Next *oldBox; Value reader }
 type newBox struct{ Next *newBox; Value source }
 type oldOuter struct{ oldBox }
@@ -370,14 +375,23 @@ func (client) Use(`+side.param+`) {}
 }
 
 func TestNewDependencyMethodDoesNotReplaceParameter(t *testing.T) {
+	for _, name := range []string{"source", "Source"} {
+		t.Run(name, func(t *testing.T) {
+			checkNewDependencyMethod(t, name)
+		})
+	}
+}
+
+func checkNewDependencyMethod(t *testing.T, name string) {
+	t.Helper()
 	old, current := t.TempDir(), t.TempDir()
 	for _, root := range []string{old, current} {
 		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
 		testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/dep\"\nvar V dep.Client\n")
-		testutil.Write(t, root, "internal/dep/dep.go", "package dep\ntype Client struct{}\ntype reader interface{Read()}\nfunc(Client) Use(reader){}\nfunc Other(source){}\n")
+		testutil.Write(t, root, "internal/dep/dep.go", "package dep\ntype Client struct{}\ntype reader interface{Read()}\nfunc(Client) Use(reader){}\nfunc Other("+name+"){}\n")
 	}
-	testutil.Write(t, old, "internal/dep/source.go", "package dep\ntype source interface{Read()}\n")
-	testutil.Write(t, current, "internal/dep/source.go", "package dep\ntype source interface{Read();Close()}\nfunc(Client) Added(source){}\n")
+	testutil.Write(t, old, "internal/dep/source.go", "package dep\ntype "+name+" interface{Read()}\n")
+	testutil.Write(t, current, "internal/dep/source.go", "package dep\ntype "+name+" interface{Read();Close()}\nfunc(Client) Added("+name+"){}\n")
 	result := analyzeFixturePair(t, old, current, LoadOptions{Scope: Scope{Kind: "module"}}, true)
 	if result.APIChange != Additive || result.Summary != (Counts{Compatible: 1}) || result.DependencySummary.Breaking == 0 {
 		t.Fatalf("first exposure via new method counted as a replacement: %+v", result.Changes)
