@@ -12,6 +12,15 @@ updates:
     commit-message:
       prefix: ci
       include: scope
+    groups:
+      github-actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
 
   - package-ecosystem: gomod
     directory: /
@@ -22,8 +31,16 @@ updates:
     commit-message:
       prefix: build
       include: scope
+    groups:
+      gomod:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
 
-  # The Go toolchain in the container image.
   - package-ecosystem: docker
     directory: /
     schedule:
@@ -33,3 +50,12 @@ updates:
     commit-message:
       prefix: build
       include: scope
+    groups:
+      docker:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
