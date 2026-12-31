@@ -192,7 +192,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 			current, ok := next.(*types.Func)
 			if !ok {
 				rule := "method.value.removed"
-				if receiver != a || (index >= 0 && !hasMethod(old.Type(), false, m.Name())) {
+				if receiver != a {
 					rule = "method.pointer.removed"
 				}
 				removed(rule, m)
