@@ -277,22 +277,31 @@ func runComparison(ctx context.Context, out io.Writer, opts Options) error {
 }
 
 // reportError explains an error that came with a report by the report's
-// diagnostics, which say more than the worker's exit status. Cancellation is
-// kept as is, so that it still exits with 130.
+// diagnostics and unknown findings, which say more than the worker's exit
+// status. Cancellation is kept as is, so that it still exits with 130.
 func reportError(result surface.Result, err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || len(result.Diagnostics) == 0 {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return err
 	}
 	lines := []string{"the analysis is incomplete:"}
 	if result.Status == surface.StatusError {
 		lines[0] = "the analysis failed:"
 	}
+	if unknown := result.Summary.Unknown + result.DependencySummary.Unknown; unknown > 0 {
+		lines = append(lines, fmt.Sprintf("  unclassified API changes: %d; review the unknown findings in the report", unknown))
+	}
 	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Code == diff.NestedModules {
+			continue
+		}
 		line := "  " + diagnostic.Code + ": " + diagnostic.Message
 		if diagnostic.Context != nil {
 			line += " [" + *diagnostic.Context + "]"
 		}
 		lines = append(lines, line)
+	}
+	if len(lines) == 1 {
+		return err
 	}
 	return errors.New(strings.Join(lines, "\n"))
 }

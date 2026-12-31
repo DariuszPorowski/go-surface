@@ -178,7 +178,8 @@ type ModuleMapping struct {
 	// New is the root-relative new module directory, or ".".
 	New string `json:"new"`
 	// BaselineVersion is the released semantic version of Old, such as
-	// "v1.2.3", used for version advice.
+	// "v1.2.3", used for version advice. If it is nil and the old revision is
+	// a release tag, the advice uses the version of the tag.
 	BaselineVersion *string `json:"baselineVersion,omitempty"`
 }
 

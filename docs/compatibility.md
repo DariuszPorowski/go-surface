@@ -16,9 +16,20 @@ breaks that call. Callers can't name the type to instantiate it themselves,
 so go-surface checks type parameters and constraints only on exported
 declarations.
 
+If a public value has type `struct{ hidden }`, callers can't select `hidden`.
+They can use the fields and methods it promotes, and compare the enclosing
+struct if all its fields are comparable. Adding a second promoted method
+with the same name can break an existing call by making it ambiguous.
+
 If your API already returned a dependency's type, removing one of its
 methods can break your callers. If the new version exposes that type for
 the first time, callers couldn't have relied on the method through your API.
+
+The same distinction applies to parameters and promoted fields in your
+package and its dependencies. If `Use` now requires `Close()` as well as
+`Read()`, existing calls can break even if the stricter interface was
+already embedded elsewhere. A new method with that requirement doesn't
+change what existing calls accept.
 
 Use `--compare-imports` (`compare-imports` in the Action) to list
 dependency-only changes separately.
@@ -51,6 +62,11 @@ Each change has a stable rule ID, such as `declaration.removed`, and a class:
 | `informational` | Something outside the API changed, such as the minimum Go version in the `go` directive. |
 | `unknown` | go-surface couldn't classify the change. The check is incomplete and exits with code 2. |
 
+go-surface builds on [`apidiff`](https://pkg.go.dev/golang.org/x/exp/apidiff).
+If that crashes on a package, the report contains an `unknown` finding for
+the package, `apidiff.failed`, along with the changes go-surface found itself.
+A known cause is a type that starts to embed `error`, or a struct that stops.
+
 See the [JSON report reference](report.md) for the details each rule reports.
 
 ## How changes are matched
@@ -59,10 +75,22 @@ go-surface matches declarations by name and Go type identity. An unexported
 field or method belongs to the package that declares it. Two packages can
 both declare `seal()` without sharing that method.
 
+If the module path changes, for example to `/v2`, packages match by their
+place in the module. The new path is one finding (`module.path.changed`).
+
 Adding an interface method usually breaks implementations that lack it.
 Like apidiff, go-surface treats the addition as compatible if the interface
 already has an unexported method declared in its own package. Other
 packages can't declare that method themselves.
+
+For a generic constraint, a new exported method can still reject callers'
+types. For example, `struct{ api.T; api.U }` can inherit `seal()` from `T`
+but have no unambiguous `M()` if both embedded types provide it. Adding
+`M()` to the constraint is therefore breaking. For a new private method,
+go-surface checks whether an embedded field or method can make the new
+name ambiguous. It also checks that the original private method keeps its
+signature and embedding depth. If it can't establish that callers keep
+both methods, it reports a narrower constraint.
 
 If all the unexported methods come from other packages, that exception
 doesn't apply. For example, with `type I interface{ other.Sealed }`, types
@@ -108,15 +136,17 @@ and exits with code 2.
 
 If a private field of `Key[T any]` changes from `T` to `[]T`, you can no
 longer use `Key[int]` as a map key. go-surface reports `type.comparability.lost`.
+For a private type, only instances that callers can obtain count. For example,
+if the API returns only `key[[]int]`, it was never a valid map key.
 If the new requirements are stricter but the search can't establish whether
 an old map key still works, go-surface reports `type.comparability.unqualified`
 and marks the check incomplete.
 
 ## Exceptions
 
-Like [`apidiff`](https://pkg.go.dev/golang.org/x/exp/apidiff) and the
-[Go 1 compatibility promise](https://go.dev/doc/go1compat), the policy treats
-these changes as compatible, although they can break unusual client code:
+Like `apidiff` and the [Go 1 compatibility promise](https://go.dev/doc/go1compat),
+the policy treats these changes as compatible, although they can break
+unusual client code:
 
 - Adding a struct field, which breaks unkeyed struct literals in other
   packages, and changing struct tags.
@@ -132,3 +162,9 @@ these changes as compatible, although they can break unusual client code:
 The comparison covers only the packages, platforms and build tags you select.
 It does not check behavior, performance, reflection, serialization formats
 or binary compatibility (ABI), so keep running your tests.
+
+Build your callers too. The check can miss breaks that depend on field
+order in unkeyed literals or struct conversions, or on client types that
+combine their own methods with unexported methods from an embedded type.
+It can also miss a type that stops satisfying an unchanged inline constraint
+such as `[T interface{ seal() }]`.

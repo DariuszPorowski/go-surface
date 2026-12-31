@@ -36,7 +36,7 @@ func TestTransitivePublicExposure(t *testing.T) {
 	}
 	exposure := PublicExposure(loaded.Packages)
 	for _, name := range []string{"T", "hidden"} {
-		if !exposure["example.com/leaf"][name] {
+		if !exposure["example.com/leaf"][name].Held {
 			t.Fatalf("leaf %s is not exposed with values clients can hold", name)
 		}
 	}
@@ -182,6 +182,27 @@ func TestExposedUnexportedTypesAcrossScopes(t *testing.T) {
 	}
 }
 
+func TestPrivateInstanceSelection(t *testing.T) {
+	old, current := t.TempDir(), t.TempDir()
+	for _, side := range []struct{ root, field string }{{old, "T"}, {current, "[]T"}} {
+		testutil.Write(t, side.root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, side.root, "internal/dep/dep.go", "package dep\ntype g[T any] struct{ v "+side.field+" }\nfunc New[T any]() g[T] { return g[T]{} }\n")
+		for file, decl := range map[string]string{
+			"slice.go": "var A = dep.New[[]int]()", "int.go": "var B = dep.New[int]()",
+			"any.go": "var V = dep.New[any]()", "interface.go": "var W = dep.New[interface{ M() }]()",
+		} {
+			testutil.Write(t, side.root, file, "package api\nimport \"example.com/api/internal/dep\"\n"+decl+"\n")
+		}
+	}
+	for file, want := range map[string]APIChange{"slice.go": None, "int.go": Breaking, "any.go": Breaking, "interface.go": Breaking} {
+		scope := Scope{Kind: "file", FileMode: new("package"), Selectors: Selectors{Files: []string{file}}}
+		result := analyzeFixturePair(t, old, current, LoadOptions{Scope: scope}, false)
+		if result.APIChange != want || (want == Breaking && (len(result.Changes) != 1 || result.Changes[0].RuleID != "type.comparability.lost")) {
+			t.Errorf("%s: want %s, got %s: %+v", file, want, result.APIChange, result.Changes)
+		}
+	}
+}
+
 func TestDependencyInventoryExcludesCommands(t *testing.T) {
 	oldRoot, newRoot := t.TempDir(), t.TempDir()
 	for _, root := range []string{oldRoot, newRoot} {
@@ -197,21 +218,201 @@ func TestDependencyInventoryExcludesCommands(t *testing.T) {
 	}
 }
 
+func TestReplacedDependencyType(t *testing.T) {
+	for name, extra := range map[string]struct{ old, new, common string }{
+		"new":      {},
+		"existing": {old: "type source interface{ Read() }\n"},
+		"retained": {old: "type source interface{ Read() }\n", new: "type reader interface{ Read() }\n"},
+		"still exposed": {new: "type reader interface{ Read() }\n",
+			common: "import \"iter\"\nfunc (Client) Readers() iter.Seq[reader] { return nil }\n"},
+	} {
+		roots := make([]string, 2)
+		for i, source := range []string{"type reader interface{ Read() }\nfunc (Client) Use(reader) {}\n" + extra.old, "type source interface{ Read(); Close() }\nfunc (Client) Use(source) {}\n" + extra.new} {
+			roots[i] = t.TempDir()
+			testutil.Write(t, roots[i], "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+			testutil.Write(t, roots[i], "api.go", "package api\nimport \"example.com/api/internal/dep\"\nfunc New() dep.Client { return dep.Client{} }\n")
+			testutil.Write(t, roots[i], "internal/dep/dep.go", "package dep\n"+extra.common+"type Client struct{}\n"+source)
+		}
+		result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, false)
+		if len(result.Changes) != 1 || result.Changes[0].RuleID != "interface.method.added" || result.Changes[0].Origin != Exposed || result.APIChange != Breaking {
+			t.Errorf("%s interface with another method: %+v", name, result.Changes)
+		}
+	}
+}
+
+func TestNestedDependencyReplacement(t *testing.T) {
+	for name, use := range map[string][2]string{
+		"unnamed result": {
+			"func(Client) Get() interface{ Use(reader) } { return nil }",
+			"func(Client) Get() interface{ Use(source) } { return nil }",
+		},
+		"unnamed parameter": {
+			"func(Client) Set(interface{ Use(reader) }) {}",
+			"func(Client) Set(interface{ Use(source) }) {}",
+		},
+		"exported replacement": {
+			"func(Client) Use(reader) {}",
+			"func(Client) Use(Source) {}",
+		},
+		"renamed result field": {
+			"func(Client) Box() oldBox { return oldBox{} }",
+			"func(Client) Box() newBox { return newBox{} }",
+		},
+		"promoted result field": {
+			"func(Client) Box() oldOuter { return oldOuter{} }",
+			"func(Client) Box() newOuter { return newOuter{} }",
+		},
+		"renamed result method": {
+			"func(Client) Get() *oldClient { return nil }",
+			"func(Client) Get() *newClient { return nil }",
+		},
+		"promoted pointer method on anonymous result": {
+			"func(Client) Get() struct{ oldClient } { panic(0) }",
+			"func(Client) Get() struct{ newClient } { panic(0) }",
+		},
+		"promoted value method on anonymous result": {
+			"func(Client) Get() struct{ oldValue } { panic(0) }",
+			"func(Client) Get() struct{ newValue } { panic(0) }",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			roots := [2]string{t.TempDir(), t.TempDir()}
+			for i, root := range roots {
+				testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+				testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/dep\"\nvar V dep.Client\n")
+				testutil.Write(t, root, "internal/dep/dep.go", `package dep
+type Client struct{}
+type reader interface{ Read() }
+type source interface{ Read(); Close() }
+type Source interface{ Read(); Close() }
+type oldBox struct{ Next *oldBox; Value reader }
+type newBox struct{ Next *newBox; Value source }
+type oldOuter struct{ oldBox }
+type newOuter struct{ newBox }
+type oldClient struct{}
+type newClient struct{}
+func (*oldClient) Use(reader) {}
+func (*newClient) Use(source) {}
+type oldValue int
+type newValue int
+func (oldValue) Use(reader) {}
+func (newValue) Use(source) {}
+`+use[i]+"\n")
+			}
+			result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, false)
+			if len(result.Changes) != 1 || result.APIChange != Breaking || result.Changes[0].Origin != Exposed ||
+				result.Changes[0].RuleID != "interface.method.added" || result.Changes[0].Details.Member == nil || *result.Changes[0].Details.Member != "Close" {
+				t.Fatalf("expected an exposed Close requirement: %+v", result.Changes)
+			}
+		})
+	}
+}
+
+func TestEmbeddedDependencyInterface(t *testing.T) {
+	for _, tc := range []struct {
+		name, old, current string
+		want               APIChange
+	}{
+		{"existing use", "func(Client) Use(reader){}", "func(Client) Use(source){}", Breaking},
+		{"new use", "", "func(Client) Added(source){}", Additive},
+		{"shadowed field", "func(Client) Box() oldBox { panic(0) }", "func(Client) Box() newBox { panic(0) }", Additive},
+		{"ambiguous field", "func(Client) Box() oldPair { panic(0) }", "func(Client) Box() newPair { panic(0) }", Additive},
+		{"shadowed method", "func(Client) Get() struct{methodOld; Use int} { panic(0) }", "func(Client) Get() struct{methodNew; Use int} { panic(0) }", Additive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roots := [2]string{t.TempDir(), t.TempDir()}
+			for i, root := range roots {
+				testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+				testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/dep\"\nvar V dep.Client\n")
+				testutil.Write(t, root, "internal/dep/dep.go", `package dep
+type Client struct{}
+type reader interface{ Read() }
+type source interface{ Read(); `+[]string{"", "Close()"}[i]+` }
+func(Client) New() struct{ source } { panic(0) }
+type hiddenOld struct{ Value reader }
+type hiddenNew struct{ Value source }
+type methodOld struct{}
+type methodNew struct{}
+func (*methodOld) Use(reader) {}
+func (*methodNew) Use(source) {}
+type oldBox struct{ hiddenOld; Value int }
+type newBox struct{ hiddenNew; Value int }
+type other struct{ Value int }
+type oldPair struct{ hiddenOld; other }
+type newPair struct{ hiddenNew; other }
+`+[]string{tc.old, tc.current}[i]+"\n")
+			}
+			result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, false)
+			if result.APIChange != tc.want {
+				t.Fatalf("want %s, got %s: %+v", tc.want, result.APIChange, result.Changes)
+			}
+			if tc.want == Breaking && (len(result.Changes) != 1 || result.Changes[0].RuleID != "interface.method.added" ||
+				result.Changes[0].Origin != Exposed || result.Changes[0].Details.Member == nil || *result.Changes[0].Details.Member != "Close") {
+				t.Fatalf("expected just the new Close requirement: %+v", result.Changes)
+			}
+		})
+	}
+}
+
+func TestReplacedDependencyTypeOnPrivateReceiver(t *testing.T) {
+	old, current := t.TempDir(), t.TempDir()
+	for _, side := range []struct{ root, param string }{{old, "reader"}, {current, "source"}} {
+		testutil.Write(t, side.root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, side.root, "api.go", "package api\nimport \"example.com/api/internal/dep\"\nvar V = dep.New()\n")
+		testutil.Write(t, side.root, "internal/dep/dep.go", `package dep
+type client struct{}
+func New() client { return client{} }
+type reader interface{ Read() }
+type source interface{ Read(); Close() }
+func (client) Use(`+side.param+`) {}
+`)
+	}
+	result := analyzeFixturePair(t, old, current, LoadOptions{Scope: Scope{Kind: "module"}}, true)
+	if len(result.Changes) != 1 || result.Changes[0].Origin != Exposed || result.Changes[0].RuleID != "interface.method.added" ||
+		result.APIChange != Breaking || result.DependencySummary.Breaking != 0 {
+		t.Fatalf("missed new Close requirement on V.Use: %+v", result.Changes)
+	}
+}
+
+func TestNewDependencyMethodDoesNotReplaceParameter(t *testing.T) {
+	for _, name := range []string{"source", "Source"} {
+		t.Run(name, func(t *testing.T) {
+			checkNewDependencyMethod(t, name)
+		})
+	}
+}
+
+func checkNewDependencyMethod(t *testing.T, name string) {
+	t.Helper()
+	old, current := t.TempDir(), t.TempDir()
+	for _, root := range []string{old, current} {
+		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+		testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/dep\"\nvar V dep.Client\n")
+		testutil.Write(t, root, "internal/dep/dep.go", "package dep\ntype Client struct{}\ntype reader interface{Read()}\nfunc(Client) Use(reader){}\nfunc Other("+name+"){}\n")
+	}
+	testutil.Write(t, old, "internal/dep/source.go", "package dep\ntype "+name+" interface{Read()}\n")
+	testutil.Write(t, current, "internal/dep/source.go", "package dep\ntype "+name+" interface{Read();Close()}\nfunc(Client) Added("+name+"){}\n")
+	result := analyzeFixturePair(t, old, current, LoadOptions{Scope: Scope{Kind: "module"}}, true)
+	if result.APIChange != Additive || result.Summary != (Counts{Compatible: 1}) || result.DependencySummary.Breaking == 0 {
+		t.Fatalf("first exposure via new method counted as a replacement: %+v", result.Changes)
+	}
+}
+
 func TestDependencyFirstExposed(t *testing.T) {
 	old, current := t.TempDir(), t.TempDir()
 	for _, root := range []string{old, current} {
 		testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
 		testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/internal/box\"\nfunc Keep(){ _ = box.T{} }\n")
 	}
-	testutil.Write(t, old, "internal/box/box.go", "package box\ntype T struct{}\nfunc(T) Close(){}\n")
-	testutil.Write(t, current, "internal/box/box.go", "package box\ntype T struct{}\n")
+	testutil.Write(t, old, "internal/box/box.go", "package box\ntype T struct{}\nfunc(T) Close(){}\ntype reader interface{ Read() }\nfunc(T) Use(reader){}\n")
+	testutil.Write(t, current, "internal/box/box.go", "package box\ntype T struct{}\ntype source interface{ Read(); Seek() }\nfunc(T) Use(source){}\n")
 	testutil.Write(t, current, "new.go", "package api\nimport \"example.com/api/internal/box\"\nfunc Added() box.T { return box.T{} }\n")
 	for _, inventory := range []bool{false, true} {
 		r := analyzeFixturePair(t, old, current, LoadOptions{Scope: Scope{Kind: "module"}}, inventory)
 		if r.APIChange != Additive || r.Modules[0].MinimumAPIBump != "minor" || r.Summary != (Counts{Compatible: 1}) {
 			t.Fatalf("previously private dependency counted as public: %+v", r.Changes)
 		}
-		if (r.DependencySummary.Breaking == 1) != inventory || (r.ExitCode() == 1) != inventory {
+		if (r.DependencySummary.Breaking == 2) != inventory || (r.ExitCode() == 1) != inventory {
 			t.Fatalf("inventory=%t: %+v", inventory, r)
 		}
 	}

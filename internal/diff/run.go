@@ -42,10 +42,10 @@ func (r Request) Validate() error {
 		return errors.New("scope must be module, package or file")
 	}
 	if scope.Kind != "file" && (scope.FileMode != nil || len(scope.Selectors.Files)+len(r.Load.IsolatedOld)+len(r.Load.IsolatedNew) != 0) {
-		return errors.New("file selectors/file mode conflict with non-file scope")
+		return errors.New("file selectors and file mode need the file scope (--scope file)")
 	}
 	if scope.Kind != "package" && len(scope.Selectors.Packages) != 0 {
-		return errors.New("package selectors conflict with non-package scope")
+		return errors.New("package selectors need the package scope (--scope package)")
 	}
 	if scope.Kind == "package" && len(scope.Selectors.Packages) == 0 {
 		return errors.New("package scope requires package selectors")

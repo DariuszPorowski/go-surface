@@ -44,6 +44,11 @@ passes only if the full qualification workflow succeeds.
 After each major Go release, update `minimumGo` in `internal/diff/load.go`,
 the `go` directive in `go.mod` and the minimum version in the docs together.
 
+To update [apidiff](https://pkg.go.dev/golang.org/x/exp/apidiff), run
+`go get golang.org/x/exp@latest`. Dependabot can't, because the module has no
+tagged versions. `internal/compat` works around some of its bugs, so check
+whether the comments there still apply.
+
 A `vX.Y.Z` tag starts the [release workflow](.github/workflows/release.yml).
 The commit must have passed CI on a push to `main`.
 

@@ -115,6 +115,26 @@ func counts(c diff.Counts) string {
 	return fmt.Sprintf("%d breaking, %d compatible, %d informational, %d unknown", c.Breaking, c.Compatible, c.Informational, c.Unknown)
 }
 
+// source describes one side of the comparison by its requested revision and
+// the commit compared, or by the fingerprint of a directory's contents.
+func source(input diff.Input) string {
+	short := func(id string) string { return id[:min(12, len(id))] }
+	name, id := "local directory", short(input.ID)
+	if anchor := input.AnchorID; anchor != nil {
+		name = input.Requested.Ref
+		if name == "" || strings.EqualFold(name, *anchor) {
+			name = short(*anchor)
+		}
+		if *anchor != input.ID {
+			id = "merge base " + id
+		}
+	}
+	if name == id {
+		return name
+	}
+	return name + " (" + id + ")"
+}
+
 // renderHuman presents a canonical result as text or Markdown: a summary,
 // then each module's version advice and module-level changes, then the
 // changes of each package, most severe first, then diagnostics. Every
@@ -146,8 +166,14 @@ func renderHuman(w io.Writer, result diff.Result, printCompatible, md bool) {
 	if md {
 		fmt.Fprint(&out, "## Go API compatibility\n\n")
 	}
+	contexts := make([]string, len(result.Contexts))
+	for i, context := range result.Contexts {
+		contexts[i] = literal(context.ID)
+	}
 	summary := []string{
 		fmt.Sprintf("Status: %s; public API: %s; scope: %s", result.Status, result.APIChange, result.Scope.Kind),
+		"Compared: " + literal(source(result.Inputs.Old)) + " with " + literal(source(result.Inputs.New)),
+		"Build contexts: " + strings.Join(contexts, ", "),
 		"Public changes: " + counts(result.Summary),
 	}
 	if result.Policy.CompareImports || result.DependencySummary != (diff.Counts{}) {

@@ -29,6 +29,9 @@ type settings struct {
 // stopped, it reports an error and keeps the copies. The executable must call
 // [RunWorker] at the start of main; pass the result of [os.Executable] to
 // reuse the current program.
+//
+// It also keeps the standard output of the calling process clean. The analysis
+// uses golang.org/x/exp/apidiff, which can print debugging lines there.
 func WithWorker(executable string) Option {
 	return optionFunc(func(s *settings) { s.worker, s.useWorker = executable, true })
 }

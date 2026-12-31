@@ -58,27 +58,28 @@ func TestGitURLSources(t *testing.T) {
 	fixtureGit(t, root, "", "update-ref", "refs/tags/lightweight", old)
 	fixtureGit(t, root, "", "update-ref", "refs/heads/ambiguous", head)
 	fixtureGit(t, root, "", "update-ref", "refs/tags/ambiguous", old)
+	fixtureGit(t, root, "", "update-ref", "refs/heads/v0.3.0", head)
 	fixtureGit(t, root, "", "update-server-info")
 	before := testutil.Fingerprint(t, root)
 	server := httptest.NewServer(backend.New(transport.NewFilesystemLoader(osfs.New(root), false)))
 	defer server.Close()
 	for name, repository := range map[string]string{"file": testutil.FileURL(t, root), "http": server.URL + "/"} {
 		t.Run(name, func(t *testing.T) {
-			for _, tc := range []struct{ ref, id string }{
-				{"HEAD", head}, {"fixture", head}, {"topic/nested", head},
-				{"v1", old}, {"lightweight", old}, {"refs/tags/v1", old},
-				{"refs/heads/fixture", head}, {"refs/pull/42/head", head},
-				{"refs/heads/ambiguous", head}, {"refs/tags/ambiguous", old},
-				{old, old},
+			for _, tc := range []struct{ ref, id, tag string }{
+				{"HEAD", head, ""}, {"fixture", head, ""}, {"topic/nested", head, ""}, {"v0.3.0", head, ""},
+				{"v1", old, "v1"}, {"lightweight", old, "lightweight"}, {"refs/tags/v1", old, "v1"},
+				{"refs/heads/fixture", head, ""}, {"refs/pull/42/head", head, ""},
+				{"refs/heads/ambiguous", head, ""}, {"refs/tags/ambiguous", old, "ambiguous"},
+				{old, old, ""},
 			} {
 				t.Run(tc.ref, func(t *testing.T) {
 					a, b, cleanup, err := ResolvePair(t.Context(), Source{"git", repository, tc.ref}, Source{"git", root, head}, "direct")
 					if err != nil {
 						t.Fatal(err)
 					}
-					if a.Input.ID != tc.id || *a.Input.AnchorID != tc.id || a.Input.Requested.Ref != tc.ref ||
+					if a.Input.ID != tc.id || *a.Input.AnchorID != tc.id || a.Input.Requested.Ref != tc.ref || a.Tag != tc.tag ||
 						a.Input.Requested.Root != "old" || b.Input.ID != head {
-						t.Fatalf("wrong ref identity: %+v %+v", a.Input, b.Input)
+						t.Fatalf("wrong ref identity: %+v %+v", a, b.Input)
 					}
 					data, err := os.ReadFile(filepath.Join(a.Root, "api.go"))
 					value := "= 2"
@@ -113,6 +114,25 @@ func TestGitURLSources(t *testing.T) {
 	}
 	if after := testutil.Fingerprint(t, root); before != after {
 		t.Fatal("URL comparison modified its source repository")
+	}
+}
+
+func TestRemoteTagNamedAfterCommit(t *testing.T) {
+	root, old, _ := fixtureRepo(t)
+	tag := "refs/tags/" + old
+	fixtureGit(t, root, "", "update-ref", tag, old)
+	server := httptest.NewServer(backend.New(transport.NewFilesystemLoader(osfs.New(root), false)))
+	defer server.Close()
+	url := server.URL + "/"
+	a, b, cleanup, err := ResolvePair(t.Context(), Source{"git", url, tag}, Source{"git", url, old}, "direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if a.Tag != old || b.Tag != "" || a.Input.ID != old || b.Input.ID != old {
+		t.Fatalf("tag and object lost their distinct identities: %+v %+v", a, b)
 	}
 }
 
@@ -158,6 +178,7 @@ func TestGitURLPairsAndMergeBase(t *testing.T) {
 	tree := fixtureGit(t, other, "", "rev-parse", head+"^{tree}")
 	fork := fixtureGit(t, other, "fork\n", "commit-tree", tree, "-p", old)
 	fixtureGit(t, other, "", "update-ref", "refs/heads/topic", fork)
+	fixtureGit(t, root, "", "update-ref", "refs/tags/latest", head)
 	file := testutil.FileURL(t, root)
 	forkURL := testutil.FileURL(t, other)
 	for _, tc := range []struct {
@@ -165,23 +186,26 @@ func TestGitURLPairsAndMergeBase(t *testing.T) {
 		old, new   Source
 		wantOld    string
 		wantNew    string
+		wantTag    string
 	}{
-		{"same-url", "direct", Source{"git", file, "v1"}, Source{"git", file, "HEAD"}, old, head},
-		{"same-url-merge-base", "merge-base", Source{"git", file, "HEAD"}, Source{"git", file, "v1"}, old, old},
-		{"url-to-directory", "direct", Source{"git", file, "v1"}, Source{"directory", root, ""}, old, ""},
-		{"directory-to-url", "direct", Source{"directory", root, ""}, Source{"git", file, "HEAD"}, "", head},
-		{"local-to-url", "direct", Source{"git", root, "v1"}, Source{"git", file, "HEAD"}, old, head},
-		{"fork-urls", "merge-base", Source{"git", file, "HEAD"}, Source{"git", forkURL, "topic"}, old, fork},
-		{"fork-url-local", "merge-base", Source{"git", file, "HEAD"}, Source{"git", other, "topic"}, old, fork},
-		{"fork-local-url", "merge-base", Source{"git", root, "HEAD"}, Source{"git", forkURL, "topic"}, old, fork},
+		{"same-url", "direct", Source{"git", file, "v1"}, Source{"git", file, "HEAD"}, old, head, "v1"},
+		{"same-url-merge-base", "merge-base", Source{"git", file, "HEAD"}, Source{"git", file, "v1"}, old, old, ""},
+		{"url-to-directory", "direct", Source{"git", file, "v1"}, Source{"directory", root, ""}, old, "", "v1"},
+		{"directory-to-url", "direct", Source{"directory", root, ""}, Source{"git", file, "HEAD"}, "", head, ""},
+		{"local-to-url", "direct", Source{"git", root, "v1"}, Source{"git", file, "HEAD"}, old, head, "v1"},
+		{"fork-urls", "merge-base", Source{"git", file, "HEAD"}, Source{"git", forkURL, "topic"}, old, fork, ""},
+		{"fork-url-local", "merge-base", Source{"git", file, "HEAD"}, Source{"git", other, "topic"}, old, fork, ""},
+		{"fork-local-url", "merge-base", Source{"git", root, "HEAD"}, Source{"git", forkURL, "topic"}, old, fork, ""},
+		{"tag-at-merge-base", "merge-base", Source{"git", root, "v1"}, Source{"git", other, "topic"}, old, fork, "v1"},
+		{"fork-tag-after-merge-base", "merge-base", Source{"git", root, "latest"}, Source{"git", other, "topic"}, old, fork, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b, cleanup, err := ResolvePair(t.Context(), tc.old, tc.new, tc.mode)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.wantOld != "" && a.Input.ID != tc.wantOld || tc.wantNew != "" && b.Input.ID != tc.wantNew {
-				t.Fatalf("wrong effective commits: %+v %+v", a.Input, b.Input)
+			if tc.wantOld != "" && a.Input.ID != tc.wantOld || tc.wantNew != "" && b.Input.ID != tc.wantNew || a.Tag != tc.wantTag {
+				t.Fatalf("wrong effective commits: %+v %+v", a, b.Input)
 			}
 			if strings.HasPrefix(tc.name, "fork-") && *a.Input.AnchorID != head {
 				t.Fatal("merge-base lost requested anchor")
@@ -202,6 +226,20 @@ func TestGitURLSHA256(t *testing.T) {
 	id := fixtureGit(t, root, "sha256\n", "commit-tree", tree)
 	fixtureGit(t, root, "", "update-ref", "refs/heads/topic", id)
 	fixtureGit(t, root, "", "symbolic-ref", "HEAD", "refs/heads/topic")
+	for _, n := range []int{39, 40, 41, 42, 48, 63} {
+		ref := strings.ToUpper(id[:n])
+		a, _, cleanup, err := ResolvePair(t.Context(), Source{"git", root, ref}, Source{"git", root, "HEAD"}, "direct")
+		if err != nil {
+			t.Errorf("%d-digit SHA-256 prefix: %v", n, err)
+			continue
+		}
+		if err := cleanup(); err != nil {
+			t.Fatal(err)
+		}
+		if a.Input.ID != id {
+			t.Errorf("%d-digit SHA-256 prefix selected %s, want %s", n, a.Input.ID, id)
+		}
+	}
 	for _, ref := range []string{"HEAD", "topic", id} {
 		a, b, cleanup, err := ResolvePair(t.Context(), Source{"git", testutil.FileURL(t, root), ref}, Source{"git", root, id}, "direct")
 		if err != nil {

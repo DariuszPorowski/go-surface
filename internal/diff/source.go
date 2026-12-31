@@ -21,8 +21,10 @@ import (
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/storage"
+	"github.com/go-git/go-git/v6/storage/filesystem"
 )
 
 type Source struct {
@@ -34,6 +36,9 @@ type Source struct {
 type Snapshot struct {
 	Root  string
 	Input Input
+	// Tag is the name of the tag that was requested, or empty if the snapshot
+	// has another commit, such as the merge base.
+	Tag string
 }
 
 // go-git's revision and history walkers have no context parameter. Guard their
@@ -62,6 +67,23 @@ func openGitRepository(root string) (*git.Repository, error) {
 		return nil, fmt.Errorf("open Git repository without fetching: %w", err)
 	}
 	return repository, nil
+}
+
+// objectIDs returns the IDs of the objects that start with an abbreviated ID.
+func objectIDs(store storage.Storer, abbreviated string) ([]plumbing.Hash, error) {
+	index, ok := store.(*filesystem.Storage)
+	if !ok {
+		return nil, errors.New("this repository does not support abbreviated commit IDs")
+	}
+	// go-git limits loose-object searches to 20 bytes even for SHA-256.
+	// Filter the candidates below using every digit, including an odd one.
+	n := min(len(abbreviated)&^1, formatcfg.SHA1.HexSize())
+	prefix, err := hex.DecodeString(abbreviated[:n])
+	if err != nil {
+		return nil, err
+	}
+	ids, err := index.HashesWithPrefix(prefix)
+	return slices.DeleteFunc(ids, func(id plumbing.Hash) bool { return !strings.HasPrefix(id.String(), strings.ToLower(abbreviated)) }), err
 }
 
 func resolveCommit(ctx context.Context, repository *git.Repository, ref string) (*object.Commit, error) {
@@ -93,26 +115,23 @@ func resolveCommit(ctx context.Context, repository *git.Repository, ref string) 
 	// go-git chooses the first hash/ref match. Our source policy rejects
 	// ambiguous names and abbreviated object IDs instead.
 	hexPrefix := len(base) >= 4 && len(base) <= 64 && strings.Trim(base, "0123456789abcdefABCDEF") == ""
+	var abbreviated []plumbing.Hash
 	if hexPrefix && !plumbing.IsHash(base) {
-		objects, err := repository.Storer.IterEncodedObjects(plumbing.AnyObject)
-		if err != nil {
+		var err error
+		if abbreviated, err = objectIDs(repository.Storer, base); err != nil {
 			return nil, err
 		}
-		err = objects.ForEach(func(o plumbing.EncodedObject) error {
-			if strings.HasPrefix(o.Hash().String(), strings.ToLower(base)) {
-				matches++
-			}
-			return ctx.Err()
-		})
-		if err != nil {
-			return nil, err
-		}
+		matches += len(abbreviated)
 	}
 	if matches > 1 || (matches > 0 && plumbing.IsHash(base)) {
 		return nil, fmt.Errorf("resolve revision %q: ambiguous revision; use a fully qualified ref or commit identity", ref)
 	}
 	if matches == 0 && !plumbing.IsHash(base) {
 		return nil, fmt.Errorf("resolve revision %q: reference or commit not found (required history may need fetch-depth: 0)", ref)
+	}
+	if len(abbreviated) == 1 {
+		// go-git would read every object to expand the ID again.
+		base = abbreviated[0].String()
 	}
 	reader := &git.Repository{Storer: gitReadStorage{repository.Storer, ctx}}
 	id, err := reader.ResolveRevision(plumbing.Revision(base))
@@ -197,6 +216,7 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 	repositories := make([]*git.Repository, 2)
 	remotes := map[string]*git.Repository{}
 	anchors := make([]*object.Commit, 2)
+	var tags [2]string
 	for i, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return empty, empty, cleanup, err
@@ -205,7 +225,9 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 			ref := source.Ref
 			if remote, _ := gitURL(source.Root); remote {
 				prior := remotes[source.Root]
-				repositories[i], ref, err = fetchSource(ctx, source, filepath.Join(owned, fmt.Sprintf("repository-%d", i)), prior)
+				var fetched fetchedRevision
+				repositories[i], fetched, err = fetchSource(ctx, source, filepath.Join(owned, fmt.Sprintf("repository-%d", i)), prior)
+				ref, tags[i] = fetched.id, fetched.tag
 				if repositories[i] != nil && prior == nil {
 					opened = append(opened, repositories[i])
 					remotes[source.Root] = repositories[i]
@@ -214,6 +236,10 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 				repositories[i], err = openGitRepository(source.Root)
 				if repositories[i] != nil {
 					opened = append(opened, repositories[i])
+					tag := strings.TrimPrefix(source.Ref, "refs/tags/")
+					if _, tagErr := repositories[i].Reference(plumbing.NewTagReferenceName(tag), false); tagErr == nil {
+						tags[i] = tag
+					}
 				}
 			}
 			if err != nil {
@@ -261,7 +287,10 @@ func ResolvePair(ctx context.Context, old, new Source, mode string) (a Snapshot,
 		if err != nil {
 			return empty, empty, cleanup, err
 		}
-		snapshots[i] = Snapshot{root, input}
+		snapshots[i] = Snapshot{Root: root, Input: input}
+		if source.Kind == "git" && *input.AnchorID == input.ID {
+			snapshots[i].Tag = tags[i]
+		}
 	}
 	return snapshots[0], snapshots[1], cleanup, nil
 }

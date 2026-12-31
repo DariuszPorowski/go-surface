@@ -16,11 +16,13 @@ requires a second argument, so calls like `Hello("Sam")` no longer compile.
 ```console
 $ gsfc v1.2.3
 Status: complete; public API: breaking; scope: module
+Compared: v1.2.3 (3aaf9d894548) with HEAD (c3265d143558)
+Build contexts: linux-amd64-cgofalse
 Public changes: 1 breaking, 2 compatible, 0 informational, 0 unknown
 
 Module . (example.com/greet)
   Minimum API bump: major (whole-module)
-  Caveats: api-only-not-behavioral-or-numerical, baseline-version-unverified
+  Caveats: api-only-not-behavioral-or-numerical
 
 example.com/greet
   breaking: Hello: changed from func(string) string to func(string, Options) string [type.changed]
@@ -39,11 +41,12 @@ go install github.com/dariuszporowski/go-surface/cmd/gsfc@latest
 ```
 
 > [!IMPORTANT]
-> The default check in [v0.2.0](https://github.com/dariuszporowski/go-surface/tree/v0.2.0)
-> can pass even when the old module is missing or a change to a generic
-> type or function breaks callers. For both fixes, run `go install ./cmd/gsfc`
-> from a go-surface checkout on `main`. Keep building the projects that
-> depend on your module.
+> The default check in [v0.3.0](https://github.com/dariuszporowski/go-surface/tree/v0.3.0)
+> and earlier can pass even when an interface loses methods because it stops
+> embedding another one, or a field changes from a generic type to a basic
+> type such as `int`. `--compare-imports` fails for most modules. For the
+> fixes, run `go install ./cmd/gsfc` from a go-surface checkout on `main`.
+> Keep building the projects that depend on your module.
 
 If your shell can't find `gsfc`, add Go's binary directory to `PATH`.
 That's `GOBIN` if set, otherwise the `bin` directory under `go env GOPATH`.
@@ -154,9 +157,10 @@ check in an environment without networking.
 ### Choose what to analyze
 
 By default, go-surface checks the modules listed in each version's `go.work`.
-If there's no workspace, it checks the root module. `--module path/to/module`
-replaces that selection. List every module you want to check, for example
-`--module . --module tools` for the root and the nested tools module.
+If there's no workspace, it checks the root module and names any nested
+modules it skipped. `--module path/to/module` replaces that selection. List
+every module you want to check, for example `--module . --module tools` for
+the root and the nested tools module.
 
 go-surface skips `main` and test-only packages. Use `--include-internal`
 to check `internal` packages directly. Internal types exposed through the
@@ -213,9 +217,9 @@ steps yourself. go-surface never runs `go generate`.
 
 ### Modules and replace directives
 
-Use `--mapping mapping.json` when a module moves or you want version advice
-based on a specific release. A mapping is required for a local `replace`
-path in `go.mod` that points outside the repository:
+Use `--mapping mapping.json` when a module moves or the old revision isn't
+the release tag that version advice should start from. A mapping is required
+for a local `replace` path in `go.mod` that points outside the repository:
 
 ```json
 {
@@ -229,15 +233,19 @@ path in `go.mod` that points outside the repository:
 ```
 
 - `modules` pairs directories relative to each version's root. `key` names
-  the pair in reports. Set `baselineVersion` so the advice accounts for
-  `v0` and prereleases. Don't combine module mappings with `--module`.
+  the pair in reports. Don't combine module mappings with `--module`.
+- `baselineVersion` lets the advice account for `v0` and prereleases. You
+  don't need it if the old revision is a release tag such as `v0.3.0` or,
+  for the module in `tools`, `tools/v0.3.0`.
 - `replacements` maps each `replace` path in the old and new `go.mod` to a
   local directory. Go uses `replace` directives from every workspace member,
   so map all external paths even when checking just one module.
 - A local `replace` in `go.work` must point inside the source tree. An
   external directory mapping applies to `go.mod`, not `go.work`.
 
-go-surface treats a module path change as breaking. It doesn't infer renames.
+go-surface reports a new module path, such as one that gains `/v2`, as one
+breaking change and compares the packages at the same place in the module.
+It doesn't infer other renames.
 
 </details>
 
@@ -505,8 +513,9 @@ os.Exit(result.ExitCode()) // 0, 1 or 2, as for gsfc
   wrap `surface.ErrInvalidRequest`.
 - `Compare` is safe for concurrent use and never modifies the request or
   sources.
-- Analysis runs in the calling process by default. To use a child process
-  with `surface.WithWorker`, call `surface.RunWorker` at the start of `main`:
+- Analysis runs in the calling process by default and can print debugging
+  lines to standard output. To use a child process with `surface.WithWorker`,
+  call `surface.RunWorker` at the start of `main`:
 
   ```go
   func main() {

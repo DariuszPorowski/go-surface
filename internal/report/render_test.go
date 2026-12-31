@@ -99,6 +99,25 @@ func TestLiteral(t *testing.T) {
 	}
 }
 
+func gitInput(ref, anchor, id string) diff.Input {
+	return diff.Input{Kind: "git", Requested: diff.SourceRequest{Root: "old", Ref: ref}, AnchorID: new(strings.Repeat(anchor, 40)), ID: strings.Repeat(id, 40)}
+}
+
+func TestSource(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	for want, input := range map[string]diff.Input{
+		"main (aaaaaaaaaaaa)":                    gitInput("main", "a", "a"),
+		"main (merge base bbbbbbbbbbbb)":         gitInput("main", "a", "b"),
+		"aaaaaaaaaaaa":                           gitInput(commit, "a", "a"),
+		"aaaaaaaaaaaa (merge base bbbbbbbbbbbb)": gitInput(commit, "a", "b"),
+		"local directory (cccccccccccc)":         {Kind: "directory", ID: strings.Repeat("c", 64)},
+	} {
+		if got := source(input); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
 // presentationFixture has a merged two-context finding, a finding in one
 // context, a module-level finding and an exposed dependency.
 func presentationFixture(t *testing.T) diff.Result {
@@ -110,6 +129,7 @@ func presentationFixture(t *testing.T) diff.Result {
 	result.Contexts = append(result.Contexts, diff.BuildContext{ID: "linux-386-cgofalse", GoVersion: "go1.27.0", GOOS: "linux", GOARCH: "386", Tags: []string{}})
 	result.Coverage.Requested, result.Coverage.Analyzed = 2, 2
 	result.Modules[0].NewPath = new("example.com/api")
+	result.Inputs.Old = gitInput("v1.2.3", "a", "a")
 	change := func(rule string, class diff.Compatibility, pkg, symbol, member *string, origin diff.Origin, reason string, contexts ...string) diff.Change {
 		return diff.Change{RuleID: rule, Compatibility: class, Module: ".", Package: pkg, Symbol: symbol, Origin: origin,
 			Contexts: contexts, Details: diff.Details{Member: member}, Reason: reason}
@@ -141,6 +161,8 @@ func TestHumanPresentation(t *testing.T) {
 		want   string
 	}{
 		{"text", true, `Status: complete; public API: breaking; scope: module
+Compared: v1.2.3 (aaaaaaaaaaaa) with local directory (new-fingerpr)
+Build contexts: host, linux-386-cgofalse
 Public changes: 2 breaking, 1 compatible, 1 informational, 0 unknown
 
 Module . (example.com/api)
@@ -158,6 +180,8 @@ example.com/dep (exposed dependency)
 		{"markdown", false, `## Go API compatibility
 
 - Status: complete; public API: breaking; scope: module
+- Compared: v1.2.3 (aaaaaaaaaaaa) with local directory (new-fingerpr)
+- Build contexts: host, linux-386-cgofalse
 - Public changes: 2 breaking, 1 compatible, 1 informational, 0 unknown
 
 ### Module . (example.com/api)

@@ -152,26 +152,30 @@ func remoteRevision(ctx context.Context, source Source, options []client.Option)
 	return matchedRef, id, nil
 }
 
-func fetchSource(ctx context.Context, source Source, root string, repository *git.Repository) (*git.Repository, string, error) {
+type fetchedRevision struct {
+	id, tag string
+}
+
+func fetchSource(ctx context.Context, source Source, root string, repository *git.Repository) (*git.Repository, fetchedRevision, error) {
 	endpoint, err := transport.ParseURL(source.Root)
 	if err != nil {
-		return repository, "", err
+		return repository, fetchedRevision{}, err
 	}
 	if allowed, ok := os.LookupEnv("GIT_ALLOW_PROTOCOL"); ok && !slices.Contains(strings.Split(allowed, ":"), endpoint.Scheme) {
-		return repository, "", fmt.Errorf("transport %q is disabled by GIT_ALLOW_PROTOCOL", endpoint.Scheme)
+		return repository, fetchedRevision{}, fmt.Errorf("transport %q is disabled by GIT_ALLOW_PROTOCOL", endpoint.Scheme)
 	}
 	if endpoint.Scheme == "file" {
 		// The beta treats file:// escapes literally. Pass the decoded local
 		// path to its file transport, without altering the requested source.
 		source.Root, err = fileURLPath(source.Root)
 		if err != nil {
-			return repository, "", err
+			return repository, fetchedRevision{}, err
 		}
 	}
 	options := []client.Option{client.WithProxyEnvironment()}
 	ref, id, err := remoteRevision(ctx, source, options)
 	if err != nil {
-		return repository, "", err
+		return repository, fetchedRevision{}, err
 	}
 	if repository == nil {
 		format := formatcfg.SHA1
@@ -180,7 +184,7 @@ func fetchSource(ctx context.Context, source Source, root string, repository *gi
 		}
 		repository, err = git.PlainInit(root, true, git.WithObjectFormat(format))
 		if err != nil {
-			return repository, "", err
+			return repository, fetchedRevision{}, err
 		}
 	}
 	remote := git.NewRemote(repository.Storer, &config.RemoteConfig{Name: "source", URLs: []string{source.Root}})
@@ -189,9 +193,14 @@ func fetchSource(ctx context.Context, source Source, root string, repository *gi
 		Tags:     plumbing.NoTags, ClientOptions: options,
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
-		return repository, "", fmt.Errorf("fetch requested Git revision: %w", errors.Join(err, ctx.Err()))
+		return repository, fetchedRevision{}, fmt.Errorf("fetch requested Git revision: %w", errors.Join(err, ctx.Err()))
 	}
 	// Resolve the advertised object, not the mutable ref name: a concurrent
 	// remote update must never silently select a different revision.
-	return repository, id.String(), ctx.Err()
+	// Keep the tag as metadata: creating a local tag can shadow the ID.
+	fetched := fetchedRevision{id: id.String()}
+	if tag, ok := strings.CutPrefix(ref, "refs/tags/"); ok {
+		fetched.tag = tag
+	}
+	return repository, fetched, ctx.Err()
 }
