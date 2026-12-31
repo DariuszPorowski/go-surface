@@ -417,6 +417,7 @@ func (c comparison) combinations(params []*types.TypeParam, inferred map[*types.
 // bind infers type arguments for the relation's type parameters by matching a
 // pattern type against a type that mentions none of them.
 func (c comparison) bind(pattern, concrete types.Type, params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) {
+	pattern, concrete = types.Unalias(pattern), types.Unalias(concrete)
 	if param, ok := pattern.(*types.TypeParam); ok {
 		if slices.Contains(params, param) && !mentionsTypeParam(concrete) {
 			if !slices.ContainsFunc(inferred[param], func(t types.Type) bool { return types.Identical(t, concrete) }) {
@@ -425,7 +426,6 @@ func (c comparison) bind(pattern, concrete types.Type, params []*types.TypeParam
 		}
 		return
 	}
-	pattern, concrete = types.Unalias(pattern), types.Unalias(concrete)
 	switch p := pattern.(type) {
 	case *types.Pointer:
 		if q, ok := concrete.(*types.Pointer); ok {
@@ -447,6 +447,32 @@ func (c comparison) bind(pattern, concrete types.Type, params []*types.TypeParam
 		if q, ok := concrete.(*types.Map); ok {
 			c.bind(p.Key(), q.Key(), params, inferred)
 			c.bind(p.Elem(), q.Elem(), params, inferred)
+		}
+	case *types.Struct:
+		if q, ok := concrete.(*types.Struct); ok && p.NumFields() == q.NumFields() {
+			for i := range p.NumFields() {
+				x, y := p.Field(i), q.Field(i)
+				if !c.sameName(x, y) || x.Embedded() != y.Embedded() || p.Tag(i) != q.Tag(i) {
+					return
+				}
+				c.bind(x.Type(), y.Type(), params, inferred)
+			}
+		}
+	case *types.Interface:
+		if q, ok := concrete.(*types.Interface); ok && p.NumMethods() == q.NumMethods() {
+			// Interface identity depends on methods, not embedding order.
+			// A promoted method may return the same anonymous interface.
+			for pair := c.comparing; pair != nil; pair = pair.outer {
+				if pair.old == p && pair.new == q {
+					return
+				}
+			}
+			c.comparing = &interfacePair{p, q, c.comparing}
+			for m := range p.Methods() {
+				if other, _, _ := types.LookupFieldOrMethod(q, false, m.Pkg(), m.Name()); other != nil {
+					c.bind(m.Type(), other.Type(), params, inferred)
+				}
+			}
 		}
 	case *types.Signature:
 		if q, ok := concrete.(*types.Signature); ok && p.Variadic() == q.Variadic() &&
