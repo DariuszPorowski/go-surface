@@ -15,7 +15,8 @@ const (
 
 // relationSide is one declaration of a type/interface implementation
 // relationship: a generic or non-generic named type or alias, with the type
-// parameters it is instantiated over.
+// parameters it is instantiated over. It also describes a generic function or
+// type that can supply private instances (see produces).
 type relationSide struct {
 	object types.Object
 	origin types.Type

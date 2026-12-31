@@ -551,41 +551,42 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 	return find(c.newPublic().exposure[c.new.Path()][name])
 }
 
-// canProduce checks whether a call such as A[int]() could and still can supply
-// the private instance that another declaration replaced with a basic type.
+// canProduce checks whether clients could and still can get the private
+// instance that another declaration replaced with a basic type from a generic
+// function or type, as in A[int]().
 func (c comparison) canProduce(old *types.Named) bool {
 	current, ok := c.counterpart(old)
 	return ok && c.produces(c.public(), c.old, old.Obj().Name(), old) &&
 		c.produces(c.newPublic(), c.new, old.Obj().Name(), current)
 }
 
-// produces checks whether a generic function in the API of pkg can return
-// target, an instance of the private type name, or a value that leads to it,
-// as in *A[int]() or A[int]()[0].
+// produces checks whether a generic function or type in the API of pkg gives
+// clients target, an instance of the private type name. It can lead there
+// through its results or members, as in A[int]()[0] or Box[int]{}.V. A
+// parameter counts, too: if A takes a func(id[T]), clients can pass F to it.
 func (c comparison) produces(api *exposer, pkg *types.Package, name string, target types.Type) bool {
-	reachable := func(sig *types.Signature) []*types.Named {
+	reachable := func(t types.Type) []*types.Named {
 		e := newExposer()
 		e.selectable = true
-		e.visit(sig.Results(), true)
+		e.visit(t, true)
 		return e.exposure[pkg.Path()][name].instances
 	}
-	for _, sig := range api.producers {
-		params := slices.Collect(sig.TypeParams().TypeParams())
-		for _, component := range reachable(sig) {
+	for _, producer := range api.producers {
+		for _, component := range reachable(producer.symbolic()) {
 			inferred := map[*types.TypeParam][]types.Type{}
-			c.bind(component, target, params, inferred)
-			args := make([]types.Type, 0, len(params))
-			for _, p := range params {
+			c.bind(component, target, producer.params, inferred)
+			args := make([]types.Type, 0, len(producer.params))
+			for _, p := range producer.params {
 				if len(inferred[p]) != 1 {
 					break
 				}
 				args = append(args, inferred[p][0])
 			}
-			if len(args) != len(params) {
+			if len(args) != len(producer.params) {
 				continue
 			}
-			instance, err := types.Instantiate(nil, sig, args, true)
-			if err == nil && slices.ContainsFunc(reachable(instance.(*types.Signature)), func(t *types.Named) bool {
+			instance := producer.instantiate(args, true)
+			if instance != nil && slices.ContainsFunc(reachable(instance), func(t *types.Named) bool {
 				return types.Identical(t, target)
 			}) {
 				return true

@@ -55,6 +55,9 @@ func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool
 			object := pkg.Scope().Lookup(name)
 			if (include == nil && object.Exported()) || (include != nil && include(object)) {
 				e.record(object, Access{Held: true})
+				if _, ok := object.(*types.TypeName); ok && object.Exported() && typeParameters(object.Type()).Len() > 0 {
+					e.producers = append(e.producers, relationSide{object, object.Type(), declarationParameters(object.Type())})
+				}
 				e.visit(object.Type(), true)
 			}
 		}
@@ -74,8 +77,9 @@ type exposer struct {
 	exposure Exposure
 	// Unnamed structs and interfaces can supply promoted methods, too.
 	unnamed []types.Type
-	// Generic results can supply private instances not written out in the API.
-	producers []*types.Signature
+	// Generic functions and exported generic types can supply private
+	// instances not written out in the API.
+	producers []relationSide
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -180,8 +184,8 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Chan:
 		e.visit(t.Elem(), members)
 	case *types.Signature:
-		if members && t.TypeParams().Len() != 0 && t.Results().Len() != 0 {
-			e.producers = append(e.producers, t)
+		if members && t.TypeParams().Len() != 0 {
+			e.producers = append(e.producers, relationSide{origin: t, params: slices.Collect(t.TypeParams().TypeParams())})
 		}
 		e.constraints(t.TypeParams())
 		e.constraints(t.RecvTypeParams())
@@ -214,8 +218,8 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 				e.visitAs(field.Type(), false, members && !e.selectable)
 			}
 		}
-		if e.selectable {
-			e.promoted(t, members)
+		if e.selectable && members {
+			e.promoted(t)
 		}
 	case *types.Interface:
 		if self {
@@ -242,16 +246,16 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 // promoted visits the fields and methods that clients can select on t, leaving
 // out shadowed and ambiguous ones. A defined type's own methods can hide more,
 // but a client declaration "type D api.T" doesn't inherit those.
-func (e *exposer) promoted(t *types.Struct, members bool) {
+func (e *exposer) promoted(t *types.Struct) {
 	for _, name := range slices.Sorted(maps.Keys(exportedFieldNames(t))) {
 		selected, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
 		if field, ok := selected.(*types.Var); ok {
-			e.visit(field.Type(), members)
+			e.visit(field.Type(), true)
 		}
 	}
 	for method := range types.NewMethodSet(types.NewPointer(t)).Methods() {
 		if method.Obj().Exported() {
-			e.visit(method.Obj().Type(), members)
+			e.visit(method.Obj().Type(), true)
 		}
 	}
 }
