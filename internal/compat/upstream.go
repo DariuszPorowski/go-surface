@@ -16,6 +16,8 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
+	// Generic declarations that can supply private instances on both sides.
+	producers func() [][2]relationSide
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).

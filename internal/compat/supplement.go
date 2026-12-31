@@ -3,6 +3,7 @@ package compat
 import (
 	"go/types"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -299,11 +300,11 @@ func (c comparison) widenedInference(signature *types.Signature, params *types.T
 	}
 	inferable := func(j int) bool {
 		param := params.At(j)
-		if mentions(signature.Params(), func(p *types.TypeParam) bool { return p == param }) {
+		if mentions(signature.Params(), func(t types.Type) bool { return t == param }) {
 			return true
 		}
 		for k := range params.Len() {
-			if k != j && mentions(params.At(k).Constraint(), func(p *types.TypeParam) bool { return p == param }) {
+			if k != j && mentions(params.At(k).Constraint(), func(t types.Type) bool { return t == param }) {
 				return true
 			}
 		}
@@ -551,49 +552,90 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 	return find(c.newPublic().exposure[c.new.Path()][name])
 }
 
-// canProduce checks whether clients could and still can get the private
-// instance that another declaration replaced with a basic type from a generic
-// function or type, as in A[int]().
+// canProduce checks whether a use of a generic function or type, such as
+// A[int]() or Box[int]{}.V, gave clients the private instance that another
+// declaration replaced with a basic type, and still does. A parameter counts,
+// too: if A takes a func(id[T]), clients can pass F to it.
 func (c comparison) canProduce(old *types.Named) bool {
 	current, ok := c.counterpart(old)
-	return ok && c.produces(c.public(), c.old, old.Obj().Name(), old) &&
-		c.produces(c.newPublic(), c.new, old.Obj().Name(), current)
-}
-
-// produces checks whether a generic function or type in the API of pkg gives
-// clients target, an instance of the private type name. It can lead there
-// through its results or members, as in A[int]()[0] or Box[int]{}.V. A
-// parameter counts, too: if A takes a func(id[T]), clients can pass F to it.
-func (c comparison) produces(api *exposer, pkg *types.Package, name string, target types.Type) bool {
-	reachable := func(t types.Type) []*types.Named {
-		e := newExposer()
-		e.selectable = true
-		e.visit(t, true)
-		return e.exposure[pkg.Path()][name].instances
+	if !ok {
+		return false
 	}
-	for _, producer := range api.producers {
-		for _, component := range reachable(producer.symbolic()) {
+	c.likeApidiff = false
+	for _, producer := range c.producers() {
+		before, after := producer[0], producer[1]
+		for _, component := range instancesIn(before.symbolic(), c.old, old.Obj().Name()) {
 			inferred := map[*types.TypeParam][]types.Type{}
-			c.bind(component, target, producer.params, inferred)
-			args := make([]types.Type, 0, len(producer.params))
-			for _, p := range producer.params {
-				if len(inferred[p]) != 1 {
-					break
+			c.bind(component, old, before.params, inferred)
+			// Clients have to write all the arguments of a type. For a function,
+			// they can leave out the last ones if Go infers them.
+			written := 0
+			for i, p := range before.params {
+				if before.object != nil || len(inferred[p]) == 0 {
+					written = i + 1
 				}
-				args = append(args, inferred[p][0])
 			}
-			if len(args) != len(producer.params) {
-				continue
-			}
-			instance := producer.instantiate(args, true)
-			if instance != nil && slices.ContainsFunc(reachable(instance), func(t *types.Named) bool {
-				return types.Identical(t, target)
-			}) {
-				return true
+			for oldArgs, newArgs := range c.combinations(before.params, inferred) {
+				a, b := before.instantiate(oldArgs, true), after.instantiate(newArgs, true)
+				if a != nil && b != nil && c.keeps(a, b, old, current) &&
+					!slices.ContainsFunc(oldArgs[:written], c.inaccessible) {
+					return true
+				}
 			}
 		}
 	}
 	return false
+}
+
+// keeps checks whether a use whose type changed from a to b supplied the
+// instance old, and supplies current in the same place.
+func (c comparison) keeps(a, b types.Type, old *types.Named, current types.Type) bool {
+	supplies := func(t types.Type, pkg *types.Package, target types.Type) bool {
+		return slices.ContainsFunc(instancesIn(t, pkg, old.Obj().Name()), func(t *types.Named) bool { return types.Identical(t, target) })
+	}
+	kept := false
+	var match func(a, b types.Type)
+	match = matchUses(c.old, c.new, func(a, b types.Type) bool {
+		if types.Identical(a, old) {
+			kept = kept || types.Identical(b, current)
+			return false
+		}
+		if reflect.TypeOf(a) != reflect.TypeOf(b) {
+			// Clients can index [1]id[T] and []id[T] alike, for example.
+			kept = kept || (supplies(a, c.old, old) && supplies(b, c.new, current))
+			return false
+		}
+		if x, ok := a.(*types.Named); ok && x.Obj().Pkg() == c.old {
+			// The methods of a type can hide promoted fields, but a client
+			// declaration "type D api.T" doesn't inherit those methods.
+			match(a.Underlying(), b.Underlying())
+		}
+		return !kept
+	})
+	match(a, b)
+	return kept
+}
+
+// instancesIn returns the instances of the private type name of pkg that a
+// value of type t leads to.
+func instancesIn(t types.Type, pkg *types.Package, name string) []*types.Named {
+	e := newExposer()
+	e.visit(t, true)
+	return e.exposure[pkg.Path()][name].instances
+}
+
+// inaccessible reports whether clients of the old API can't use t as a type
+// argument, because they can neither write nor infer a private type in it.
+func (c comparison) inaccessible(t types.Type) bool {
+	return mentions(t, func(t types.Type) bool {
+		named, ok := t.(*types.Named)
+		if !ok || named.Obj().Pkg() != c.old || named.Obj().Exported() {
+			return false
+		}
+		e := newExposer()
+		e.inferable = true
+		return !e.expose([]*types.Package{c.old}, nil)[c.old.Path()][named.Obj().Name()].Held
+	})
 }
 
 // declares reports whether the compared function or method itself, not its

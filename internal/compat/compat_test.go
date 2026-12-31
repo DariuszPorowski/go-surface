@@ -51,6 +51,15 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			t.Errorf("moving V hid the removal of V.M: %+v", events)
 		}
 	}
+	// A isn't selected, so its own change isn't reported. Callers can still
+	// pass F the result of A[int]()[0], which stays private unless it is int.
+	old = checkAPI(t, "type id[T any] int;func A[T any]()[1]id[T]{panic(0)};func F(id[int]){}")
+	for result, want := range map[string]string{"[]id[T]": "breaking", "[]int": "none"} {
+		current := checkAPI(t, "type id[T any] int;func A[T any]()"+result+"{panic(0)};func F(int){}")
+		if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != want {
+			t.Errorf("A returns %s: want %s, got %+v", result, want, events)
+		}
+	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {
@@ -223,6 +232,11 @@ func TestFindingSubjects(t *testing.T) {
 			old:  "type T struct{}",
 			new:  "type t struct{F int};type T=t",
 			want: []string{"compatible field.added T.F: added"},
+		},
+		"private instance moves to another result": {
+			old:  "type id[T any] int;func A[T any]()(id[T],int){return 0,0};func F(id[int]){}",
+			new:  "type id[T any] int;func A[T any]()(int,id[T]){return 0,0};func F(int){}",
+			want: []string{"breaking type.changed A: changed from func[T any]() (id[T], int) to func[T any]() (int, id[T])"},
 		},
 		"alias of another type": {
 			old:  "type A int;type B int;type T=A;func F(T){}",

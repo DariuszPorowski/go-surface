@@ -1,10 +1,6 @@
 package compat
 
-import (
-	"go/types"
-	"maps"
-	"slices"
-)
+import "go/types"
 
 // Exposure records how clients reach each package-level object, by package
 // path and name.
@@ -55,9 +51,6 @@ func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool
 			object := pkg.Scope().Lookup(name)
 			if (include == nil && object.Exported()) || (include != nil && include(object)) {
 				e.record(object, Access{Held: true})
-				if _, ok := object.(*types.TypeName); ok && object.Exported() && typeParameters(object.Type()).Len() > 0 {
-					e.producers = append(e.producers, relationSide{object, object.Type(), declarationParameters(object.Type())})
-				}
 				e.visit(object.Type(), true)
 			}
 		}
@@ -77,17 +70,14 @@ type exposer struct {
 	exposure Exposure
 	// Unnamed structs and interfaces can supply promoted methods, too.
 	unnamed []types.Type
-	// Generic functions and exported generic types can supply private
-	// instances not written out in the API.
-	producers []relationSide
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
 	// If only is set, types of other packages are not visited.
 	only *types.Package
-	// If selectable is set, private embedded types expose only the fields and
-	// methods that clients can select on the enclosing struct.
-	selectable bool
+	// If inferable is set, the type arguments of private types are not visited.
+	// Clients can't write the types, so they can't infer the arguments either.
+	inferable bool
 }
 
 func newExposer() *exposer {
@@ -155,8 +145,10 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		}
 		e.record(t.Obj(), access)
 		e.constraints(t.TypeParams())
-		for argument := range t.TypeArgs().Types() {
-			e.visit(argument, members)
+		if !e.inferable || t.Obj().Exported() {
+			for argument := range t.TypeArgs().Types() {
+				e.visit(argument, members)
+			}
 		}
 		// Clients hold a defined struct or interface under its own name.
 		switch underlying := t.Underlying().(type) {
@@ -184,9 +176,6 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Chan:
 		e.visit(t.Elem(), members)
 	case *types.Signature:
-		if members && t.TypeParams().Len() != 0 {
-			e.producers = append(e.producers, relationSide{origin: t, params: slices.Collect(t.TypeParams().TypeParams())})
-		}
 		e.constraints(t.TypeParams())
 		e.constraints(t.RecvTypeParams())
 		e.visit(t.Params(), members)
@@ -215,11 +204,8 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			if field.Exported() {
 				e.visit(field.Type(), members)
 			} else if field.Embedded() {
-				e.visitAs(field.Type(), false, members && !e.selectable)
+				e.visitAs(field.Type(), false, members)
 			}
-		}
-		if e.selectable && members {
-			e.promoted(t)
 		}
 	case *types.Interface:
 		if self {
@@ -239,23 +225,6 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Union:
 		for term := range t.Terms() {
 			e.visit(term.Type(), members)
-		}
-	}
-}
-
-// promoted visits the fields and methods that clients can select on t, leaving
-// out shadowed and ambiguous ones. A defined type's own methods can hide more,
-// but a client declaration "type D api.T" doesn't inherit those.
-func (e *exposer) promoted(t *types.Struct) {
-	for _, name := range slices.Sorted(maps.Keys(exportedFieldNames(t))) {
-		selected, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
-		if field, ok := selected.(*types.Var); ok {
-			e.visit(field.Type(), true)
-		}
-	}
-	for method := range types.NewMethodSet(types.NewPointer(t)).Methods() {
-		if method.Obj().Exported() {
-			e.visit(method.Obj().Type(), true)
 		}
 	}
 }

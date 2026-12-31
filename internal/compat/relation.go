@@ -15,8 +15,7 @@ const (
 
 // relationSide is one declaration of a type/interface implementation
 // relationship: a generic or non-generic named type or alias, with the type
-// parameters it is instantiated over. It also describes a generic function or
-// type that can supply private instances (see produces).
+// parameters it is instantiated over.
 type relationSide struct {
 	object types.Object
 	origin types.Type
@@ -291,14 +290,15 @@ func (c comparison) relevantSignatures(oldBase, newBase types.Type, oldIface, ne
 
 // mentionsTypeParam reports whether t refers to any type parameter.
 func mentionsTypeParam(t types.Type) bool {
-	return mentions(t, func(*types.TypeParam) bool { return true })
+	return mentions(t, func(t types.Type) bool { _, ok := t.(*types.TypeParam); return ok })
 }
 
-// mentions reports whether t refers to a type parameter that match accepts.
-func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
+// mentions reports whether match accepts t or a type that t is written with.
+func mentions(t types.Type, match func(types.Type) bool) bool {
+	if match(t) {
+		return true
+	}
 	switch t := t.(type) {
-	case *types.TypeParam:
-		return match(t)
 	case *types.Alias:
 		return mentions(types.Unalias(t), match)
 	case *types.Named:
