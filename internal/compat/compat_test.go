@@ -60,6 +60,17 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			t.Errorf("A returns %s: want %s, got %+v", result, want, events)
 		}
 	}
+	// Only a constraint outside the selection shows that a was renamed to b.
+	const uses = `import "iter";type a int;type b int;type h int;type k int;`
+	for _, constrained := range []string{"func G[T interface{M(%s)}](T){}", "type G[T interface{m(%s)}] struct{}", "type G[T interface{M(%s)}]=[]T"} {
+		old := checkAPI(t, uses+"func F(h,iter.Seq[a]){};"+fmt.Sprintf(constrained, "a"))
+		for argument, want := range map[string]string{"b": "none", "a": "breaking"} {
+			current := checkAPI(t, uses+"func F(k,iter.Seq[b]){};"+fmt.Sprintf(constrained, argument))
+			if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != want {
+				t.Errorf("%s with %s: want %s, got %+v", constrained, argument, want, events)
+			}
+		}
+	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {

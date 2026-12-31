@@ -605,6 +605,26 @@ func (c comparison) pairing(old *types.Named, b types.Type) (pair [2]types.Type,
 func (c comparison) matchedTypes() [][2]types.Type {
 	var matches [][2]types.Type
 	var match func(a, b types.Type)
+	// apidiff compares the methods of constraints, but not the types in terms
+	// such as ~[]T. For those, it relies on matches from the rest of the API.
+	constraints := func(old, current *types.TypeParamList) {
+		for i := range min(old.Len(), current.Len()) {
+			a, b := types.Unalias(old.At(i).Constraint()), types.Unalias(current.At(i).Constraint())
+			_, okOld := a.(*types.Named)
+			_, okNew := b.(*types.Named)
+			if okOld && okNew {
+				match(a, b)
+				continue
+			}
+			for before := range a.Underlying().(*types.Interface).Methods() {
+				for after := range b.Underlying().(*types.Interface).Methods() {
+					if c.sameName(before, after) {
+						match(before.Type(), after.Type())
+					}
+				}
+			}
+		}
+	}
 	match = matchUses(c.old, c.new, func(a, b types.Type) bool {
 		switch x := a.(type) {
 		case *types.Named:
@@ -619,6 +639,11 @@ func (c comparison) matchedTypes() [][2]types.Type {
 				return types.Identical(known, pair[1])
 			}
 			matches = append(matches, pair)
+			constraints(x.TypeParams(), typeParameters(b))
+		case *types.Signature:
+			if y, ok := b.(*types.Signature); ok {
+				constraints(x.TypeParams(), y.TypeParams())
+			}
 		case *types.Struct:
 			// Selectors would lead into embedded types of other packages.
 			if y, ok := b.(*types.Struct); ok {
@@ -631,6 +656,9 @@ func (c comparison) matchedTypes() [][2]types.Type {
 		return true
 	})
 	for _, use := range exportedUses(c.old, c.new) {
+		if alias, ok := use[0].(*types.Alias); ok {
+			constraints(alias.TypeParams(), typeParameters(use[1]))
+		}
 		match(use[0], use[1])
 	}
 	return matches
