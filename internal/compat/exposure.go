@@ -1,6 +1,9 @@
 package compat
 
-import "go/types"
+import (
+	"go/types"
+	"slices"
+)
 
 // Exposure records how clients reach each package-level object, by package
 // path and name.
@@ -51,6 +54,7 @@ func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool
 			object := pkg.Scope().Lookup(name)
 			if (include == nil && object.Exported()) || (include != nil && include(object)) {
 				e.record(object, Access{Held: true})
+				e.produce(object)
 				e.visit(object.Type(), true)
 			}
 		}
@@ -71,7 +75,7 @@ type exposer struct {
 	// Unnamed structs and interfaces can supply promoted methods, too.
 	unnamed []types.Type
 	// Generic results can supply private instances not written out in the API.
-	producers []*types.Signature
+	producers []*types.Func
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -81,6 +85,13 @@ type exposer struct {
 
 func newExposer() *exposer {
 	return &exposer{exposure: Exposure{}, visited: map[types.Type]int{}}
+}
+
+func (e *exposer) produce(object types.Object) {
+	fn, ok := object.(*types.Func)
+	if ok && fn.Signature().TypeParams().Len() != 0 && fn.Signature().Results().Len() != 0 && !slices.Contains(e.producers, fn) {
+		e.producers = append(e.producers, fn)
+	}
 }
 
 func (e *exposer) record(object types.Object, access Access) {
@@ -157,6 +168,9 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
 				if method.Obj().Exported() {
+					if members {
+						e.produce(method.Obj())
+					}
 					e.visit(method.Obj().Type(), members)
 				}
 			}
@@ -173,9 +187,6 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Chan:
 		e.visit(t.Elem(), members)
 	case *types.Signature:
-		if members && t.TypeParams().Len() != 0 && t.Results().Len() != 0 {
-			e.producers = append(e.producers, t)
-		}
 		e.constraints(t.TypeParams())
 		e.constraints(t.RecvTypeParams())
 		e.visit(t.Params(), members)

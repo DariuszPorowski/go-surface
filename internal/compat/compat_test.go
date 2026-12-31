@@ -224,6 +224,16 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type t struct{F int};type T=t",
 			want: []string{"compatible field.added T.F: added"},
 		},
+		"private instance becomes an alias": {
+			old:  "type id[T any] int;func A[T,U any]()id[T]{return 0};func F(id[int]){}",
+			new:  "type next[T any] int;type id[T any]=next[T];func A[T,U any]()id[T]{return 0};func F(int){}",
+			want: []string{"breaking type.changed F: changed from func(id[int]) to func(int)"},
+		},
+		"private argument before an explicit one": {
+			old:  "type id[T any] int;type hidden int;func A[T,U any]()id[T]{return 0};func F(id[hidden]){}",
+			new:  "type id[T any] int;type hidden int;func A[T,U any]()id[T]{return 0};func F(int){}",
+			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
+		},
 		"alias of another type": {
 			old:  "type A int;type B int;type T=A;func F(T){}",
 			new:  "type A int;type B int;type T=B;func F(T){}",
@@ -258,6 +268,11 @@ func TestGenericMethods(t *testing.T) {
 			"breaking type.changed G.M: changed from func[P comparable](R, P) to func[P any](P, R)\ncompatible type.parameter.constraint.widened G.M: The permitted type arguments changed."},
 		{"type G[R any] struct{};func(G[R])M[P any,Q ~[]R](Q){}", "type G[R any] struct{};func(G[R])M[P any,Q ~[]P](Q){}",
 			"breaking type.parameter.constraint.narrowed G.M: The permitted type arguments changed."},
+		{"type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(int){}",
+			"breaking type.changed F: changed from func(id[int]) to func(int)"},
+		{"type id[T any] int;type T struct{};func F(id[int]){}", "type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(int){}", "compatible method.added T.M: added"},
+		{"type id[T any] int;type t struct{};func New()t{return t{}};func(t)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type u struct{};func New()u{return u{}};func(u)M[P,Q any]()id[P]{return 0};func F(int){}",
+			"breaking type.changed F: changed from func(id[int]) to func(int)"},
 	} {
 		old, new := checkVersion(t, "go1.27", tc.old, nil), checkVersion(t, "go1.27", tc.new, nil)
 		if got := summarize(Changes(old, new, Modules{})); got != tc.want {

@@ -113,7 +113,7 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 		}
 	default:
 		class := c.overlooked(a.Underlying(), b.Underlying())
-		if !compared && !c.same(a.Underlying(), b.Underlying()) {
+		if class == Compatible && !compared && !c.same(a.Underlying(), b.Underlying()) {
 			class = Breaking
 		}
 		if class != Compatible {
@@ -182,7 +182,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				continue
 			}
 			class := c.overlooked(field.Type(), next.Type())
-			if !compared && !c.same(field.Type(), next.Type()) {
+			if class == Compatible && !compared && !c.same(field.Type(), next.Type()) {
 				class = Breaking
 			}
 			if class != Compatible {
@@ -226,7 +226,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				continue
 			}
 			class := c.overlooked(m.Type(), current.Type())
-			if !c.same(m.Type(), current.Type()) && (!compared || !c.changedWhereDeclared(m)) {
+			if class == Compatible && !c.same(m.Type(), current.Type()) && (!compared || !c.changedWhereDeclared(m)) {
 				class = Breaking
 			}
 			if class != Compatible {
