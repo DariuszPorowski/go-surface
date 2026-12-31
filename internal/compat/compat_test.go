@@ -73,7 +73,7 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	}
 	// Only a declaration outside the selection shows that a was renamed to b.
 	const uses = `import "iter";type a int;type b int;type h int;type k int;`
-	for _, declaration := range []string{"func G[T interface{M(%s)}](T){}", "type G[T interface{m(%s)}] struct{}", "type G[T interface{M(%s)}]=[]T", "var V interface{m(%s)}", "type raw=interface{m(%s)};type N raw;var V raw"} {
+	for _, declaration := range []string{"func G[T interface{M(%s)}](T){}", "type G[T interface{m(%s)}] struct{}", "type G[T interface{M(%s)}]=[]T", "var V interface{m(%s)}", "type raw=interface{m(%s)};type N raw;var V raw", "var V struct{%s}"} {
 		old := checkAPI(t, uses+"func F(h,iter.Seq[a]){};"+fmt.Sprintf(declaration, "a"))
 		for argument, want := range map[string]string{"b": "none", "a": "breaking"} {
 			current := checkAPI(t, uses+"func F(k,iter.Seq[b]){};"+fmt.Sprintf(declaration, argument))
@@ -81,6 +81,12 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 				t.Errorf("%s with %s: want %s, got %+v", declaration, argument, want, events)
 			}
 		}
+	}
+	// apidiff compares the results of G even though its parameters changed.
+	old = checkAPI(t, uses+"func F(h,iter.Seq[a]){};func G(int)a{return 0}")
+	renamed := checkAPI(t, uses+"func F(k,iter.Seq[b]){};func G(string)b{return 0}")
+	if events := ChangesSelected(old, renamed, only(old, "F"), only(renamed, "F"), Modules{}); len(events) != 0 {
+		t.Errorf("a changed parameter hid a rename: %+v", events)
 	}
 	// apidiff stops at the added type parameter, so it doesn't compare a with b.
 	for _, declaration := range []string{"func G[T%s any]()%s{panic(0)}", "type G[T%s any] struct{V %s}", "type G[T%s any]=map[string]%s"} {

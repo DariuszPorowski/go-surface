@@ -463,13 +463,13 @@ func (c comparison) same(a, b types.Type) bool {
 		return ok && c.same(x.Elem(), y.Elem())
 	case *types.Array:
 		y, ok := b.(*types.Array)
-		return ok && x.Len() == y.Len() && c.same(x.Elem(), y.Elem())
+		return ok && c.same(x.Elem(), y.Elem()) && x.Len() == y.Len()
 	case *types.Map:
 		y, ok := b.(*types.Map)
 		return ok && c.same(x.Key(), y.Key()) && c.same(x.Elem(), y.Elem())
 	case *types.Chan:
 		y, ok := b.(*types.Chan)
-		return ok && x.Dir() == y.Dir() && c.same(x.Elem(), y.Elem())
+		return ok && c.same(x.Elem(), y.Elem()) && x.Dir() == y.Dir()
 	case *types.Signature:
 		y, ok := b.(*types.Signature)
 		if ok && c.matches != nil && x.TypeParams().Len() != y.TypeParams().Len() {
@@ -478,25 +478,33 @@ func (c comparison) same(a, b types.Type) bool {
 		if ok && x.TypeParams().Len()+y.TypeParams().Len() > 0 {
 			c.declared = [2]*types.TypeParamList{x.TypeParams(), y.TypeParams()}
 		}
-		return ok && x.Variadic() == y.Variadic() && c.sameTuple(x.Params(), y.Params()) && c.sameTuple(x.Results(), y.Results())
+		if !ok {
+			return false
+		}
+		// Like apidiff, compare the results even if the parameters differ.
+		params, results := c.sameTuple(x.Params(), y.Params()), c.sameTuple(x.Results(), y.Results())
+		return x.Variadic() == y.Variadic() && params && results
 	case *types.Tuple:
 		y, ok := b.(*types.Tuple)
 		return ok && c.sameTuple(x, y)
 	case *types.Struct:
 		y, ok := b.(*types.Struct)
-		if !ok || x.NumFields() != y.NumFields() {
+		if !ok {
 			return false
 		}
-		for i := 0; i < x.NumFields(); i++ {
+		for i := range min(x.NumFields(), y.NumFields()) {
 			f, g := x.Field(i), y.Field(i)
-			if !c.sameName(f, g) || f.Embedded() != g.Embedded() || x.Tag(i) != y.Tag(i) || !c.same(f.Type(), g.Type()) {
+			if f.Embedded() != g.Embedded() || x.Tag(i) != y.Tag(i) || !c.same(f.Type(), g.Type()) {
+				return false
+			}
+			if !c.sameName(f, g) && (c.matches == nil || !renamedEmbedding(f, g)) {
 				return false
 			}
 		}
-		return true
+		return x.NumFields() == y.NumFields()
 	case *types.Interface:
 		y, ok := b.(*types.Interface)
-		if !ok || x.NumMethods() != y.NumMethods() || x.NumEmbeddeds() != y.NumEmbeddeds() {
+		if !ok {
 			return false
 		}
 		for pair := c.comparing; pair != nil; pair = pair.outer {
@@ -505,10 +513,13 @@ func (c comparison) same(a, b types.Type) bool {
 			}
 		}
 		c.comparing = &interfacePair{x, y, c.comparing}
-		for i := 0; i < x.NumMethods(); i++ {
+		for i := range min(x.NumMethods(), y.NumMethods()) {
 			if !c.sameName(x.Method(i), y.Method(i)) || !c.same(x.Method(i).Type(), y.Method(i).Type()) {
 				return false
 			}
+		}
+		if x.NumMethods() != y.NumMethods() || x.NumEmbeddeds() != y.NumEmbeddeds() {
+			return false
 		}
 		for i := 0; i < x.NumEmbeddeds(); i++ {
 			if !c.same(x.EmbeddedType(i), y.EmbeddedType(i)) {
@@ -560,6 +571,13 @@ func (c comparison) sameMatch(old *types.Named, b types.Type) bool {
 		}
 	case c.likeApidiff:
 		*c.matches = append(*c.matches, pair)
+		if c.compared != nil {
+			// apidiff compares the definitions right away.
+			if !c.matchDefinitions(pair[0], pair[1]) {
+				return false
+			}
+			*c.compared = append(*c.compared, pair)
+		}
 	case !named || old.Obj().Name() != current.Obj().Name():
 		return false
 	}
@@ -608,17 +626,26 @@ func (c comparison) pairing(old *types.Named, b types.Type) (pair [2]types.Type,
 // their match. Matches it might not get to are left out: accepting one could
 // hide a change that nothing reports.
 func (c comparison) matchedTypes() [][2]types.Type {
-	c.likeApidiff, c.matches = true, new([][2]types.Type)
-	for _, use := range exportedUses(c.old, c.new) {
-		c.matchUse(use[0], use[1])
+	c.likeApidiff, c.matches, c.compared = true, new([][2]types.Type), new([][2]types.Type)
+	defined := func(object types.Object) bool {
+		name, ok := object.(*types.TypeName)
+		return ok && !name.IsAlias()
 	}
-	var compared [][2]types.Type
-	for i := 0; i < len(*c.matches); i++ { // Definitions can add matches.
-		if pair := (*c.matches)[i]; c.matchDefinitions(pair[0], pair[1]) {
-			compared = append(compared, pair)
+	// The first match of a type counts, and apidiff starts with defined types.
+	for _, first := range []bool{true, false} {
+		for _, name := range c.old.Scope().Names() {
+			a, b := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
+			if !a.Exported() || b == nil || defined(a) != first {
+				continue
+			}
+			_, function := a.(*types.Func)
+			_, variable := b.(*types.Var)
+			if reflect.TypeOf(a) == reflect.TypeOf(b) || (function && variable) {
+				c.matchUse(a.Type(), b.Type())
+			}
 		}
 	}
-	return compared
+	return *c.compared
 }
 
 // matchUse records the matches in the old and new type of a declaration, field
@@ -640,8 +667,9 @@ func (c comparison) matchUse(a, b types.Type) {
 }
 
 // matchConstraints records the matches in the methods of constraints, up to the
-// first change. apidiff compares terms such as ~[]T by the matches it has, so
-// they don't add any. The result is false if there was a change.
+// first one that rejects more types, and reports whether there was none.
+// apidiff compares terms such as ~[]T by the matches it has, so they don't add
+// any.
 func (c comparison) matchConstraints(old, current *types.TypeParamList) bool {
 	if old.Len() != current.Len() {
 		return false
@@ -652,10 +680,9 @@ func (c comparison) matchConstraints(old, current *types.TypeParamList) bool {
 		_, okOld := a.(*types.Named)
 		_, okNew := b.(*types.Named)
 		if okOld && okNew {
-			if !c.same(a, b) {
-				return false
+			if c.same(a, b) {
+				continue
 			}
-			continue
 		}
 		before := slices.Collect(a.Underlying().(*types.Interface).Methods())
 		for after := range b.Underlying().(*types.Interface).Methods() {
@@ -663,6 +690,12 @@ func (c comparison) matchConstraints(old, current *types.TypeParamList) bool {
 			if k < 0 || !c.same(before[k].Type(), after.Type()) {
 				return false
 			}
+		}
+		strict := c
+		strict.likeApidiff, strict.matches, strict.compared = false, nil, nil
+		terms := !a.Underlying().(*types.Interface).IsMethodSet() || !b.Underlying().(*types.Interface).IsMethodSet()
+		if terms && !strict.constraintSubset(a, b) {
+			return false
 		}
 	}
 	return true
@@ -676,14 +709,8 @@ func (c comparison) matchDefinitions(a, b types.Type) bool {
 	if !okOld || !okNew {
 		return true
 	}
+	c.declared, c.comparing = [2]*types.TypeParamList{}, nil
 	if !c.matchConstraints(x.TypeParams(), y.TypeParams()) {
-		return false
-	}
-	strict := c
-	strict.likeApidiff, strict.matches = false, nil
-	if events, _ := strict.parameters(Event{}, x.TypeParams(), y.TypeParams()); slices.ContainsFunc(events, func(event Event) bool {
-		return event.Compatibility == Breaking
-	}) {
 		return false
 	}
 	if reflect.TypeOf(x.Underlying()) != reflect.TypeOf(y.Underlying()) {
@@ -729,7 +756,7 @@ func findMatch(matches [][2]types.Type, old types.Type) types.Type {
 
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
-	c.likeApidiff, c.matches = false, nil
+	c.likeApidiff, c.matches, c.compared = false, nil, nil
 	find := func(access Access) *types.Named {
 		for _, named := range access.instances {
 			if c.same(old, named) {
@@ -818,15 +845,20 @@ func (c comparison) sameList(a, b *types.TypeList) bool {
 }
 
 func (c comparison) sameTuple(a, b *types.Tuple) bool {
-	if a.Len() != b.Len() {
-		return false
-	}
-	for i := 0; i < a.Len(); i++ {
+	for i := range min(a.Len(), b.Len()) {
 		if !c.same(a.At(i).Type(), b.At(i).Type()) {
 			return false
 		}
 	}
-	return true
+	return a.Len() == b.Len()
+}
+
+// renamedEmbedding reports whether two fields embed private types, whose names
+// callers can't select.
+func renamedEmbedding(a, b *types.Var) bool {
+	_, okOld := a.Type().(*types.Named)
+	_, okNew := b.Type().(*types.Named)
+	return okOld && okNew && a.Embedded() && b.Embedded() && !a.Exported() && !b.Exported()
 }
 
 type term struct {
