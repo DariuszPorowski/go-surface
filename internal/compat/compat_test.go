@@ -277,6 +277,56 @@ func TestFindingSubjects(t *testing.T) {
 			old: "type id[T any] int;type box[T any] struct{v T};func Open[T ~string](box[T])T{panic(0)};func A[T any]()id[T]{return 0};func F(box[id[int]]){}",
 			new: "type id[T any] int;type box[T any] struct{v T};func Open[T ~string](box[T])T{panic(0)};func A[T any]()id[T]{return 0};func F(box[int]){}",
 		},
+		"unreachable argument of a repeated type": {
+			old: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;V V};func A[T any]()id[T]{return 0};func F()iter.Seq[pair[id[int],id[int]]]{return nil}",
+			new: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;V V};func A[T any]()id[T]{return 0};func F()iter.Seq[pair[int,id[int]]]{return nil}",
+		},
+		"reachable argument of a repeated type": {
+			old:  "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;V V};func A[T any]()id[T]{return 0};func F()iter.Seq[pair[id[int],id[int]]]{return nil}",
+			new:  "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;V V};func A[T any]()id[T]{return 0};func F()iter.Seq[pair[id[int],int]]{return nil}",
+			want: []string{"breaking type.changed F: changed from func() iter.Seq[pair[id[int], id[int]]] to func() iter.Seq[pair[id[int], int]]"},
+		},
+		"one unobtainable type with two replacements": {
+			old:  "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;v V};func F()iter.Seq[pair[id[int],id[string]]]{return nil};func G()iter.Seq[pair[id[int],id[string]]]{return nil}",
+			new:  "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;v V};func F()iter.Seq[pair[int,id[string]]]{return nil};func G()iter.Seq[pair[id[int],int]]{return nil}",
+			want: []string{"breaking type.changed G: changed from func() iter.Seq[pair[id[int], id[string]]] to func() iter.Seq[pair[id[int], int]]"},
+		},
+		"one unobtainable type with the same replacement": {
+			old: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;v V};func F()iter.Seq[pair[id[int],id[string]]]{return nil};func G()iter.Seq[pair[id[int],id[string]]]{return nil}",
+			new: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;v V};func F()iter.Seq[pair[int,id[string]]]{return nil};func G()iter.Seq[pair[int,id[string]]]{return nil}",
+		},
+		"private method that no generic interface has": {
+			old: "type id[T any] int;type Sealed[T any] interface{seal(T)};func(id[T])seal(){};func F()id[int]{return 0}",
+			new: "type id[T any] int;type Sealed[T any] interface{seal(T)};func(id[T])seal(){};func F()int{return 0}",
+		},
+		"private method that no interface has": {
+			old: "type id[T any] int;type Sealed interface{seal()};func(id[T])seal(T){};func F()id[int]{return 0}",
+			new: "type id[T any] int;type Sealed interface{seal()};func(id[T])seal(T){};func F()int{return 0}",
+		},
+		"unreachable argument beside a nested one": {
+			old: "import \"iter\";type id[T any] int;type cell[T any] struct{v T};type pair[K,V any] struct{k K;C cell[V]};func A[T any]()id[T]{return 0};func B[T any]()cell[id[T]]{panic(0)};func F()iter.Seq[pair[id[int],id[int]]]{return nil}",
+			new: "import \"iter\";type id[T any] int;type cell[T any] struct{v T};type pair[K,V any] struct{k K;C cell[V]};func A[T any]()id[T]{return 0};func B[T any]()cell[id[T]]{panic(0)};func F()iter.Seq[pair[int,id[int]]]{return nil}",
+		},
+		"private value from a function that can't be instantiated": {
+			old:  "type id[T any] int;type hidden int;func Get[U interface{~int;~string}]()hidden{return 0};type node[T any] struct{V id[T]};func A[T any](T)node[T]{panic(0)};func F(id[hidden]){}",
+			new:  "type id[T any] int;type hidden int;func Get[U interface{~int;~string}]()hidden{return 0};type node[T any] struct{V id[T]};func A[T any](T)node[T]{panic(0)};func F(int){}",
+			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
+		},
+		"private value from a type that can't be instantiated": {
+			old:  "type id[T any] int;type hidden int;type Get[U interface{~int;~string}] struct{H hidden};type node[T any] struct{V id[T]};func A[T any](T)node[T]{panic(0)};func F(id[hidden]){}",
+			new:  "type id[T any] int;type hidden int;type Get[U interface{~int;~string}] struct{H hidden};type node[T any] struct{V id[T]};func A[T any](T)node[T]{panic(0)};func F(int){}",
+			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
+		},
+		"aliases whose constraints lead to larger types": {
+			old:  "type id[T any] int;type hidden int;type wrap[T any] int;type Public=wrap[hidden];type Rows[T any,X ~[][]T]=[]T;type Wraps[T any,X ~[]wrap[[]T]]=wrap[T];func A[T,U any]()id[T]{return 0};func F(id[[]wrap[hidden]]){}",
+			new:  "type id[T any] int;type hidden int;type wrap[T any] int;type Public=wrap[hidden];type Rows[T any,X ~[][]T]=[]T;type Wraps[T any,X ~[]wrap[[]T]]=wrap[T];func A[T,U any]()id[T]{return 0};func F(int){}",
+			want: []string{"breaking type.changed F: changed from func(id[[]wrap[hidden]]) to func(int)"},
+		},
+		"aliases whose constraints lead back to them": {
+			old:  "type id[T any] int;type Number[T any]=int;type Rows[T any,X ~[][]T]=[]T;func A[T,U any]()id[T]{return 0};func F(id[int]){}",
+			new:  "type id[T any] int;type Number[T any]=int;type Rows[T any,X ~[][]T]=[]T;func A[T,U any]()id[T]{return 0};func F(int){}",
+			want: []string{"breaking type.changed F: changed from func(id[int]) to func(int)"},
+		},
 		"accessor that needs a comparable argument": {
 			old:  "type id[T any] int;type box[T any] struct{v T};func Open[T comparable](box[T])T{panic(0)};func A[T,U any]()box[[]id[T]]{panic(0)};func F(id[int]){}",
 			new:  "type id[T any] int;type box[T any] struct{v T};func Open[T comparable](box[T])T{panic(0)};func A[T,U any]()box[[]id[T]]{panic(0)};func F(int){}",

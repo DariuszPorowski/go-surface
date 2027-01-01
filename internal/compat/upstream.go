@@ -30,6 +30,8 @@ type comparison struct {
 	// ignored makes same ignore replaced instances of private generic types if
 	// replacedInstance returns one of these classes (see ignoresInstance).
 	ignored []Compatibility
+	// spelling lists the types that spelled is looking up.
+	spelling []types.Type
 	// alone makes usable ignore that Go can infer a type argument from another
 	// function.
 	alone bool

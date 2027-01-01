@@ -76,6 +76,7 @@ type clientFacts struct {
 	open          map[openKey]link
 	aliases       map[*types.Package][]*types.TypeName
 	replaced      []replacedType
+	ignored       []replacedType
 }
 
 type replacedType struct {
@@ -310,26 +311,23 @@ func (c comparison) ignoresInstance(x, y *types.Named) bool {
 	if len(changed) == 0 {
 		return x.TypeArgs().Len() == y.TypeArgs().Len()
 	}
-	replacement := func(t types.Type) types.Type {
-		for _, i := range changed {
-			if types.Identical(t, x.TypeArgs().At(i)) {
-				return y.TypeArgs().At(i)
-			}
-		}
-		return nil
-	}
 	ignored := slices.Contains(c.ignored, c.replacedInstance(x, y))
 	view := c.within(c.public())
-	strict.abstract = replacement
-	view.reach(types.NewTuple(types.NewVar(token.NoPos, nil, "", x)), false, view.transparent(possible), func(t types.Type) bool {
-		if replacement(t) != nil {
+	m := view.mark(x, changed...)
+	view.reach(types.NewTuple(types.NewVar(token.NoPos, nil, "", m.instance)), false, m.transparent(view, possible), func(t types.Type) bool {
+		if m.marks(t) {
 			return false // open tells whether they can get here.
 		}
 		part, ok := t.(*types.Named)
-		if ignored && ok && part != x && part.Obj().Pkg() == c.old && !part.Obj().Exported() && part.TypeArgs().Len() > 0 &&
-			mentions(part, func(t types.Type) bool { return replacement(t) != nil }) {
-			replaced, _ := strict.counterpart(part)
-			ignored = slices.Contains(c.ignored, c.replacedInstance(part, replaced))
+		if ignored && ok && t != m.instance && part.Obj().Pkg() == c.old && !part.Obj().Exported() && part.TypeArgs().Len() > 0 && mentions(part, m.marks) {
+			before, known := view.fill(part, m, x)
+			after, paired := c.fill(part, m, y)
+			old, ok := before.(*types.Named)
+			if known && paired && ok {
+				ignored = slices.Contains(c.ignored, c.replacedInstance(old, after))
+			} else {
+				ignored = slices.Contains(c.ignored, Unknown)
+			}
 		}
 		return ignored
 	})
@@ -351,6 +349,22 @@ func (c comparison) ignoresInstance(x, y *types.Named) bool {
 		ignored = ignored && (class == Compatible || slices.Contains(c.ignored, class) || c.same(arg, y.TypeArgs().At(i)))
 	}
 	return ignored
+}
+
+// consistent reports whether every other use of old that same ignored has the
+// same replacement. Clients can combine values from two uses.
+func (c comparison) consistent(old *types.Named, replacement types.Type) bool {
+	if mentionsTypeParam(old) {
+		return true
+	}
+	facts := &c.newPublic().clients
+	for _, known := range facts.ignored {
+		if types.Identical(known.old, old) {
+			return types.Identical(known.replacement, replacement)
+		}
+	}
+	facts.ignored = append(facts.ignored, replacedType{old: old, replacement: replacement})
+	return true
 }
 
 // link says how an exported declaration connects a type argument of a private
@@ -408,6 +422,62 @@ type openKey struct {
 	index    int
 }
 
+// marked is an instance with a distinct type in place of some type arguments.
+// Another argument, or a field, can have the same type as one of them.
+type marked struct {
+	instance *types.Named
+	original *types.Named
+	// The type at each index, or nil.
+	markers []types.Type
+}
+
+// mark replaces the type arguments of t at the indexes.
+func (c comparison) mark(t *types.Named, indexes ...int) marked {
+	args := slices.Collect(t.TypeArgs().Types())
+	m := marked{original: t, markers: make([]types.Type, len(args))}
+	for _, i := range indexes {
+		// Clients can write the marker only if they can write the argument.
+		var pkg *types.Package
+		if c.private(args[i]) {
+			pkg = c.new
+		}
+		m.markers[i] = types.NewNamed(types.NewTypeName(token.NoPos, pkg, fmt.Sprint("marker", i), nil), types.NewStruct(nil, nil), nil)
+		args[i] = m.markers[i]
+	}
+	instance, _ := types.Instantiate(nil, t.Origin(), args, false)
+	m.instance = instance.(*types.Named)
+	return m
+}
+
+func (m marked) marks(t types.Type) bool {
+	return slices.ContainsFunc(m.markers, func(marker types.Type) bool { return marker != nil && marker == t })
+}
+
+// transparent is like comparison.transparent for types that contain markers.
+func (m marked) transparent(c comparison, level link) func(*types.Named, int) bool {
+	transparent := c.transparent(level)
+	return func(t *types.Named, i int) bool {
+		filled, ok := c.fill(t, m, m.original)
+		original, named := filled.(*types.Named)
+		return ok && named && transparent(original, i)
+	}
+}
+
+// fill replaces the markers in t with the type arguments of instance.
+func (c comparison) fill(t types.Type, m marked, instance *types.Named) (types.Type, bool) {
+	c.arguments = map[*types.TypeParam]types.Type{}
+	c.abstract = func(t types.Type) types.Type {
+		if i := slices.Index(m.markers, t); i >= 0 {
+			return instance.TypeArgs().At(i)
+		}
+		if p, ok := t.(*types.TypeParam); ok {
+			return p
+		}
+		return nil
+	}
+	return c.counterpart(t)
+}
+
 // open returns the strongest link by which clients can get from t to its type
 // argument at index.
 func (c comparison) open(t *types.Named, index int) link {
@@ -417,9 +487,10 @@ func (c comparison) open(t *types.Named, index int) link {
 		return known
 	}
 	strongest := unlinked
+	m := c.mark(t, index)
 	for _, level := range []link{possible, held, linked} {
-		c.reach(types.NewTuple(types.NewVar(token.NoPos, nil, "", t)), level != possible, c.transparent(level), func(part types.Type) bool {
-			if types.Identical(part, t.TypeArgs().At(index)) {
+		c.reach(types.NewTuple(types.NewVar(token.NoPos, nil, "", m.instance)), level != possible, m.transparent(c, level), func(part types.Type) bool {
+			if m.marks(part) {
 				strongest = level
 			}
 			return strongest != level
@@ -1205,9 +1276,18 @@ func (c comparison) supplied() []types.Type {
 	var sources []*types.Var
 	for _, name := range c.new.Scope().Names() {
 		object := c.new.Scope().Lookup(name)
-		if fn, ok := object.(*types.Func); ok && object.Exported() {
+		if !object.Exported() {
+			continue
+		}
+		if p := newProducer(object); p != nil {
+			c.arguments = map[*types.TypeParam]types.Type{}
+			if c.completeArguments(p.params) != Breaking {
+				continue
+			}
+		}
+		if fn, ok := object.(*types.Func); ok {
 			sources = slices.AppendSeq(sources, fn.Signature().Results().Variables())
-		} else if object.Exported() {
+		} else {
 			sources = append(sources, types.NewVar(token.NoPos, nil, "", object.Type()))
 		}
 	}
@@ -1227,25 +1307,38 @@ func (c comparison) private(t types.Type) bool { return mentionsExcept(t, c.spel
 
 // unwritable reports whether t itself has a name that clients can't use, apart
 // from the types it is written with. An exported alias can stand for a type.
-func (c comparison) unwritable(t types.Type) bool {
-	hidden := false
+func (c comparison) unwritable(t types.Type) bool { return c.hidden(t) && !c.spelled(t) }
+
+// hidden is like unwritable but ignores aliases.
+func (c comparison) hidden(t types.Type) bool {
 	switch t := t.(type) {
 	case *types.Named:
 		pkg := t.Obj().Pkg()
-		hidden = pkg != nil && (!t.Obj().Exported() || !c.importable(pkg))
+		return pkg != nil && (!t.Obj().Exported() || !c.importable(pkg))
 	case *types.Struct:
 		for field := range t.Fields() {
-			hidden = hidden || !field.Exported()
+			if !field.Exported() {
+				return true
+			}
 		}
 	case *types.Interface:
-		hidden = unexportedMethod(t) != nil
+		return unexportedMethod(t) != nil
 	}
-	return hidden && !c.spelled(t)
+	return false
 }
 
+// maxSpelling limits the aliases that it takes to write a type.
+const maxSpelling = 4
+
 // spelled reports whether an exported alias, such as Public[int], lets clients
-// write t, whatever t is written with.
+// write t although it or a type that it is written with is hidden.
 func (c comparison) spelled(t types.Type) bool {
+	// The constraint of an alias can lead back to t, or to larger and larger
+	// types, as in type Rows[T any, X ~[][]T] = []T.
+	if !mentions(t, c.hidden) || len(c.spelling) == maxSpelling || slices.ContainsFunc(c.spelling, func(known types.Type) bool { return types.Identical(known, t) }) {
+		return false
+	}
+	c.spelling, c.abstract = append(slices.Clone(c.spelling), t), nil
 	packages := []*types.Package{c.new}
 	if named, ok := t.(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg() != c.new {
 		packages = append(packages, named.Obj().Pkg())
