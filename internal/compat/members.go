@@ -9,13 +9,31 @@ import (
 // overlooked reports whether a and b differ only in ways that apidiff doesn't
 // notice. It matches types of other packages by package and name, so Box[int]
 // is Box[string], and an instance of a generic type, such as ID[User], with the
-// basic type it is defined as.
+// basic type it is defined as. If callers can't notice that a type was replaced,
+// such as a renamed private one, it is not such a difference, but it must not
+// hide one in the same signature.
 func (c comparison) overlooked(a, b types.Type) bool {
 	if c.same(a, b) {
 		return false
 	}
-	c.likeApidiff = true
-	return c.same(a, b)
+	c.matches = new([][2]types.Type)
+	apidiff := c
+	apidiff.likeApidiff = true
+	if !apidiff.same(a, b) {
+		return false
+	}
+	replaced := slices.ContainsFunc(*c.matches, func(match [2]types.Type) bool {
+		before, _ := match[0].(*types.Named)
+		after, ok := match[1].(*types.Named)
+		return !ok || before.Obj().Name() != after.Obj().Name()
+	})
+	// Only a replacement here can require matches from other declarations.
+	// Still compare the flattened methods: respelling an interface alone
+	// isn't a change, but a different type argument beside it can be.
+	if !replaced {
+		c.matched = nil
+	}
+	return !c.same(a, b)
 }
 
 // missedChanges reports what apidiff misses in the declaration old, or reports

@@ -16,10 +16,20 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
+	// What can still supply private instances in the whole package.
+	kept func() keptSources
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
+	// matches, if set, holds the old types of the compared package that apidiff
+	// matches in a declaration, each with its new type (see sameMatch).
+	matches *[][2]types.Type
+	// Only the whole-package walk checks definitions and learns matches for
+	// private names in constraint terms. The terms themselves are read-only.
+	hints *termHints
+	// matched returns the ones it matches in the whole exported API.
+	matched func() [][2]types.Type
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.

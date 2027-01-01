@@ -295,67 +295,82 @@ func mentionsTypeParam(t types.Type) bool {
 
 // mentions reports whether t refers to a type parameter that match accepts.
 func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
-	switch t := t.(type) {
+	return references{param: match}.visit(t)
+}
+
+// references follows type arguments but not the definitions of named types.
+// It either searches for a type parameter or records the names in a term.
+type references struct {
+	param func(*types.TypeParam) bool
+	named func(*types.Named)
+	seen  map[*types.Interface]bool
+}
+
+func (r references) visit(t types.Type) bool {
+	switch t := types.Unalias(t).(type) {
 	case *types.TypeParam:
-		return match(t)
-	case *types.Alias:
-		return mentions(types.Unalias(t), match)
+		return r.param != nil && r.param(t)
 	case *types.Named:
+		if r.named != nil {
+			r.named(t)
+		}
 		for arg := range t.TypeArgs().Types() {
-			if mentions(arg, match) {
+			if r.visit(arg) {
 				return true
 			}
 		}
-		return false
-	case *types.Pointer:
-		return mentions(t.Elem(), match)
-	case *types.Slice:
-		return mentions(t.Elem(), match)
-	case *types.Array:
-		return mentions(t.Elem(), match)
-	case *types.Chan:
-		return mentions(t.Elem(), match)
 	case *types.Map:
-		return mentions(t.Key(), match) || mentions(t.Elem(), match)
+		return r.visit(t.Key()) || r.visit(t.Elem())
+	case interface{ Elem() types.Type }:
+		return r.visit(t.Elem())
 	case *types.Signature:
-		return mentions(t.Params(), match) || mentions(t.Results(), match)
+		return r.visit(t.Params()) || r.visit(t.Results())
 	case *types.Tuple:
 		for variable := range t.Variables() {
-			if mentions(variable.Type(), match) {
+			if r.visit(variable.Type()) {
 				return true
 			}
 		}
-		return false
 	case *types.Struct:
 		for field := range t.Fields() {
-			if mentions(field.Type(), match) {
+			if r.visit(field.Type()) {
 				return true
 			}
 		}
-		return false
 	case *types.Interface:
-		// A method of an embedded interface can mention t itself.
+		// For an interface inside a term, only the flattened methods matter.
+		// A promoted method can refer back to this very interface.
+		if r.named != nil {
+			if r.seen[t] {
+				return false
+			}
+			if r.seen == nil {
+				r.seen = map[*types.Interface]bool{}
+			}
+			r.seen[t] = true
+			for m := range t.Methods() {
+				r.visit(m.Type())
+			}
+			return false
+		}
 		for method := range t.ExplicitMethods() {
-			if mentions(method.Type(), match) {
+			if r.visit(method.Type()) {
 				return true
 			}
 		}
 		for embedded := range t.EmbeddedTypes() {
-			if mentions(embedded, match) {
+			if r.visit(embedded) {
 				return true
 			}
 		}
-		return false
 	case *types.Union:
 		for term := range t.Terms() {
-			if mentions(term.Type(), match) {
+			if r.visit(term.Type()) {
 				return true
 			}
 		}
-		return false
-	default:
-		return false
 	}
+	return false
 }
 
 // witnesses yields corresponding old and new type-argument lists (concrete
@@ -385,18 +400,32 @@ func (c comparison) combinations(params []*types.TypeParam, inferred map[*types.
 	candidates := make([][][2]types.Type, len(params))
 	for i, param := range params {
 		candidates[i] = c.argumentCandidates(param, inferred[param])
-		if len(candidates[i]) == 0 {
-			return func(func([]types.Type, []types.Type) bool) {}
-		}
 	}
 	return func(yield func([]types.Type, []types.Type) bool) {
-		index := make([]int, len(params))
-		for range maxWitnessCombinations {
+		for index := range choiceIndices(candidates) {
 			oldArgs, newArgs := make([]types.Type, len(params)), make([]types.Type, len(params))
 			for i := range params {
 				oldArgs[i], newArgs[i] = candidates[i][index[i]][0], candidates[i][index[i]][1]
 			}
 			if !yield(oldArgs, newArgs) {
+				return
+			}
+		}
+	}
+}
+
+// choiceIndices enumerates the bounded product of the argument lists. The
+// caller consumes the indices before the next iteration reuses the slice.
+func choiceIndices[T any](candidates [][]T) func(yield func([]int) bool) {
+	return func(yield func([]int) bool) {
+		for _, choices := range candidates {
+			if len(choices) == 0 {
+				return
+			}
+		}
+		index := make([]int, len(candidates))
+		for range maxWitnessCombinations {
+			if !yield(index) {
 				return
 			}
 			position := len(index) - 1
@@ -531,21 +560,40 @@ func (c comparison) argumentCandidates(param *types.TypeParam, inferred []types.
 // type. Named types of the compared package correspond by name, those of other
 // packages by import path; predeclared and universe types are shared.
 func (c comparison) counterpart(t types.Type) (types.Type, bool) {
+	return c.mapType(t, nil)
+}
+
+// A producer call can carry a private type inferred from a surviving use,
+// even inside another argument. Relation witnesses still map by name only.
+func (c comparison) mapType(t types.Type, matches [][2]types.Type) (types.Type, bool) {
 	switch t := t.(type) {
 	case *types.Basic:
 		return t, true
 	case *types.Alias:
-		return c.counterpart(types.Unalias(t))
+		return c.mapType(types.Unalias(t), matches)
 	case *types.Named:
 		object := t.Obj()
 		if object.Pkg() == nil {
 			return t, true
 		}
+		name := object.Name()
+		if object.Pkg() == c.old && matches != nil {
+			if target := findMatch(matches, t); target != nil {
+				return target, true
+			}
+			if origin, ok := findMatch(matches, t.Origin()).(*types.Named); ok {
+				name = origin.Obj().Name()
+			} else if !object.Exported() {
+				// An unobserved private name isn't evidence of a value
+				// callers could supply, even if the name still exists.
+				return nil, false
+			}
+		}
 		pkg := c.newPackage(object.Pkg())
 		if pkg == nil {
 			return nil, false
 		}
-		mapped, ok := pkg.Scope().Lookup(object.Name()).(*types.TypeName)
+		mapped, ok := pkg.Scope().Lookup(name).(*types.TypeName)
 		if !ok {
 			return nil, false
 		}
@@ -560,7 +608,7 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		}
 		args := make([]types.Type, t.TypeArgs().Len())
 		for i := range args {
-			arg, ok := c.counterpart(t.TypeArgs().At(i))
+			arg, ok := c.mapType(t.TypeArgs().At(i), matches)
 			if !ok {
 				return nil, false
 			}
@@ -569,27 +617,27 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		instance, err := types.Instantiate(nil, mapped.Type(), args, true)
 		return instance, err == nil
 	case *types.Pointer:
-		elem, ok := c.counterpart(t.Elem())
+		elem, ok := c.mapType(t.Elem(), matches)
 		return types.NewPointer(elem), ok
 	case *types.Slice:
-		elem, ok := c.counterpart(t.Elem())
+		elem, ok := c.mapType(t.Elem(), matches)
 		return types.NewSlice(elem), ok
 	case *types.Array:
-		elem, ok := c.counterpart(t.Elem())
+		elem, ok := c.mapType(t.Elem(), matches)
 		return types.NewArray(elem, t.Len()), ok
 	case *types.Chan:
-		elem, ok := c.counterpart(t.Elem())
+		elem, ok := c.mapType(t.Elem(), matches)
 		return types.NewChan(t.Dir(), elem), ok
 	case *types.Map:
-		key, okKey := c.counterpart(t.Key())
-		elem, okElem := c.counterpart(t.Elem())
+		key, okKey := c.mapType(t.Key(), matches)
+		elem, okElem := c.mapType(t.Elem(), matches)
 		return types.NewMap(key, elem), okKey && okElem
 	case *types.Struct:
 		fields := make([]*types.Var, t.NumFields())
 		tags := make([]string, len(fields))
 		for i := range fields {
 			f := t.Field(i)
-			typ, ok := c.counterpart(f.Type())
+			typ, ok := c.mapType(f.Type(), matches)
 			pkg, mapped := c.memberPackage(f)
 			if !ok || !mapped {
 				return nil, false
@@ -599,7 +647,7 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		}
 		return types.NewStruct(fields, tags), true
 	case *types.Signature:
-		return c.counterpartSignature(t)
+		return c.counterpartSignature(t, matches)
 	case *types.Interface:
 		if !t.IsMethodSet() {
 			return nil, false
@@ -608,7 +656,7 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		// to this literal through the named interface that it embeds.
 		var methods []*types.Func
 		for m := range t.ExplicitMethods() {
-			sig, ok := c.counterpartSignature(m.Signature())
+			sig, ok := c.counterpartSignature(m.Signature(), matches)
 			pkg, mapped := c.memberPackage(m)
 			if !ok || !mapped {
 				return nil, false
@@ -617,7 +665,7 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		}
 		var embedded []types.Type
 		for elem := range t.EmbeddedTypes() {
-			mapped, ok := c.counterpart(elem)
+			mapped, ok := c.mapType(elem, matches)
 			if !ok || !types.IsInterface(mapped) {
 				return nil, false
 			}
@@ -638,7 +686,7 @@ func (c comparison) memberPackage(member types.Object) (*types.Package, bool) {
 	return pkg, pkg != nil
 }
 
-func (c comparison) counterpartSignature(sig *types.Signature) (*types.Signature, bool) {
+func (c comparison) counterpartSignature(sig *types.Signature, matches [][2]types.Type) (*types.Signature, bool) {
 	if sig.TypeParams().Len() != 0 {
 		return nil, false
 	}
@@ -646,7 +694,7 @@ func (c comparison) counterpartSignature(sig *types.Signature) (*types.Signature
 		vars := make([]*types.Var, list.Len())
 		for i := range vars {
 			v := list.At(i)
-			typ, ok := c.counterpart(v.Type())
+			typ, ok := c.mapType(v.Type(), matches)
 			if !ok {
 				return nil, false
 			}
