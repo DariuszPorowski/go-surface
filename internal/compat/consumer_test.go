@@ -122,6 +122,54 @@ func classification(events []Event) string {
 	return class
 }
 
+func checkSelectedClient(t *testing.T, old, new *types.Package, client, want string, names ...string) {
+	t.Helper()
+	if err := checkConsumer(old, client); err != nil {
+		t.Fatalf("old client %s: %v", client, err)
+	}
+	if err := checkConsumer(new, client); (err != nil) != (want == "breaking") {
+		t.Fatalf("new client %s: unexpected result: %v", client, err)
+	}
+	for _, name := range names {
+		events := ChangesSelected(old, new, only(old, name), only(new, name), Modules{})
+		if classification(events) != want || len(events) > 1 || len(events) == 1 && events[0].Symbol != name {
+			t.Errorf("%s selecting %s: got %+v, want %s", client, name, events, want)
+		}
+	}
+}
+
+func TestSelectedProducerPaths(t *testing.T) {
+	const prefix = `type id[T any] int;`
+	for _, tc := range []struct{ old, new, expr, want string }{
+		{`func A[T,U any]()id[T]{return 0}`, `func A[T,U any]()id[U]{return 0}`, `api.A[int,int]()`, "breaking"},
+		{`func A[T,U any]()[1]id[T]{panic(0)}`, `func A[T,U any]()[]id[T]{panic(0)}`, `api.A[int,int]()[0]`, "breaking"},
+		{`type row[T any] struct{V id[T]};func A[T,U any]()row[T]{panic(0)}`,
+			`type row[T any] struct{V int;W id[T]};func A[T,U any]()row[T]{panic(0)}`, `api.A[int,int]().V`, "none"},
+	} {
+		old := checkAPI(t, prefix+tc.old+`;func F(id[int]){}`)
+		new := checkAPI(t, prefix+tc.new+`;func F(int){}`)
+		checkSelectedClient(t, old, new, `func f(){api.F(`+tc.expr+`)}`, tc.want, "F")
+	}
+	const use = prefix + `func(id[T])seal(){};type sealer interface{seal()};func Use(sealer){};`
+	checkSelectedClient(t, checkAPI(t, use+`func F()id[int]{return 0}`), checkAPI(t, use+`func F()int{return 0}`),
+		`func f(){api.Use(api.F())}`, "breaking", "F")
+}
+
+func TestSelectedPrivateReplacements(t *testing.T) {
+	const prefix = `import "iter";type id[T any] int;type pair[K,V any] struct{k K;v V};`
+	snapshot := func(f, g string) *types.Package {
+		return checkAPI(t, prefix+`func F()iter.Seq[pair[`+f+`]]{return nil};func G()iter.Seq[pair[`+g+`]]{return nil}`)
+	}
+	old := snapshot("id[int],id[string]", "id[int],id[string]")
+	const client = `func f(){x:=api.F();x=api.G();_=x}`
+	for _, tc := range []struct{ g, want string }{
+		{"id[int],int", "breaking"},
+		{"int,id[string]", "none"},
+	} {
+		checkSelectedClient(t, old, snapshot("int,id[string]", tc.g), client, tc.want, "F", "G")
+	}
+}
+
 func TestCompilerBackedConformance(t *testing.T) {
 	families := map[string]bool{}
 	for _, fixture := range testutil.Cases(t) {

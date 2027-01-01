@@ -453,8 +453,8 @@ func (c comparison) same(a, b types.Type) bool {
 				return false
 			}
 			// Without the instance, clients can still use its operations.
-			return c.likeApidiff || (len(c.ignored) > 0 && types.Identical(x.Underlying(), b) && !c.usesMethods(x) &&
-				slices.Contains(c.ignored, c.replacedInstance(x, b)) && c.consistent(x, b))
+			return c.likeApidiff || (len(c.ignored) > 0 && types.Identical(x.Underlying(), b) &&
+				slices.Contains(c.ignored, c.replacedInstance(x, b)))
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
@@ -463,7 +463,7 @@ func (c comparison) same(a, b types.Type) bool {
 			return true
 		}
 		if len(c.ignored) > 0 && x.Obj().Pkg() == c.old && !x.Obj().Exported() {
-			return c.ignoresInstance(x, y) && c.consistent(x, y)
+			return c.ignoresInstance(x, y)
 		}
 		return c.sameList(x.TypeArgs(), y.TypeArgs())
 	case *types.Pointer:

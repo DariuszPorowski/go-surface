@@ -128,16 +128,27 @@ These cases share the rule ID `type.parameter.constraint.widened`. An
 Widening an exported constraint interface is breaking. Generic code may
 rely on operations that some of the newly allowed types don't support.
 
-Suppose `F` takes a private `id[int]` and now takes `int`. Callers can't
-notice if nothing else in your API involves `id[int]` anymore. If `A[int]()`
-still returns it, `F(A[int]())` no longer compiles and go-surface reports
-`type.changed`. The same goes for `Page[int]` with
-`type Page[T any] struct{ Next id[T] }`.
+Suppose `F` takes a private `id[int]` and now takes `int`. With
+`func A[T, U any]() id[T]`, the call `F(A[int, string]())` stops compiling
+and go-surface reports `type.changed`. If `A` returns a struct instead,
+go-surface follows the same selectors in both versions. If the parameter
+of `F` and the field `A[int, string]().V` both change to `int`, adding a
+field `W` of the old type doesn't break the call through `V`.
 
-With `func A[T, U any]() id[T]`, callers have to supply `U` themselves, so
-go-surface looks for a type that satisfies its constraint. If it can't tell
-whether callers can get an `id[int]`, for example because only a private type
-satisfies the constraint, it reports `type.changed` as `unknown`.
+Go checks generic callers even when nobody can instantiate them. For example,
+`func f[U interface{int; string}]() { F(A[int, U]()) }` can compile even
+though no concrete type satisfies `U`'s constraint. In contrast, if the
+result fixes `T` to `int`, then `int` itself has to satisfy `T`'s constraint.
+An exported alias can name a private type, but callers must be able to
+write every argument of the alias. If go-surface can't establish whether
+callers can still obtain the old instance, it reports `type.changed` as
+`unknown`.
+
+Callers can also pass a result to a parameter whose interface they can't
+name. When a private generic instance changes, go-surface checks whether
+it still implements that interface, including its unexported methods.
+For a file selection it checks uses elsewhere in the package for context
+but reports changes only in the selection.
 
 When declarations alone don't show whether a generic type still implements
 an interface, go-surface tries a limited set of type arguments. If a case

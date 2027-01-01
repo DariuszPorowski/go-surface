@@ -32,6 +32,10 @@ func (r relationSide) symbolic() types.Type {
 	return r.instantiate(args, false)
 }
 
+func symbolicType(t types.Type) types.Type {
+	return (relationSide{origin: t, params: declarationParameters(t)}).symbolic()
+}
+
 func (r relationSide) instantiate(args []types.Type, validate bool) types.Type {
 	if len(r.params) == 0 {
 		return r.origin
@@ -253,6 +257,89 @@ func methodSetOf(base types.Type) *types.MethodSet {
 	return types.NewMethodSet(types.NewPointer(base))
 }
 
+// instanceLoss checks the operations clients can use even when they can't
+// name the instance. A parameter or constraint can expose a sealed interface
+// without giving clients a name for that interface either.
+func (c comparison) instanceLoss(old *types.Named, replacement types.Type) Compatibility {
+	ptr, nextPtr := types.NewPointer(old), types.NewPointer(replacement)
+	if _, basic := replacement.(*types.Basic); basic {
+		for m := range types.NewMethodSet(ptr).Methods() {
+			if m.Obj().Exported() {
+				return Breaking
+			}
+		}
+	}
+	class := Compatible
+	for _, pair := range c.uses().interfaces {
+		for _, form := range [][2]types.Type{{old, replacement}, {ptr, nextPtr}} {
+			switch c.implementationChange(form[0], form[1], pair[0], pair[1]) {
+			case Breaking:
+				return Breaking
+			case Unknown:
+				class = Unknown
+			}
+		}
+	}
+	return class
+}
+
+// Check the same interface use and type arguments on both sides. In
+// particular, implementing Sealed[string] doesn't preserve Sealed[int].
+func (c comparison) implementationChange(old, replacement types.Type, before, after *types.Interface) Compatibility {
+	var args map[*types.TypeParam]types.Type
+	params := appendParameters(nil, before)
+	if before.NumMethods() != 0 {
+		// A method can also fix a parameter of the producer: seal(int)
+		// requires T=int in the result of func F[T any]() id[T].
+		params = appendParameters(params, old)
+	}
+	if len(params) > 0 {
+		for i := 0; i < len(params); i++ {
+			params = appendParameters(params, params[i].Constraint())
+		}
+		view := c.within(c.public())
+		args = map[*types.TypeParam]types.Type{}
+		view.arguments = args
+		if _, possible := view.inferFrom(before, old, params); !possible {
+			return Compatible
+		}
+		if class := view.completeArguments(params); class != Breaking {
+			return class
+		}
+		instance, ok := view.counterpart(before)
+		if !ok {
+			return Unknown
+		}
+		before = interfaceOf(instance)
+		if old, ok = view.counterpart(old); !ok {
+			return Unknown
+		}
+	}
+	accepts := func(t types.Type, iface *types.Interface) bool {
+		if iface.IsMethodSet() {
+			return types.Implements(t, iface)
+		}
+		return types.Satisfies(t, iface)
+	}
+	if !accepts(old, before) {
+		return Compatible
+	}
+	if len(args) > 0 && mentionsTypeParam(replacement) {
+		var ok bool
+		if replacement, ok = c.applyArguments(replacement, args); !ok {
+			return Unknown
+		}
+	}
+	mapped, ok := c.applyArguments(after, args)
+	if !ok {
+		return Unknown
+	}
+	if !accepts(replacement, interfaceOf(mapped)) {
+		return Breaking
+	}
+	return Compatible
+}
+
 // relevantSignatures returns the signatures that decide the relation and
 // reports whether they, and the value or pointer receiver of every concrete
 // method involved, are structurally unchanged.
@@ -293,18 +380,28 @@ func mentionsTypeParam(t types.Type) bool {
 	return mentions(t, func(t types.Type) bool { _, ok := t.(*types.TypeParam); return ok })
 }
 
+func appendParameters(params []*types.TypeParam, t types.Type) []*types.TypeParam {
+	mentions(t, func(t types.Type) bool {
+		if p, ok := t.(*types.TypeParam); ok && !slices.Contains(params, p) {
+			params = append(params, p)
+		}
+		return false
+	})
+	return params
+}
+
 // mentions reports whether match accepts t or a type that t is written with.
 func mentions(t types.Type, match func(types.Type) bool) bool {
 	return mentionsExcept(t, func(types.Type) bool { return false }, match)
 }
 
-// mentionsExcept is like mentions but doesn't look into types that skip accepts.
+// mentionsExcept is like mentions but skips whole subtrees, including their roots.
 func mentionsExcept(t types.Type, skip, match func(types.Type) bool) bool {
-	if match(t) {
-		return true
-	}
 	if skip(t) {
 		return false
+	}
+	if match(t) {
+		return true
 	}
 	switch t := t.(type) {
 	case *types.Alias:

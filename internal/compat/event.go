@@ -136,11 +136,7 @@ func changes(old, new *types.Package, roots []string, oldExposure, newExposure E
 	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()],
 		roots: roots, unimportable: true}
 	c.unimportable = !c.importable(new)
-	c.sameSelector = sync.OnceValue(func() (pairs [][2]*types.Func) {
-		matchUses(old, new, c.public().exposure[old.Path()], c.newPublic().exposure[new.Path()], func(string, string) {},
-			func(from, to *types.Func) { pairs = append(pairs, [2]*types.Func{from, to}) })
-		return pairs
-	})
+	c.uses = sync.OnceValue(c.pairedUses)
 	access := map[string]Access{}
 	maps.Copy(access, oldExposure[old.Path()])
 	for name, next := range c.selectedNew {

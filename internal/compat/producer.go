@@ -36,7 +36,7 @@ func newProducer(object types.Object) *producer {
 		p.variables = types.NewTuple(slices.AppendSeq(slices.Collect(sig.Params().Variables()), sig.Results().Variables())...)
 	case *types.TypeName:
 		p.params = declarationParameters(object.Type())
-		if t := (relationSide{origin: object.Type(), params: p.params}).symbolic(); t != nil {
+		if t := symbolicType(object.Type()); t != nil {
 			p.variables = types.NewTuple(types.NewVar(token.NoPos, nil, "", t))
 		}
 	}
@@ -75,8 +75,8 @@ type clientFacts struct {
 	available     []replacedType
 	open          map[openKey]link
 	aliases       map[*types.Package][]*types.TypeName
+	spellings     map[types.Type]bool
 	replaced      []replacedType
-	ignored       []replacedType
 }
 
 type replacedType struct {
@@ -90,7 +90,7 @@ type replacedType struct {
 // the old one, Compatible if they can't and Unknown if we can't tell.
 func (c comparison) replacedInstance(old *types.Named, replacement types.Type) Compatibility {
 	c.likeApidiff, c.ignored = false, nil
-	if old.Obj().Exported() || c.exposedInstance(old) != nil {
+	if old.Obj().Exported() {
 		return Breaking
 	}
 	if mentionsTypeParam(old) || mentionsTypeParam(replacement) {
@@ -118,58 +118,93 @@ func (c comparison) canProduce(old *types.Named, replacement types.Type) (class 
 			class = Unknown
 		}
 	}()
-	name, ok := c.new.Scope().Lookup(old.Obj().Name()).(*types.TypeName)
+	class = c.instanceLoss(old, replacement)
+	if class == Breaking {
+		return Breaking
+	}
+	for _, use := range c.uses().named[old.Obj()] {
+		if use.old.TypeArgs().Len() == 0 || types.Identical(use.new, replacement) {
+			continue
+		}
+		// Clients can combine values from different declarations. Look at
+		// all their uses before ignoring either one, regardless of selection
+		// or the order in which the declarations are compared.
+		if types.Identical(use.old, old) {
+			return Breaking
+		}
+		switch c.producerUse(use, old, replacement) {
+		case Breaking:
+			return Breaking
+		case Unknown:
+			class = Unknown
+		}
+	}
+	return class
+}
+
+// producerUse requires the same selector path and a usable instantiation on
+// both sides. A nil target means that the type arguments couldn't be mapped.
+func (c comparison) producerUse(use instancePair, old *types.Named, replacement types.Type) Compatibility {
+	before, after := c.within(c.public()), c.within(c.newPublic())
+	if !mentionsTypeParam(use.old) {
+		// A concrete result can also supply a generic consumer.
+		params := appendParameters(nil, old)
+		if len(params) == 0 {
+			return Compatible
+		}
+		var ok bool
+		if before.arguments, ok = before.match(old, use.old, params); !ok {
+			return Compatible
+		}
+		return before.completeArguments(params)
+	}
+	current, ok := use.new.(*types.Named)
 	if !ok {
 		return Compatible
 	}
-	generic, ok := types.Unalias(name.Type()).(*types.Named)
-	if !ok {
-		return Compatible
-	}
-	// Without a target, any instance could be the one. A type parameter has no
-	// counterpart, and neither does a type argument with a new name.
 	var previous, target *types.Named
 	if !mentionsTypeParam(old) {
 		previous = old
+		args, ok := before.match(use.old, old, appendParameters(nil, use.old))
+		if !ok {
+			return Compatible
+		}
+		if mapped, ok := c.applyArguments(current, args); ok {
+			if types.Identical(mapped, replacement) {
+				return Compatible
+			}
+			target, _ = mapped.(*types.Named)
+		} else if mapped, ok := c.counterpart(old); ok {
+			// A[T, U] may now return id[U] instead of id[T]. Try the same
+			// instance on both sides, as in A[int, int].
+			if same, ok := types.Unalias(mapped).(*types.Named); ok && same.Obj() == current.Obj() {
+				target = same
+			}
+		}
 	}
-	if mapped, ok := c.counterpart(old); ok {
-		target, _ = types.Unalias(mapped).(*types.Named)
-	}
-	class = Compatible
-	for _, current := range c.newPublic().producers {
-		// The selected API can wrap a function that clients can't import.
-		direct := !c.unimportable || c.selects(current.receiver())
-		if !direct && !c.selectsGeneric() {
+	class := Compatible
+	for _, p := range c.public().producers {
+		prior := before.supplies(p, use.old, previous, nil)
+		if prior == Compatible {
 			continue
 		}
-		after := c.within(c.newPublic()).supplies(current, generic.Obj(), target, replacement)
-		if after == Compatible {
-			continue
-		}
-		before := Compatible
-		for _, producer := range c.public().producers {
-			same, certain := c.sameProducer(producer, current)
+		for _, q := range c.newPublic().producers {
+			same, certain := c.sameProducer(p, q)
 			if !same {
 				continue
 			}
-			switch c.within(c.public()).supplies(producer, old.Obj(), previous, nil) {
-			case Breaking:
-				if certain && direct {
-					before = Breaking
-					break
-				}
-				fallthrough
-			case Unknown:
-				if before == Compatible {
-					before = Unknown
-				}
+			// The selected API can wrap a function that clients can't import.
+			direct := !c.unimportable || c.selects(q.receiver())
+			if !direct && !c.selectsGeneric() {
+				continue
 			}
-		}
-		if before == Breaking && after == Breaking {
-			return Breaking
-		}
-		if before != Compatible {
-			class = Unknown
+			next := after.supplies(q, current, target, replacement)
+			if prior == Breaking && next == Breaking && certain && direct {
+				return Breaking
+			}
+			if next != Compatible {
+				class = Unknown
+			}
 		}
 	}
 	return class
@@ -192,7 +227,7 @@ func (c comparison) sameProducer(old, current *producer) (same, certain bool) {
 		return a.Origin() == other.Origin() && types.Identical(a.Signature().Recv().Type(), other.Signature().Recv().Type())
 	}
 	found := false
-	for _, pair := range c.sameSelector() {
+	for _, pair := range c.uses().methods {
 		if equal(pair[0], old.Object) {
 			if equal(pair[1], current.Object) {
 				return true, true
@@ -235,21 +270,22 @@ func (c comparison) within(version *exposer) comparison {
 	return comparison{old: pkg, new: pkg, public: public, newPublic: public, unimportable: c.unimportable, roots: c.roots}
 }
 
-// supplies checks whether clients can obtain target, an instance of generic,
-// from p. A result can be that instance or lead to it, as in *A[int]() or
-// A[int]()[0]. A parameter will do, too: func zero[P any](func(P)) (p P) turns
-// it into a value. A nil target stands for an unknown instance. A use that also
-// works with the replacement, if any, doesn't count.
-func (c comparison) supplies(p *producer, generic *types.TypeName, target *types.Named, replacement types.Type) Compatibility {
+// supplies checks whether clients can obtain target from p through pattern,
+// or through any path if pattern is nil. A result can be that instance or lead
+// to it, as in *A[int]() or A[int]()[0]. A parameter will do, too:
+// func zero[P any](func(P)) (p P) turns it into a value. A nil target stands
+// for an unknown instance. A use that also works with the replacement doesn't
+// count.
+func (c comparison) supplies(p *producer, pattern, target *types.Named, replacement types.Type) Compatibility {
 	if !p.found {
 		var instances []reachedInstance
 		for _, level := range []link{held, possible} {
 			c.reach(p.variables, level == held, c.transparent(level), func(t types.Type) bool {
-				if named, ok := t.(*types.Named); ok && named.TypeArgs().Len() > 0 &&
+				if named, ok := t.(*types.Named); ok &&
 					!slices.ContainsFunc(instances, func(known reachedInstance) bool { return known.Named == named }) {
 					instances = append(instances, reachedInstance{named, level == held})
 				}
-				// exposedInstance covers what doesn't depend on type parameters.
+				// Paired uses cover what doesn't depend on type parameters.
 				return mentionsTypeParam(t)
 			})
 		}
@@ -257,21 +293,18 @@ func (c comparison) supplies(p *producer, generic *types.TypeName, target *types
 	}
 	class := Compatible
 	for _, instance := range p.instances {
-		if instance.Obj() != generic {
+		if pattern != nil && !types.Identical(instance.Named, pattern) {
 			continue
 		}
 		if target == nil {
 			return Unknown
 		}
+		if instance.Obj() != target.Obj() {
+			continue
+		}
 		own := append(p.receiverParams(), p.params...)
 		// A method that leads to the instance can have type parameters, too.
-		all := slices.Clone(own)
-		mentions(instance.Named, func(t types.Type) bool {
-			if p, ok := t.(*types.TypeParam); ok && !slices.Contains(all, p) {
-				all = append(all, p)
-			}
-			return false
-		})
+		all := appendParameters(slices.Clone(own), instance.Named)
 		var ok bool
 		if c.arguments, ok = c.match(instance.Named, target, all); !ok {
 			continue
@@ -351,22 +384,6 @@ func (c comparison) ignoresInstance(x, y *types.Named) bool {
 	return ignored
 }
 
-// consistent reports whether every other use of old that same ignored has the
-// same replacement. Clients can combine values from two uses.
-func (c comparison) consistent(old *types.Named, replacement types.Type) bool {
-	if mentionsTypeParam(old) {
-		return true
-	}
-	facts := &c.newPublic().clients
-	for _, known := range facts.ignored {
-		if types.Identical(known.old, old) {
-			return types.Identical(known.replacement, replacement)
-		}
-	}
-	facts.ignored = append(facts.ignored, replacedType{old: old, replacement: replacement})
-	return true
-}
-
 // link says how an exported declaration connects a type argument of a private
 // generic type with something that clients can use.
 type link int
@@ -406,7 +423,9 @@ func (c comparison) transparent(level link) func(*types.Named, int) bool {
 
 // spellable reports whether clients can write t with other type arguments.
 func (c comparison) spellable(t *types.Named) bool {
-	if c.unwritable(t) {
+	// An alias of a single instance doesn't name the generic declaration.
+	// Generic aliases that expose an argument are handled by link.
+	if c.hidden(t) {
 		return false
 	}
 	for p := range t.TypeParams().TypeParams() {
@@ -509,11 +528,11 @@ func (c comparison) independent(t types.Type) bool {
 	c.alone = true
 	return !mentionsExcept(t, c.spelled, func(t types.Type) bool {
 		named, ok := t.(*types.Named)
-		if !ok || named.TypeArgs().Len() == 0 || !c.unwritable(t) {
-			return c.unwritable(t) && !c.obtainable(t)
+		if !ok || named.TypeArgs().Len() == 0 || !c.hidden(t) {
+			return c.hidden(t) && !c.obtainable(t)
 		}
 		return !slices.ContainsFunc(c.public().producers, func(p *producer) bool {
-			return c.supplies(p, named.Obj(), named, nil) == Breaking
+			return c.supplies(p, nil, named, nil) == Breaking
 		}) && !c.obtainable(t)
 	})
 }
@@ -679,8 +698,8 @@ func (c comparison) inferable(params []*types.TypeParam, variables []*types.Var)
 			continue
 		}
 		class = Unknown
-		// Go can take it from a constraint with a single type, too.
-		if len(constraintTerms(p.Constraint())) == 0 && !slices.ContainsFunc(params, func(other *types.TypeParam) bool {
+		// Only an exact term can determine an argument from its constraint alone.
+		if !hasExactTerm(p.Constraint()) && !slices.ContainsFunc(params, func(other *types.TypeParam) bool {
 			return other != p && mentions(other.Constraint().Underlying(), func(t types.Type) bool { return t == p })
 		}) {
 			return Compatible
@@ -808,7 +827,7 @@ func (c comparison) reach(variables *types.Tuple, certain bool, transparent func
 			if sig := method.Obj().Type().(*types.Signature); method.Obj().Exported() {
 				class := c.instantiable(sig)
 				if class == Breaking || (class == Unknown && !certain) {
-					methods.enter(sig)
+					methods.enter(method.Obj().(*types.Func))
 					next(sig)
 				}
 				skipped = skipped || (class == Unknown && certain)
@@ -853,28 +872,19 @@ func (c comparison) match(pattern, concrete types.Type, params []*types.TypePara
 	return found, ok && types.Identical(instance, concrete)
 }
 
-// completeArguments adds the type arguments that the instance a producer
-// returns doesn't determine, such as U in A[T, U any]() id[T]. It returns
-// Breaking if it finds them all, Compatible if no types satisfy the constraints
-// and Unknown otherwise.
+// completeArguments first propagates the arguments forced by a use, such
+// as E when S is []int in [S ~[]E, E any]. Only then can the caller choose
+// the remaining arguments. It returns Breaking for a valid instantiation,
+// Compatible for a contradiction, and Unknown if the choice didn't settle it.
 func (c comparison) completeArguments(params []*types.TypeParam) Compatibility {
-	// Once we choose an argument, another choice might have worked.
 	unsatisfied := Compatible
 	for {
-		var open *types.TypeParam
-		var choice types.Type
-		complete, inferred := true, false
+		var open []*types.TypeParam
+		unresolved, inferred := false, false
 		for _, p := range params {
 			arg := c.arguments[p]
 			if arg == nil {
-				complete = false
-				arg, possible := c.chooseArgument(p)
-				if !possible {
-					return unsatisfied
-				}
-				if open == nil && arg != nil {
-					open, choice = p, arg
-				}
+				open = append(open, p)
 				continue
 			}
 			if constraint, ok := c.counterpart(p.Constraint()); ok {
@@ -883,22 +893,33 @@ func (c comparison) completeArguments(params []*types.TypeParam) Compatibility {
 				}
 				continue
 			}
-			complete = false
+			unresolved = true
 			added, possible := c.inferFrom(p.Constraint(), arg, params)
 			if !possible {
 				return unsatisfied
 			}
 			inferred = inferred || added
 		}
-		switch {
-		case complete:
-			return Breaking
-		case inferred:
+		if inferred {
 			continue
-		case open == nil:
-			return Unknown
 		}
-		c.arguments[open], unsatisfied = choice, Unknown
+		if len(open) == 0 {
+			if unresolved {
+				return Unknown
+			}
+			return Breaking
+		}
+		// Go checks a generic caller even if nobody can instantiate it.
+		// U's empty type set is a subset of every constraint's type set:
+		// func f[U interface{int; string}]() { F(A[int, U]()) }
+		// A caller can also use the same U in a producer and an interface.
+		// Check the resulting substitution with types.Satisfies above.
+		empty := types.NewInterfaceType(nil, []types.Type{types.Typ[types.Int], types.Typ[types.String]}).Complete()
+		witness := types.NewTypeParam(types.NewTypeName(token.NoPos, nil, "U", nil), empty)
+		for _, p := range open {
+			c.arguments[p] = witness
+		}
+		unsatisfied = Unknown
 	}
 }
 
@@ -906,7 +927,26 @@ func (c comparison) completeArguments(params []*types.TypeParam) Compatibility {
 // constraint, such as E in [S ~[]E, E any]. possible is false if arg can't
 // satisfy the constraint.
 func (c comparison) inferFrom(constraint, arg types.Type, params []*types.TypeParam) (added, possible bool) {
-	for element := range constraint.Underlying().(*types.Interface).EmbeddedTypes() {
+	iface := constraint.Underlying().(*types.Interface)
+	// All the methods have to agree on one binding for each parameter.
+	inferred := map[*types.TypeParam][]types.Type{}
+	for m := range iface.Methods() {
+		own, _, _ := types.LookupFieldOrMethod(arg, false, m.Pkg(), m.Name())
+		if _, ok := own.(*types.Func); !ok {
+			return false, false
+		}
+		c.bind(m.Type(), own.Type(), params, inferred)
+		c.bind(own.Type(), m.Type(), params, inferred)
+	}
+	for p, args := range inferred {
+		if len(args) != 1 {
+			return false, false
+		}
+		if c.arguments[p] == nil {
+			c.arguments[p], added = args[0], true
+		}
+	}
+	for element := range iface.EmbeddedTypes() {
 		if types.IsInterface(element) {
 			more, possible := c.inferFrom(element, arg, params)
 			if !possible {
@@ -951,122 +991,26 @@ func (c comparison) inferFrom(constraint, arg types.Type, params []*types.TypePa
 	return added, true
 }
 
-// chooseArgument looks for a type argument for p that clients can write. A type
-// that satisfies the constraint is one of its terms, or has the underlying type
-// and methods of one that we declare here. possible is false if none does.
-func (c comparison) chooseArgument(p *types.TypeParam) (arg types.Type, possible bool) {
-	defer delete(c.arguments, p)
-	resolve := func(arg types.Type) *types.Interface {
-		c.arguments[p] = arg
-		constraint, ok := c.counterpart(p.Constraint())
-		if !ok {
-			return nil
-		}
-		return constraint.Underlying().(*types.Interface)
-	}
-	satisfied := func(arg types.Type) bool {
-		constraint := resolve(arg)
-		return constraint != nil && types.Satisfies(arg, constraint)
-	}
-	// declare returns a type of pkg with the methods of the constraint that pkg
-	// can declare. The constraint can mention p itself, as in Less(T) bool.
-	declare := func(pkg *types.Package, underlying types.Type) types.Type {
-		t := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "T", nil), underlying, nil)
-		if constraint := resolve(t); constraint != nil && canDeclare(underlying, constraint) {
-			for m := range constraint.Methods() {
-				if sig := m.Signature(); m.Exported() || m.Pkg() == pkg {
-					receiver := types.NewVar(token.NoPos, pkg, "", t)
-					t.AddMethod(types.NewFunc(token.NoPos, pkg, m.Name(),
-						types.NewSignatureType(receiver, nil, nil, sig.Params(), sig.Results(), sig.Variadic())))
-				}
-			}
-		}
-		return t
-	}
-	client := types.NewPackage("client", "client")
-	constraint := resolve(declare(client, types.Typ[types.Int]))
-	if constraint == nil {
-		return nil, true
-	}
-	possible = mentions(p.Constraint(), func(t types.Type) bool { return t == p })
-	// Only the package of an unexported method can declare it.
-	owner, writable := client, true
-	for m := range constraint.Methods() {
-		if !m.Exported() {
-			possible = possible || (owner != client && owner != m.Pkg())
-			owner = m.Pkg()
-		}
-		writable = writable && m.Exported() && !c.private(m.Type())
-	}
-	terms := append([]*types.Term{types.NewTerm(true, types.Typ[types.Int])}, constraintTerms(constraint)...)
-	if itself, ok := c.counterpart(p.Constraint()); ok && constraint.IsMethodSet() {
-		terms = append(terms, types.NewTerm(false, itself))
-	}
-	for _, term := range terms {
-		t := term.Type()
-		if satisfied(t) {
-			possible = true
-			if !c.private(t) {
-				return t, true
-			}
-		}
-		if !term.Tilde() {
-			continue
-		}
-		if declared := declare(owner, t); satisfied(declared) {
-			possible = true
-			if writable && !c.private(t) {
-				return declared, true
-			}
-		}
-	}
-	return nil, possible
-}
-
-// constraintTerms lists the terms of all unions in a constraint.
-func constraintTerms(t types.Type) []*types.Term {
-	var terms []*types.Term
+// hasExactTerm is a necessary, not sufficient, condition for inference from
+// a constraint alone. usable leaves the final decision to the type checker.
+func hasExactTerm(t types.Type) bool {
 	switch t := t.Underlying().(type) {
+	case *types.Union:
+		for term := range t.Terms() {
+			if !term.Tilde() && hasExactTerm(term.Type()) {
+				return true
+			}
+		}
 	case *types.Interface:
 		for element := range t.EmbeddedTypes() {
-			if union, ok := types.Unalias(element).(*types.Union); ok {
-				for term := range union.Terms() {
-					if types.IsInterface(term.Type()) {
-						terms = append(terms, constraintTerms(term.Type())...)
-					} else {
-						terms = append(terms, term)
-					}
-				}
-			} else if types.IsInterface(element) {
-				terms = append(terms, constraintTerms(element)...)
-			} else {
-				terms = append(terms, types.NewTerm(false, element))
+			if hasExactTerm(element) {
+				return true
 			}
 		}
+	default:
+		return true
 	}
-	return terms
-}
-
-// canDeclare reports whether Go allows the methods of iface on a type declared
-// with the given underlying type.
-func canDeclare(underlying types.Type, iface *types.Interface) bool {
-	for m := range iface.Methods() {
-		switch underlying := underlying.(type) {
-		case *types.Pointer:
-			return false
-		case *types.Basic:
-			if underlying.Kind() == types.UnsafePointer {
-				return false
-			}
-		case *types.Struct:
-			for field := range underlying.Fields() {
-				if field.Id() == m.Id() {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	return false
 }
 
 // usable asks the type checker whether clients can use p with the chosen type
@@ -1207,7 +1151,7 @@ func (c comparison) available(t types.Type) bool {
 		}
 		for _, p := range c.public().producers {
 			if class == Compatible {
-				class = c.supplies(p, named.Obj(), named, nil)
+				class = c.supplies(p, nil, named, nil)
 			}
 		}
 		facts.available = append(facts.available, replacedType{old: named, class: class})
@@ -1234,6 +1178,9 @@ func (c comparison) genericUse(client *types.Package, sig *types.Signature, targ
 	c.abstract = func(t types.Type) types.Type {
 		if types.Identical(t, target) {
 			return result
+		}
+		if _, ok := t.(*types.TypeParam); ok {
+			return t // A parameter of the generic caller.
 		}
 		if c.unwritable(t) {
 			return fresh()
@@ -1262,7 +1209,7 @@ func (c comparison) genericUse(client *types.Package, sig *types.Signature, targ
 // supply any part of it that they can't write.
 func (c comparison) obtainable(t types.Type) bool {
 	return !mentionsExcept(t, c.spelled, func(t types.Type) bool {
-		return c.unwritable(t) && !slices.ContainsFunc(c.supplied(), func(s types.Type) bool { return types.Identical(s, t) })
+		return c.hidden(t) && !slices.ContainsFunc(c.supplied(), func(s types.Type) bool { return types.Identical(s, t) })
 	})
 }
 
@@ -1303,7 +1250,7 @@ func (c comparison) supplied() []types.Type {
 }
 
 // private reports whether clients can't write t.
-func (c comparison) private(t types.Type) bool { return mentionsExcept(t, c.spelled, c.unwritable) }
+func (c comparison) private(t types.Type) bool { return mentionsExcept(t, c.spelled, c.hidden) }
 
 // unwritable reports whether t itself has a name that clients can't use, apart
 // from the types it is written with. An exported alias can stand for a type.
@@ -1327,45 +1274,71 @@ func (c comparison) hidden(t types.Type) bool {
 	return false
 }
 
-// maxSpelling limits the aliases that it takes to write a type.
-const maxSpelling = 4
+type aliasLookup struct {
+	target types.Type
+	outer  *aliasLookup
+	cyclic bool
+}
 
 // spelled reports whether an exported alias, such as Public[int], lets clients
 // write t although it or a type that it is written with is hidden.
 func (c comparison) spelled(t types.Type) bool {
-	// The constraint of an alias can lead back to t, or to larger and larger
-	// types, as in type Rows[T any, X ~[][]T] = []T.
-	if !mentions(t, c.hidden) || len(c.spelling) == maxSpelling || slices.ContainsFunc(c.spelling, func(known types.Type) bool { return types.Identical(known, t) }) {
+	facts := &c.public().clients
+	if known, ok := facts.spellings[t]; ok {
+		return known
+	}
+	if !mentions(t, c.hidden) {
 		return false
 	}
-	c.spelling, c.abstract = append(slices.Clone(c.spelling), t), nil
+	// A constraint can infer the original type as an argument. A failed
+	// lookup inside this cycle may succeed once the outer lookup finishes.
+	for q := c.spelling; q != nil; q = q.outer {
+		if types.Identical(q.target, t) {
+			for inner := c.spelling; inner != q; inner = inner.outer {
+				inner.cyclic = true
+			}
+			return false
+		}
+	}
+	c.spelling = &aliasLookup{target: t, outer: c.spelling}
+	c.abstract = nil
 	packages := []*types.Package{c.new}
 	if named, ok := t.(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg() != c.new {
 		packages = append(packages, named.Obj().Pkg())
 	}
-	return slices.ContainsFunc(packages, func(pkg *types.Package) bool {
+	found := slices.ContainsFunc(packages, func(pkg *types.Package) bool {
 		return slices.ContainsFunc(c.exportedAliases(pkg), func(object *types.TypeName) bool {
-			params := declarationParameters(object.Type())
-			if len(params) == 0 {
-				return types.Identical(object.Type(), t)
-			}
-			pattern := types.Unalias(object.Type())
-			if _, ok := pattern.(*types.TypeParam); ok || mentionsTypeParam(t) {
-				return false
-			}
-			found, ok := c.match(pattern, t, params)
-			if !ok {
-				return false
-			}
-			for _, arg := range found {
-				if c.private(arg) {
-					return false
-				}
-			}
-			c.arguments = found
-			return c.completeArguments(params) == Breaking
+			return c.aliasSpells(object, t)
 		})
 	})
+	if found || !c.spelling.cyclic {
+		if facts.spellings == nil {
+			facts.spellings = map[types.Type]bool{}
+		}
+		facts.spellings[t] = found
+	}
+	return found
+}
+
+func (c comparison) aliasSpells(alias *types.TypeName, t types.Type) bool {
+	params := declarationParameters(alias.Type())
+	if len(params) == 0 {
+		return types.Identical(alias.Type(), t)
+	}
+	pattern := types.Unalias(alias.Type())
+	if _, ok := pattern.(*types.TypeParam); ok || mentionsTypeParam(t) {
+		return false
+	}
+	var ok bool
+	if c.arguments, ok = c.match(pattern, t, params); !ok {
+		return false
+	}
+	if c.completeArguments(params) != Breaking {
+		return false
+	}
+	// Go requires every alias argument explicitly, including those that
+	// completion deduced from another argument's constraint.
+	return !slices.ContainsFunc(params, func(p *types.TypeParam) bool { return c.private(c.arguments[p]) })
 }
 
 // exportedAliases lists the aliases that clients can import from pkg.

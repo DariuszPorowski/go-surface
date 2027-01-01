@@ -313,42 +313,6 @@ func hasMethod(t types.Type, addressable bool, name string) bool {
 	return ok
 }
 
-// usesMethods reports whether clients can use a method of an old type: an
-// exported one, or all of an exported interface.
-func (c comparison) usesMethods(t types.Type) bool {
-	methods := types.NewMethodSet(types.NewPointer(t))
-	for method := range methods.Methods() {
-		if method.Obj().Exported() {
-			return true
-		}
-	}
-	return methods.Len() > 0 && slices.ContainsFunc(c.old.Scope().Names(), func(name string) bool {
-		object, ok := c.old.Scope().Lookup(name).(*types.TypeName)
-		if !ok || !object.Exported() {
-			return false
-		}
-		iface, ok := object.Type().Underlying().(*types.Interface)
-		if !ok || iface.NumMethods() == 0 {
-			return false
-		}
-		params := declarationParameters(object.Type())
-		if len(params) == 0 {
-			return types.Implements(types.NewPointer(t), iface)
-		}
-		// Some type argument might do.
-		for method := range iface.Methods() {
-			own := methods.Lookup(method.Pkg(), method.Name())
-			if own == nil {
-				return false
-			}
-			if _, ok := c.within(c.public()).match(method.Type(), own.Type(), params); !ok {
-				return false
-			}
-		}
-		return true
-	})
-}
-
 func unexportedMethod(t *types.Interface) *types.Func {
 	for method := range t.Methods() {
 		if !method.Exported() {

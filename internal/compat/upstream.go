@@ -16,8 +16,9 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
-	// The old and new methods that a selector finds in the same place.
-	sameSelector func() [][2]*types.Func
+	// Uses that survive at the same place in the whole API, even when
+	// only one of the declarations involved is selected.
+	uses func() *pairedUses
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
 	// unimportable is set for an internal package that only a dependency uses.
@@ -30,8 +31,8 @@ type comparison struct {
 	// ignored makes same ignore replaced instances of private generic types if
 	// replacedInstance returns one of these classes (see ignoresInstance).
 	ignored []Compatibility
-	// spelling lists the types that spelled is looking up.
-	spelling []types.Type
+	// spelling lists the alias lookups in progress.
+	spelling *aliasLookup
 	// alone makes usable ignore that Go can infer a type argument from another
 	// function.
 	alone bool

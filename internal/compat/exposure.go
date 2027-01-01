@@ -106,17 +106,17 @@ const maxExpansions = 200
 // The List[U] that func (List[T]) Map[U any](func(T) U) List[U] returns has a
 // Map method with a type parameter of its own, and so on.
 type expansion struct {
-	params map[*types.TypeParam]bool
+	params map[*types.TypeParam]string
 	seen   map[string]bool
 	count  map[string]int
 }
 
-func (e *expansion) enter(method *types.Signature) {
-	for p := range method.TypeParams().TypeParams() {
+func (e *expansion) enter(method *types.Func) {
+	for p := range method.Signature().TypeParams().TypeParams() {
 		if e.params == nil {
-			e.params, e.seen, e.count = map[*types.TypeParam]bool{}, map[string]bool{}, map[string]int{}
+			e.params, e.seen, e.count = map[*types.TypeParam]string{}, map[string]bool{}, map[string]int{}
 		}
-		e.params[p] = true
+		e.params[p] = method.FullName() + ":" + strconv.Itoa(p.Index())
 	}
 }
 
@@ -124,10 +124,23 @@ func (e *expansion) enter(method *types.Signature) {
 // like these. Methods that each replace one of many type parameters lead to
 // every combination, so there is a limit for each declaration.
 func (e *expansion) repeats(kind string, instances ...*types.Named) bool {
-	if e.params == nil || !mentions(instances[0], func(t types.Type) bool { p, ok := t.(*types.TypeParam); return ok && e.params[p] }) {
+	if e.params == nil {
 		return false
 	}
 	declaration, key := kind, kind
+	// A[T ~string] and B[T any] both return box[T], but only the latter
+	// can provide box[int]. The spelling of the result isn't a cycle key.
+	for _, t := range instances {
+		mentions(t, func(t types.Type) bool {
+			if p, ok := t.(*types.TypeParam); ok && e.params[p] != "" {
+				key += " " + e.params[p]
+			}
+			return false
+		})
+	}
+	if key == kind {
+		return false
+	}
 	for _, t := range instances {
 		declaration += " " + types.TypeString(t.Origin(), nil)
 		key += " " + types.TypeString(t, nil)
@@ -220,7 +233,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 					if members {
 						e.produce(method.Obj())
 					}
-					e.enter(method.Obj().(*types.Func).Signature())
+					e.enter(method.Obj().(*types.Func))
 					e.visit(method.Obj().Type(), members)
 				}
 			}
