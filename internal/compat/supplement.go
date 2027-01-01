@@ -449,8 +449,12 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Named)
 		if !ok {
 			_, basic := b.(*types.Basic)
-			return basic && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
-				(c.likeApidiff || (len(c.ignored) > 0 && slices.Contains(c.ignored, c.replacedInstance(x, b))))
+			if !basic || x.TypeArgs().Len() == 0 || x.Obj().Pkg() != c.old {
+				return false
+			}
+			// Without the instance, clients can still use its operations.
+			return c.likeApidiff || (len(c.ignored) > 0 && types.Identical(x.Underlying(), b) && !exportsMethods(x) &&
+				slices.Contains(c.ignored, c.replacedInstance(x, b)))
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -53,14 +54,27 @@ func (p *producer) receiver() *types.TypeName {
 	return nil
 }
 
+// receiverParams returns the type parameters of the receiver, unless the method
+// belongs to an instance.
+func (p *producer) receiverParams() []*types.TypeParam {
+	if fn, ok := p.Object.(*types.Func); ok && fn == fn.Origin() {
+		return slices.Collect(fn.Signature().RecvTypeParams().TypeParams())
+	}
+	return nil
+}
+
 // clientFacts caches the answers of supplied, link, open, available and
 // replacedInstance.
 type clientFacts struct {
 	supplied      []types.Type
 	suppliedKnown bool
-	links         map[linkKey]link
+	parts         []genericPart
+	partsKnown    bool
+	connections   map[linkKey][]connection
+	links         map[openKey]link
 	available     []replacedType
-	open          map[openKey]Compatibility
+	open          map[openKey]link
+	aliases       map[*types.Package][]*types.TypeName
 	replaced      []replacedType
 }
 
@@ -217,7 +231,7 @@ func (c comparison) within(version *exposer) comparison {
 		pkg = c.new
 	}
 	public := func() *exposer { return version }
-	return comparison{old: pkg, new: pkg, public: public, newPublic: public, unimportable: c.unimportable}
+	return comparison{old: pkg, new: pkg, public: public, newPublic: public, unimportable: c.unimportable, roots: c.roots}
 }
 
 // supplies checks whether clients can obtain target, an instance of generic,
@@ -228,11 +242,11 @@ func (c comparison) within(version *exposer) comparison {
 func (c comparison) supplies(p *producer, generic *types.TypeName, target *types.Named, replacement types.Type) Compatibility {
 	if !p.found {
 		var instances []reachedInstance
-		for _, level := range []link{linked, possible} {
-			c.reach(p.variables, c.transparent(level), func(t types.Type) bool {
+		for _, level := range []link{held, possible} {
+			c.reach(p.variables, level == held, c.transparent(level), func(t types.Type) bool {
 				if named, ok := t.(*types.Named); ok && named.TypeArgs().Len() > 0 &&
 					!slices.ContainsFunc(instances, func(known reachedInstance) bool { return known.Named == named }) {
-					instances = append(instances, reachedInstance{named, level == linked})
+					instances = append(instances, reachedInstance{named, level == held})
 				}
 				// exposedInstance covers what doesn't depend on type parameters.
 				return mentionsTypeParam(t)
@@ -248,8 +262,9 @@ func (c comparison) supplies(p *producer, generic *types.TypeName, target *types
 		if target == nil {
 			return Unknown
 		}
-		// The receiver of a method can have type parameters, too.
-		all := slices.Clone(p.params)
+		own := append(p.receiverParams(), p.params...)
+		// A method that leads to the instance can have type parameters, too.
+		all := slices.Clone(own)
 		mentions(instance.Named, func(t types.Type) bool {
 			if p, ok := t.(*types.TypeParam); ok && !slices.Contains(all, p) {
 				all = append(all, p)
@@ -260,11 +275,16 @@ func (c comparison) supplies(p *producer, generic *types.TypeName, target *types
 		if c.arguments, ok = c.match(instance.Named, target, all); !ok {
 			continue
 		}
-		found := c.completeArguments(p.params)
-		if found == Breaking && len(all) == len(p.params) {
+		found := c.completeArguments(own)
+		if _, function := p.Object.(*types.Func); found == Breaking && function && len(all) == len(own) {
+			if c.inferable(p.params, slices.Collect(p.variables.Variables())) == Compatible {
+				continue
+			}
+		}
+		if found == Breaking && len(all) == len(own) {
 			found = c.usable(p, target, replacement)
 		}
-		if found == Breaking && instance.certain && len(all) == len(p.params) {
+		if found == Breaking && instance.certain && len(all) == len(own) {
 			return Breaking
 		}
 		if found != Compatible {
@@ -301,7 +321,7 @@ func (c comparison) ignoresInstance(x, y *types.Named) bool {
 	ignored := slices.Contains(c.ignored, c.replacedInstance(x, y))
 	view := c.within(c.public())
 	strict.abstract = replacement
-	view.reach(types.NewTuple(types.NewVar(token.NoPos, nil, "", x)), view.transparent(possible), func(t types.Type) bool {
+	view.reach(types.NewTuple(types.NewVar(token.NoPos, nil, "", x)), false, view.transparent(possible), func(t types.Type) bool {
 		if replacement(t) != nil {
 			return false // open tells whether they can get here.
 		}
@@ -314,11 +334,21 @@ func (c comparison) ignoresInstance(x, y *types.Named) bool {
 		return ignored
 	})
 	for _, i := range changed {
-		open := view.open(x, i)
-		if open == Unknown && slices.Contains(c.ignored, Unknown) {
-			open = Compatible
+		arg := x.TypeArgs().At(i)
+		class := Breaking
+		switch view.open(x, i) {
+		case unlinked:
+			class = Compatible
+		case possible:
+			class = Unknown
+		case held:
+			// They can only compare x with one that they get on their own.
+			current, ok := c.counterpart(arg)
+			if !ok || !view.independent(arg) || !c.within(c.newPublic()).independent(current) {
+				class = Unknown
+			}
 		}
-		ignored = ignored && (open == Compatible || c.same(x.TypeArgs().At(i), y.TypeArgs().At(i)))
+		ignored = ignored && (class == Compatible || slices.Contains(c.ignored, class) || c.same(arg, y.TypeArgs().At(i)))
 	}
 	return ignored
 }
@@ -332,8 +362,11 @@ const (
 	// The connection might not fit the type argument, as with
 	// func Open[T ~string](box[T]) T.
 	possible
-	// Clients that have T can get a box[T] to compare with, as with
-	// type Holder[T any] struct{ B box[T] } or func Open[T any](box[T]) T.
+	// Clients that have T can get a box[T], as with
+	// type Holder[T any] struct{ B box[T] }.
+	held
+	// They can also get T from a box[T], as with func Open[T any](box[T]) T or
+	// type Box[T any] = box[T].
 	linked
 )
 
@@ -342,11 +375,19 @@ type linkKey struct {
 	index   int
 }
 
+// connection is a use of a generic type that links its type argument arg, which
+// depends on the type parameters of part.
+type connection struct {
+	arg   types.Type
+	part  genericPart
+	level link
+}
+
 // transparent returns a function that reports whether clients can get to a type
 // argument of t without selecting it, given at least that link. A function such
 // as func use[R any](Box[R]) can infer it.
 func (c comparison) transparent(level link) func(*types.Named, int) bool {
-	return func(t *types.Named, index int) bool { return c.spellable(t) || c.link(t.Obj(), index) >= level }
+	return func(t *types.Named, i int) bool { return c.spellable(t) || c.link(t, i) >= level }
 }
 
 // spellable reports whether clients can write t with other type arguments.
@@ -367,149 +408,274 @@ type openKey struct {
 	index    int
 }
 
-// open reports whether clients can get from t to its type argument at index:
-// Breaking if so, Compatible if not and Unknown if we can't tell.
-func (c comparison) open(t *types.Named, index int) (class Compatibility) {
+// open returns the strongest link by which clients can get from t to its type
+// argument at index.
+func (c comparison) open(t *types.Named, index int) link {
 	facts := &c.public().clients
 	key := openKey{t, index}
 	if known, ok := facts.open[key]; ok {
 		return known
 	}
-	if facts.open == nil {
-		facts.open = map[openKey]Compatibility{}
-	}
-	defer func() { facts.open[key] = class }()
-	class = Compatible
-	arg := t.TypeArgs().At(index)
-	for _, level := range []link{possible, linked} {
-		c.reach(types.NewTuple(types.NewVar(token.NoPos, nil, "", t)), c.transparent(level), func(part types.Type) bool {
-			if types.Identical(part, arg) && level == linked {
-				class = Breaking
-			} else if types.Identical(part, arg) && class == Compatible {
-				class = Unknown
+	strongest := unlinked
+	for _, level := range []link{possible, held, linked} {
+		c.reach(types.NewTuple(types.NewVar(token.NoPos, nil, "", t)), level != possible, c.transparent(level), func(part types.Type) bool {
+			if types.Identical(part, t.TypeArgs().At(index)) {
+				strongest = level
 			}
-			return class != Breaking
+			return strongest != level
 		})
 	}
-	if class == Unknown && !c.private(arg) {
-		return Breaking // They can write the type argument themselves.
+	if facts.open == nil {
+		facts.open = map[openKey]link{}
 	}
-	return class
+	facts.open[key] = strongest
+	return strongest
 }
 
-// link returns the strongest link of the type argument at index.
-func (c comparison) link(generic *types.TypeName, index int) link {
+// independent reports whether clients can obtain all private types that t is
+// written with, without another function that takes them.
+func (c comparison) independent(t types.Type) bool {
+	c.alone = true
+	return !mentionsExcept(t, c.spelled, func(t types.Type) bool {
+		named, ok := t.(*types.Named)
+		if !ok || named.TypeArgs().Len() == 0 || !c.unwritable(t) {
+			return c.unwritable(t) && !c.obtainable(t)
+		}
+		return !slices.ContainsFunc(c.public().producers, func(p *producer) bool {
+			return c.supplies(p, named.Obj(), named, nil) == Breaking
+		}) && !c.obtainable(t)
+	})
+}
+
+// link returns the strongest link of the type argument of t at index.
+func (c comparison) link(t *types.Named, index int) link {
 	facts := &c.public().clients
-	key := linkKey{generic, index}
+	key := openKey{t, index}
 	if known, ok := facts.links[key]; ok {
 		return known
 	}
+	arg := t.TypeArgs().At(index)
 	strongest := unlinked
-	// add raises the link for each type parameter in that argument of an
-	// instance in t. The link is certain only if any type argument will do.
-	add := func(t types.Type, params []*types.TypeParam, level func(*types.TypeParam) link) {
-		mentions(t, func(t types.Type) bool {
-			if named, ok := t.(*types.Named); ok && named.Obj() == generic && index < named.TypeArgs().Len() {
-				arg := named.TypeArgs().At(index)
-				for _, p := range params {
-					if !c.mentionsOutside(arg, p, c.unwritable) {
-						continue
-					}
-					found := level(p)
-					constraint := p.Constraint().Underlying().(*types.Interface)
-					if types.Unalias(arg) != p || constraint.NumMethods() > 0 || len(constraintTerms(constraint)) > 0 {
-						found = min(found, possible)
-					}
-					strongest = max(strongest, found)
-				}
-			}
-			return false
-		})
-	}
-	follow := func(variables *types.Tuple, params []*types.TypeParam, level func(*types.TypeParam) link) {
-		c.reach(variables, func(t *types.Named, _ int) bool { return c.spellable(t) }, func(t types.Type) bool {
-			add(t, params, level)
-			return strongest < linked && mentionsTypeParam(t)
-		})
-	}
-	for _, name := range c.new.Scope().Names() {
-		object, ok := c.new.Scope().Lookup(name).(*types.TypeName)
-		if !ok || !object.Exported() {
+	for _, use := range c.connections(t.Obj(), index) {
+		if use.level <= strongest {
 			continue
 		}
-		if declared := newProducer(object); declared != nil {
-			follow(declared.variables, declared.params, func(*types.TypeParam) link { return linked })
-		}
-	}
-	for t := range c.public().visited {
-		sig, ok := t.(*types.Signature)
-		if strongest == linked || !ok || sig.TypeParams().Len() == 0 {
+		level := use.level
+		if mentionsTypeParam(arg) {
+			// Any type argument has to do.
+			c.arguments = map[*types.TypeParam]types.Type{}
+			p, ok := types.Unalias(use.arg).(*types.TypeParam)
+			if ok && types.Identical(p.Constraint().Underlying(), types.Universe.Lookup("any").Type().Underlying()) {
+				c.arguments[p] = arg
+			} else {
+				level = possible
+			}
+		} else if found, ok := c.match(use.arg, arg, use.part.params); ok {
+			c.arguments = found
+		} else {
 			continue
 		}
-		variables := slices.AppendSeq(slices.Collect(sig.Params().Variables()), sig.Results().Variables())
-		params := slices.Collect(sig.TypeParams().TypeParams())
-		// It takes another use of the type parameter to make the connection.
-		elsewhere := func(p *types.TypeParam, skip func(types.Type) bool) bool {
-			return slices.ContainsFunc(variables, func(v *types.Var) bool { return c.mentionsOutside(v.Type(), p, skip) })
+		class := c.completeArguments(use.part.params)
+		if class == Breaking && use.part.function {
+			class = c.inferable(use.part.params, use.part.variables)
 		}
-		follow(types.NewTuple(variables...), params, func(p *types.TypeParam) link {
-			if elsewhere(p, c.unwritable) {
-				return linked
-			}
-			return unlinked
-		})
-		// One within another private type might do, or one at another index, as
-		// in func Swap[K, V any](pair[K, V]) pair[V, K].
-		for _, v := range variables {
-			add(v.Type(), params, func(p *types.TypeParam) link {
-				if elsewhere(p, func(t types.Type) bool {
-					named, ok := t.(*types.Named)
-					if !ok || named.Obj() != generic {
-						return false
-					}
-					for i, arg := range slices.Collect(named.TypeArgs().Types()) {
-						if i != index && mentions(arg, func(t types.Type) bool { return t == p }) {
-							return false
-						}
-					}
-					return true
-				}) {
-					return possible
-				}
-				return unlinked
-			})
+		switch class {
+		case Compatible:
+			continue
+		case Unknown:
+			level = possible
 		}
+		strongest = max(strongest, level)
 	}
 	if facts.links == nil {
-		facts.links = map[linkKey]link{}
+		facts.links = map[openKey]link{}
 	}
 	facts.links[key] = strongest
 	return strongest
 }
 
+// connections lists the uses that link the type argument of generic at index.
+func (c comparison) connections(generic *types.TypeName, index int) []connection {
+	facts := &c.public().clients
+	key := linkKey{generic, index}
+	if known, ok := facts.connections[key]; ok {
+		return known
+	}
+	var found []connection
+	for _, part := range c.genericParts() {
+		mentions(part.t, func(t types.Type) bool {
+			named, ok := t.(*types.Named)
+			if !ok || named.Obj() != generic || index >= named.TypeArgs().Len() {
+				return false
+			}
+			arg, level := named.TypeArgs().At(index), unlinked
+			for _, p := range part.params {
+				if mentionsOutside(arg, p, c.unwritable) {
+					level = max(level, part.link(p, generic, index, c.unwritable))
+				}
+			}
+			if level != unlinked && !slices.ContainsFunc(found, func(use connection) bool {
+				return use.level >= level && types.Identical(use.arg, arg)
+			}) {
+				found = append(found, connection{arg, part, level})
+			}
+			return false
+		})
+	}
+	if facts.connections == nil {
+		facts.connections = map[linkKey][]connection{}
+	}
+	facts.connections[key] = found
+	return found
+}
+
+// genericPart is a type that clients can reach from a generic declaration with
+// these type parameters.
+type genericPart struct {
+	t      types.Type
+	params []*types.TypeParam
+	// The parameters and results of a function, or a value of a type.
+	variables []*types.Var
+	function  bool
+	// certain is unset if clients need a method that they might not be able to
+	// call, and direct is set for one of the variables itself.
+	certain, direct bool
+}
+
+// link returns how the part connects p with the type argument of generic at
+// index. In a function, it takes another use of p to make the connection.
+func (part genericPart) link(p *types.TypeParam, generic *types.TypeName, index int, unwritable func(types.Type) bool) link {
+	elsewhere := func(skip func(types.Type) bool) bool {
+		return slices.ContainsFunc(part.variables, func(v *types.Var) bool { return mentionsOutside(v.Type(), p, skip) })
+	}
+	if !part.function || elsewhere(unwritable) {
+		switch {
+		case !part.certain:
+			return possible
+		case part.direct:
+			return linked
+		}
+		return held
+	}
+	// One within another private type might do, or one at another index, as in
+	// func Swap[K, V any](pair[K, V]) pair[V, K].
+	if part.direct && elsewhere(func(t types.Type) bool {
+		named, ok := t.(*types.Named)
+		if !ok || named.Obj() != generic {
+			return false
+		}
+		for i, arg := range slices.Collect(named.TypeArgs().Types()) {
+			if i != index && mentions(arg, func(t types.Type) bool { return t == p }) {
+				return false
+			}
+		}
+		return true
+	}) {
+		return possible
+	}
+	return unlinked
+}
+
+// inferable reports whether Go can infer the type arguments that clients can't
+// write, and the later ones, from the variables of a function: Breaking if so,
+// Compatible if not and Unknown if we can't tell.
+func (c comparison) inferable(params []*types.TypeParam, variables []*types.Var) Compatibility {
+	hidden := slices.IndexFunc(params, func(p *types.TypeParam) bool { return c.arguments[p] != nil && c.private(c.arguments[p]) })
+	if hidden < 0 {
+		return Breaking
+	}
+	known := maps.Clone(c.arguments)
+	for i, p := range params {
+		if i >= hidden && !slices.ContainsFunc(variables, func(v *types.Var) bool {
+			return mentions(v.Type(), func(t types.Type) bool { return t == p })
+		}) {
+			delete(known, p)
+		}
+	}
+	c.arguments = known
+	for added := true; added; {
+		added = false
+		for _, p := range params {
+			if arg := known[p]; arg != nil {
+				more, _ := c.inferFrom(p.Constraint(), arg, params)
+				added = added || more
+			}
+		}
+	}
+	class := Breaking
+	for _, p := range params {
+		if known[p] != nil {
+			continue
+		}
+		class = Unknown
+		// Go can take it from a constraint with a single type, too.
+		if len(constraintTerms(p.Constraint())) == 0 && !slices.ContainsFunc(params, func(other *types.TypeParam) bool {
+			return other != p && mentions(other.Constraint().Underlying(), func(t types.Type) bool { return t == p })
+		}) {
+			return Compatible
+		}
+	}
+	return class
+}
+
+// genericParts lists what clients can reach from each generic declaration.
+func (c comparison) genericParts() []genericPart {
+	facts := &c.public().clients
+	if facts.partsKnown {
+		return facts.parts
+	}
+	var parts []genericPart
+	follow := func(part genericPart) {
+		for _, part.certain = range []bool{true, false} {
+			skipped := c.reach(types.NewTuple(part.variables...), part.certain, func(t *types.Named, _ int) bool { return c.spellable(t) }, func(t types.Type) bool {
+				if !mentionsTypeParam(t) {
+					return false
+				}
+				part.t = t
+				part.direct = slices.ContainsFunc(part.variables, func(v *types.Var) bool { return types.Unalias(v.Type()) == t })
+				parts = append(parts, part)
+				return true
+			})
+			if !skipped {
+				return
+			}
+		}
+	}
+	for _, name := range c.new.Scope().Names() {
+		if object, ok := c.new.Scope().Lookup(name).(*types.TypeName); ok && object.Exported() {
+			if declared := newProducer(object); declared != nil {
+				follow(genericPart{params: declared.params, variables: slices.Collect(declared.variables.Variables())})
+			}
+		}
+	}
+	// Each instance of a generic type has methods of its own.
+	seen := map[string]bool{}
+	for t := range c.public().visited {
+		sig, ok := t.(*types.Signature)
+		if !ok || sig.TypeParams().Len() == 0 || seen[types.TypeString(sig, nil)] {
+			continue
+		}
+		seen[types.TypeString(sig, nil)] = true
+		variables := slices.AppendSeq(slices.Collect(sig.Params().Variables()), sig.Results().Variables())
+		follow(genericPart{params: slices.Collect(sig.TypeParams().TypeParams()), variables: variables, function: true})
+	}
+	facts.parts, facts.partsKnown = parts, true
+	return parts
+}
+
 // mentionsOutside reports whether t mentions p other than within a type that
 // skip accepts.
-func (c comparison) mentionsOutside(t types.Type, p *types.TypeParam, skip func(types.Type) bool) bool {
-	c.arguments = map[*types.TypeParam]types.Type{}
-	c.abstract = func(t types.Type) types.Type {
-		if _, ok := t.(*types.TypeParam); ok {
-			return t
-		}
-		if skip(t) {
-			return types.Typ[types.Int]
-		}
-		return nil
-	}
-	rest, ok := c.counterpart(t)
-	return !ok || mentions(rest, func(t types.Type) bool { return t == p })
+func mentionsOutside(t types.Type, p *types.TypeParam, skip func(types.Type) bool) bool {
+	return mentionsExcept(t, skip, func(t types.Type) bool { return t == p })
 }
 
 // reach calls visit with each type that clients can get to from the variables
 // by selecting, indexing, calling and so on, and with the type arguments that
 // transparent accepts. If that is nil, it skips types that clients would have to
 // supply, such as those of parameters. It goes on from a type if visit returns
-// true.
-func (c comparison) reach(variables *types.Tuple, transparent func(*types.Named, int) bool, visit func(types.Type) bool) {
+// true. If certain is set, it skips generic methods unless it finds type
+// arguments for them, and returns true if it can't tell for one.
+func (c comparison) reach(variables *types.Tuple, certain bool, transparent func(*types.Named, int) bool, visit func(types.Type) bool) (skipped bool) {
 	seen := map[types.Type]bool{}
 	var methods expansion
 	var next func(types.Type)
@@ -529,7 +695,7 @@ func (c comparison) reach(variables *types.Tuple, transparent func(*types.Named,
 		}
 		seen[t] = true
 		named, _ := t.(*types.Named)
-		if !visit(t) || (named != nil && methods.repeats(named, "")) {
+		if !visit(t) || (named != nil && methods.repeats("", named)) {
 			return
 		}
 		if named != nil && transparent != nil {
@@ -568,13 +734,35 @@ func (c comparison) reach(variables *types.Tuple, transparent func(*types.Named,
 			next(u.Elem())
 		}
 		for method := range types.NewMethodSet(addressable).Methods() {
-			if method.Obj().Exported() {
-				methods.enter(method.Obj().(*types.Func).Signature())
-				next(method.Obj().Type())
+			if sig := method.Obj().Type().(*types.Signature); method.Obj().Exported() {
+				class := c.instantiable(sig)
+				if class == Breaking || (class == Unknown && !certain) {
+					methods.enter(sig)
+					next(sig)
+				}
+				skipped = skipped || (class == Unknown && certain)
 			}
 		}
 	}
 	each(variables)
+	return skipped
+}
+
+// instantiable reports whether clients can find type arguments for a method:
+// Breaking if so, Compatible if not and Unknown if we can't tell.
+func (c comparison) instantiable(method *types.Signature) Compatibility {
+	params := slices.Collect(method.TypeParams().TypeParams())
+	c.arguments = map[*types.TypeParam]types.Type{}
+	for _, p := range params {
+		// It can depend on a type parameter of the receiver.
+		mentions(p.Constraint().Underlying(), func(t types.Type) bool {
+			if other, ok := t.(*types.TypeParam); ok && !slices.Contains(params, other) {
+				c.arguments[other] = other
+			}
+			return false
+		})
+	}
+	return c.completeArguments(params)
 }
 
 // match finds the type arguments that make pattern identical to concrete. It
@@ -834,7 +1022,19 @@ func (c comparison) usable(p *producer, target, replacement types.Type) Compatib
 	name := p.Name()
 	fn, _ := p.Object.(*types.Func)
 	if p.receiver() != nil {
-		name = declare("receiver", fn.Signature().Recv().Type()) + "." + name
+		receiver := fn.Signature().Recv().Type()
+		if len(p.receiverParams()) > 0 {
+			instance, ok := c.counterpart(receiver)
+			if !ok || !c.obtainable(instance) {
+				return Unknown
+			}
+			receiver = instance
+			method, _, _ := types.LookupFieldOrMethod(receiver, true, p.Pkg(), p.Name())
+			if fn, ok = method.(*types.Func); !ok {
+				return Unknown
+			}
+		}
+		name = declare("receiver", receiver) + "." + name
 	} else {
 		client.Scope().Insert(p.Object)
 	}
@@ -874,7 +1074,7 @@ func (c comparison) usable(p *producer, target, replacement types.Type) Compatib
 	}
 	sig := instance.(*types.Signature)
 	adapts := false
-	if use := c.genericUse(client, sig, target); use != nil {
+	if use := c.genericUse(client, sig, target); use != nil && !c.alone {
 		client.Scope().Insert(use)
 		take := func(t types.Type) types.Type {
 			return types.NewSignatureType(nil, nil, nil, types.NewTuple(types.NewVar(token.NoPos, client, "", t)), nil, false)
@@ -897,17 +1097,21 @@ func (c comparison) usable(p *producer, target, replacement types.Type) Compatib
 		return Compatible
 	}
 	var values []string
-	for v := range sig.Params().Variables() {
-		if !c.obtainable(v.Type()) {
+	for i := range sig.Params().Len() {
+		t, optional := sig.Params().At(i).Type(), sig.Variadic() && i == sig.Params().Len()-1
+		if optional && slices.ContainsFunc(prefixes, func(fn string) bool { return compiles("%s(%s)", fn, strings.Join(values, ",")) }) {
+			return Breaking
+		}
+		if !c.obtainable(t) {
 			return Unknown
 		}
-		values = append(values, declare(fmt.Sprint("v", len(values)), v.Type()))
+		value := declare(fmt.Sprint("v", i), t)
+		if optional {
+			value += "..."
+		}
+		values = append(values, value)
 	}
-	list := strings.Join(values, ",")
-	if sig.Variadic() {
-		list += "..."
-	}
-	return breakingIf(slices.ContainsFunc(prefixes, func(fn string) bool { return compiles("%s(%s)", fn, list) }))
+	return breakingIf(slices.ContainsFunc(prefixes, func(fn string) bool { return compiles("%s(%s)", fn, strings.Join(values, ",")) }))
 }
 
 // available reports whether this version of the API could still involve every
@@ -986,7 +1190,7 @@ func (c comparison) genericUse(client *types.Package, sig *types.Signature, targ
 // obtainable reports whether clients can have a value of type t. The API has to
 // supply any part of it that they can't write.
 func (c comparison) obtainable(t types.Type) bool {
-	return !mentions(t, func(t types.Type) bool {
+	return !mentionsExcept(t, c.spelled, func(t types.Type) bool {
 		return c.unwritable(t) && !slices.ContainsFunc(c.supplied(), func(s types.Type) bool { return types.Identical(s, t) })
 	})
 }
@@ -1008,7 +1212,7 @@ func (c comparison) supplied() []types.Type {
 		}
 	}
 	var supplied []types.Type
-	c.reach(types.NewTuple(sources...), nil, func(t types.Type) bool {
+	c.reach(types.NewTuple(sources...), true, nil, func(t types.Type) bool {
 		if c.unwritable(t) {
 			supplied = append(supplied, t)
 		}
@@ -1019,45 +1223,87 @@ func (c comparison) supplied() []types.Type {
 }
 
 // private reports whether clients can't write t.
-func (c comparison) private(t types.Type) bool { return mentions(t, c.unwritable) }
+func (c comparison) private(t types.Type) bool { return mentionsExcept(t, c.spelled, c.unwritable) }
 
 // unwritable reports whether t itself has a name that clients can't use, apart
 // from the types it is written with. An exported alias can stand for a type.
 func (c comparison) unwritable(t types.Type) bool {
+	hidden := false
 	switch t := t.(type) {
 	case *types.Named:
 		pkg := t.Obj().Pkg()
-		if pkg == nil {
-			return false
-		}
-		if c.unimportable && pkg == c.new {
-			return true
-		}
-		scopes := []*types.Scope{c.new.Scope()}
-		if pkg == c.new || !internalPackage(pkg) {
-			if t.Obj().Exported() {
-				return false
-			}
-			scopes = append(scopes, pkg.Scope())
-		}
-		return !slices.ContainsFunc(scopes, func(scope *types.Scope) bool {
-			return slices.ContainsFunc(scope.Names(), func(name string) bool {
-				alias, ok := scope.Lookup(name).(*types.TypeName)
-				return ok && alias.Exported() && types.Identical(alias.Type(), t)
-			})
-		})
+		hidden = pkg != nil && (!t.Obj().Exported() || !c.importable(pkg))
 	case *types.Struct:
 		for field := range t.Fields() {
-			if !field.Exported() {
-				return true
-			}
+			hidden = hidden || !field.Exported()
 		}
 	case *types.Interface:
-		return unexportedMethod(t) != nil
+		hidden = unexportedMethod(t) != nil
 	}
-	return false
+	return hidden && !c.spelled(t)
 }
 
-func internalPackage(pkg *types.Package) bool {
-	return slices.Contains(strings.Split(pkg.Path(), "/"), "internal")
+// spelled reports whether an exported alias, such as Public[int], lets clients
+// write t, whatever t is written with.
+func (c comparison) spelled(t types.Type) bool {
+	packages := []*types.Package{c.new}
+	if named, ok := t.(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg() != c.new {
+		packages = append(packages, named.Obj().Pkg())
+	}
+	return slices.ContainsFunc(packages, func(pkg *types.Package) bool {
+		return slices.ContainsFunc(c.exportedAliases(pkg), func(object *types.TypeName) bool {
+			params := declarationParameters(object.Type())
+			if len(params) == 0 {
+				return types.Identical(object.Type(), t)
+			}
+			pattern := types.Unalias(object.Type())
+			if _, ok := pattern.(*types.TypeParam); ok || mentionsTypeParam(t) {
+				return false
+			}
+			found, ok := c.match(pattern, t, params)
+			if !ok {
+				return false
+			}
+			for _, arg := range found {
+				if c.private(arg) {
+					return false
+				}
+			}
+			c.arguments = found
+			return c.completeArguments(params) == Breaking
+		})
+	})
+}
+
+// exportedAliases lists the aliases that clients can import from pkg.
+func (c comparison) exportedAliases(pkg *types.Package) []*types.TypeName {
+	facts := &c.public().clients
+	if known, ok := facts.aliases[pkg]; ok {
+		return known
+	}
+	var aliases []*types.TypeName
+	for _, name := range pkg.Scope().Names() {
+		if object, ok := pkg.Scope().Lookup(name).(*types.TypeName); ok && object.Exported() && object.IsAlias() && c.importable(pkg) {
+			aliases = append(aliases, object)
+		}
+	}
+	if facts.aliases == nil {
+		facts.aliases = map[*types.Package][]*types.TypeName{}
+	}
+	facts.aliases[pkg] = aliases
+	return aliases
+}
+
+// importable reports whether clients of the compared packages can import pkg.
+func (c comparison) importable(pkg *types.Package) bool {
+	// Only packages below the parent of internal can.
+	parent := func(path string) (string, bool) {
+		i := strings.LastIndex("/"+path+"/", "/internal/")
+		return ("/" + path)[:max(i, 0)] + "/", i >= 0
+	}
+	tree, internal := parent(pkg.Path())
+	return !internal || pkg == c.new && !c.unimportable || slices.ContainsFunc(c.roots, func(root string) bool {
+		clients, internal := parent(root)
+		return internal && strings.HasPrefix(clients, tree)
+	})
 }

@@ -313,6 +313,16 @@ func hasMethod(t types.Type, addressable bool, name string) bool {
 	return ok
 }
 
+// exportsMethods reports whether t or a pointer to it has an exported method.
+func exportsMethods(t types.Type) bool {
+	for method := range types.NewMethodSet(types.NewPointer(t)).Methods() {
+		if method.Obj().Exported() {
+			return true
+		}
+	}
+	return false
+}
+
 func unexportedMethod(t *types.Interface) *types.Func {
 	for method := range t.Methods() {
 		if !method.Exported() {

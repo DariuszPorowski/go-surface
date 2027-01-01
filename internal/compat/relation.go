@@ -295,41 +295,49 @@ func mentionsTypeParam(t types.Type) bool {
 
 // mentions reports whether match accepts t or a type that t is written with.
 func mentions(t types.Type, match func(types.Type) bool) bool {
+	return mentionsExcept(t, func(types.Type) bool { return false }, match)
+}
+
+// mentionsExcept is like mentions but doesn't look into types that skip accepts.
+func mentionsExcept(t types.Type, skip, match func(types.Type) bool) bool {
 	if match(t) {
 		return true
 	}
+	if skip(t) {
+		return false
+	}
 	switch t := t.(type) {
 	case *types.Alias:
-		return mentions(types.Unalias(t), match)
+		return mentionsExcept(types.Unalias(t), skip, match)
 	case *types.Named:
 		for arg := range t.TypeArgs().Types() {
-			if mentions(arg, match) {
+			if mentionsExcept(arg, skip, match) {
 				return true
 			}
 		}
 		return false
 	case *types.Pointer:
-		return mentions(t.Elem(), match)
+		return mentionsExcept(t.Elem(), skip, match)
 	case *types.Slice:
-		return mentions(t.Elem(), match)
+		return mentionsExcept(t.Elem(), skip, match)
 	case *types.Array:
-		return mentions(t.Elem(), match)
+		return mentionsExcept(t.Elem(), skip, match)
 	case *types.Chan:
-		return mentions(t.Elem(), match)
+		return mentionsExcept(t.Elem(), skip, match)
 	case *types.Map:
-		return mentions(t.Key(), match) || mentions(t.Elem(), match)
+		return mentionsExcept(t.Key(), skip, match) || mentionsExcept(t.Elem(), skip, match)
 	case *types.Signature:
-		return mentions(t.Params(), match) || mentions(t.Results(), match)
+		return mentionsExcept(t.Params(), skip, match) || mentionsExcept(t.Results(), skip, match)
 	case *types.Tuple:
 		for variable := range t.Variables() {
-			if mentions(variable.Type(), match) {
+			if mentionsExcept(variable.Type(), skip, match) {
 				return true
 			}
 		}
 		return false
 	case *types.Struct:
 		for field := range t.Fields() {
-			if mentions(field.Type(), match) {
+			if mentionsExcept(field.Type(), skip, match) {
 				return true
 			}
 		}
@@ -337,19 +345,19 @@ func mentions(t types.Type, match func(types.Type) bool) bool {
 	case *types.Interface:
 		// A method of an embedded interface can mention t itself.
 		for method := range t.ExplicitMethods() {
-			if mentions(method.Type(), match) {
+			if mentionsExcept(method.Type(), skip, match) {
 				return true
 			}
 		}
 		for embedded := range t.EmbeddedTypes() {
-			if mentions(embedded, match) {
+			if mentionsExcept(embedded, skip, match) {
 				return true
 			}
 		}
 		return false
 	case *types.Union:
 		for term := range t.Terms() {
-			if mentions(term.Type(), match) {
+			if mentionsExcept(term.Type(), skip, match) {
 				return true
 			}
 		}

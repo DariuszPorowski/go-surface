@@ -99,6 +99,7 @@ func (e *exposer) produce(object types.Object) {
 	}
 }
 
+// maxExpansions limits the instances of one declaration.
 const maxExpansions = 200
 
 // expansion stops at types that generic methods lead to over and over again.
@@ -107,28 +108,36 @@ const maxExpansions = 200
 type expansion struct {
 	params map[*types.TypeParam]bool
 	seen   map[string]bool
+	count  map[string]int
 }
 
 func (e *expansion) enter(method *types.Signature) {
 	for p := range method.TypeParams().TypeParams() {
 		if e.params == nil {
-			e.params, e.seen = map[*types.TypeParam]bool{}, map[string]bool{}
+			e.params, e.seen, e.count = map[*types.TypeParam]bool{}, map[string]bool{}, map[string]int{}
 		}
 		e.params[p] = true
 	}
 }
 
-// repeats reports whether another call had an instance that looks like t and
-// the same key. Methods that each replace one of many type parameters lead to
-// every combination, so there is a limit.
-func (e *expansion) repeats(t types.Type, key string) bool {
-	if e.params == nil || !mentions(t, func(t types.Type) bool { p, ok := t.(*types.TypeParam); return ok && e.params[p] }) {
+// repeats reports whether another call had the same kind and instances that look
+// like these. Methods that each replace one of many type parameters lead to
+// every combination, so there is a limit for each declaration.
+func (e *expansion) repeats(kind string, instances ...*types.Named) bool {
+	if e.params == nil || !mentions(instances[0], func(t types.Type) bool { p, ok := t.(*types.TypeParam); return ok && e.params[p] }) {
 		return false
 	}
-	key += types.TypeString(t, nil)
-	repeated := e.seen[key] || len(e.seen) >= maxExpansions
+	declaration, key := kind, kind
+	for _, t := range instances {
+		declaration += " " + types.TypeString(t.Origin(), nil)
+		key += " " + types.TypeString(t, nil)
+	}
+	if e.seen[key] || e.count[declaration] >= maxExpansions {
+		return true
+	}
 	e.seen[key] = true
-	return repeated
+	e.count[declaration]++
+	return false
 }
 
 func (e *exposer) record(object types.Object, access Access) {
@@ -191,7 +200,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			access.instances = []*types.Named{t}
 		}
 		e.record(t.Obj(), access)
-		if e.repeats(t, strconv.Itoa(level)) {
+		if e.repeats(strconv.Itoa(level), t) {
 			return
 		}
 		e.constraints(t.TypeParams())

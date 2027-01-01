@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -401,7 +402,7 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 		}
 		oldPackage, newPackage := a.Types, b.Types
 		public := map[string]bool{}
-		events := compat.DependencyChanges(oldPackage, newPackage, oldExposure, newExposure, modules)
+		events := compat.DependencyChanges(oldPackage, newPackage, slices.Collect(maps.Keys(directPaths)), oldExposure, newExposure, modules)
 		for _, event := range events {
 			public[eventIdentity(event)] = true
 		}

@@ -4,6 +4,7 @@ import (
 	"go/types"
 	"maps"
 	"reflect"
+	"slices"
 )
 
 // pairedExposure tracks types that replace a value in an existing API use.
@@ -90,7 +91,7 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, na
 		switch x := a.(type) {
 		case *types.Named:
 			y := b.(*types.Named)
-			if methods.repeats(x, types.TypeString(y, nil)) {
+			if methods.repeats("", x, y) {
 				return
 			}
 			for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
@@ -131,7 +132,8 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, na
 			match(x.Elem(), b.(interface{ Elem() types.Type }).Elem())
 		}
 	}
-	for name, prior := range previous {
+	for _, name := range slices.Sorted(maps.Keys(previous)) {
+		prior := previous[name]
 		// Follow inaccessible embeddings through the enclosing selectors,
 		// not as independent roots that bypass shadowing or ambiguity.
 		if !prior.Held || !next[name].Held {

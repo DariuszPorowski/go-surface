@@ -23,11 +23,16 @@ type comparison struct {
 	// unimportable is set for an internal package that only a dependency uses.
 	// Clients reach just what the selected API exposes of it.
 	unimportable bool
+	// roots lists the paths of the selected packages.
+	roots []string
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
 	// ignored makes same ignore replaced instances of private generic types if
 	// replacedInstance returns one of these classes (see ignoresInstance).
 	ignored []Compatibility
+	// alone makes usable ignore that Go can infer a type argument from another
+	// function.
+	alone bool
 	// arguments replaces type parameters in counterpart, and abstract any type
 	// for which it returns another one.
 	arguments map[*types.TypeParam]types.Type
