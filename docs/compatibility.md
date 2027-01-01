@@ -116,6 +116,10 @@ Changing `F` to take `int` breaks it, even if `id` is defined as
 the result of `X()`: a defined `type hidden int` still won't pass as `int`,
 but a plain `int` will.
 
+The parameter of `A` matters too. If `X()` returns a named slice
+`type items []int` and `A` changes to `func A[T any]([]T) T`, Go infers
+`T` as `int`, not `items`. The call `F(A(X()))` still compiles with `F(int)`.
+
 With `--scope file`, go-surface uses the rest of the package to match
 renamed types but reports only changes to the selected API. In
 `--file-mode isolated`, only the files you select are available.

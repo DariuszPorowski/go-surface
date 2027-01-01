@@ -1,6 +1,8 @@
 package compat
 
 import (
+	"go/ast"
+	"go/token"
 	"go/types"
 	"maps"
 	"reflect"
@@ -1021,7 +1023,7 @@ func (c comparison) canProduce(old *types.Named, replacement types.Type) bool {
 				continue
 			}
 			before := instance.(*types.Signature)
-			for after := range c.producerResults(before, function[1], args) {
+			for after := range c.producerResults(function, before, args) {
 				if incompatible(keptUses(c.old, c.new, [2]types.Type{before.Results(), after}).values) {
 					return true
 				}
@@ -1031,75 +1033,160 @@ func (c comparison) canProduce(old *types.Named, replacement types.Type) bool {
 	return false
 }
 
-func (c comparison) producerResults(before, current *types.Signature, oldArgs []types.Type) func(func(*types.Tuple) bool) {
+// Try the same call on both sides. A call that only works after the change
+// can't show that a caller used to supply the old instance.
+func (c comparison) producerResults(function [2]*types.Signature, before *types.Signature, oldArgs []types.Type) func(func(*types.Tuple) bool) {
 	return func(yield func(*types.Tuple) bool) {
-		if current.TypeParams().Len() == 0 || !mentionsTypeParam(current.Results()) {
-			yield(current.Results())
+		old, current := function[0], function[1]
+		if current.Results().Len() == 0 {
 			return
 		}
-		choices := c.producerChoices(before, current, oldArgs)
-		for index := range choiceIndices(choices) {
-			args := make([]types.Type, len(choices))
-			for i := range choices {
-				args[i] = choices[i][index[i]]
-			}
-			instance, err := types.Instantiate(nil, current, args, true)
-			if err == nil && !yield(instance.(*types.Signature).Results()) {
-				return
-			}
-		}
-	}
-}
-
-// Infer the new arguments from the same inputs before falling back to
-// explicitly supplied arguments. Two uses that supplied a can now supply
-// different types, and an imported wrapper can hide a use from apidiff.
-func (c comparison) producerChoices(before, current *types.Signature, oldArgs []types.Type) [][]types.Type {
-	params := slices.Collect(current.TypeParams().TypeParams())
-	inferred := map[*types.TypeParam][]types.Type{}
-	uses := c.kept().values
-	matches := slices.Concat(c.matched(), uses)
-	for i := range min(before.Params().Len(), current.Params().Len()) {
-		input, pattern := before.Params().At(i).Type(), current.Params().At(i).Type()
-		if mapped, ok := c.mapType(input, matches); ok {
-			c.bind(pattern, mapped, params, inferred)
-		}
-		for _, pair := range uses {
-			if types.Identical(input, pair[0]) {
-				c.bind(pattern, pair[1], params, inferred)
+		kept := c.kept()
+		matches := slices.Concat(c.matched(), kept.values)
+		explicit := make([][][2]types.Type, min(len(oldArgs), current.TypeParams().Len()))
+		for i := range explicit {
+			explicit[i] = c.producerChoices(oldArgs[i], kept.names, kept.names, types.Identical)
+			if len(explicit[i]) == 0 {
+				// A helper can infer a private argument from F and A together.
+				// Keep it symbolic: id[T] can't be int, but T could be.
+				explicit[i] = [][2]types.Type{{oldArgs[i], current.TypeParams().At(i)}}
 			}
 		}
-	}
-	c.inferDependentArgs(params, inferred)
-	choices := make([][]types.Type, len(params))
-	for i, param := range params {
-		choices[i] = inferred[param]
-		if len(choices[i]) == 0 {
-			// An unresolved argument can still prove that id[T] isn't int,
-			// but T on its own doesn't establish a mismatch.
-			choices[i] = []types.Type{param}
-			if i < len(oldArgs) {
-				if mapped, ok := c.mapType(oldArgs[i], matches); ok {
-					choices[i][0] = mapped
+		choices := make([][][2]types.Type, before.Params().Len())
+		for i := range choices {
+			input := before.Params().At(i).Type()
+			choices[i] = c.producerChoices(input, matches, kept.values, types.AssignableTo)
+			if len(choices[i]) == 0 && i < current.Params().Len() {
+				pattern := current.Params().At(i).Type()
+				if mentionsTypeParam(pattern) && c.byName().same(old.Params().At(i).Type(), pattern) {
+					choices[i] = [][2]types.Type{{input, pattern}}
 				}
 			}
 		}
-		if len(choices[i]) < 2 || mentionsTypeParam(param.Constraint()) {
+		try := func(inputs [][][2]types.Type, spread bool) bool {
+			n := len(inputs)
+			options := slices.Concat(inputs, explicit)
+			a, b := make([]types.Type, len(options)), make([]types.Type, len(options))
+			// A caller can spell a prefix of the type arguments and
+			// leave the rest to inference, as in A[int](X()).
+			for end := n; end <= len(options); end++ {
+				for index := range choiceIndices(options[:end]) {
+					// Vary earlier inputs too if the last list alone could
+					// exhaust the combination limit.
+					offset := 0
+					for i := len(index) - 1; i >= 0; i-- {
+						offset += index[i]
+						pair := options[i][offset%len(options[i])]
+						a[i], b[i] = pair[0], pair[1]
+					}
+					if sig := producerCall(old, a[:n], a[n:end], spread); sig == nil || !types.Identical(sig, before) {
+						continue
+					}
+					if sig := producerCall(current, b[:n], b[n:end], spread); sig != nil && !yield(sig.Results()) {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		if before.Variadic() {
+			// A slice expansion needs two variadic signatures. Otherwise
+			// supply enough elements for the new fixed parameters.
+			last := len(choices) - 1
+			if current.Variadic() && !try(choices, true) {
+				return
+			}
+			elem := before.Params().At(last).Type().(*types.Slice).Elem()
+			tail := c.producerChoices(elem, matches, kept.values, types.AssignableTo)
+			choices = choices[:last]
+			required := current.Params().Len()
+			if current.Variadic() {
+				required--
+			}
+			for len(choices) < required {
+				choices = append(choices, tail)
+			}
+			if current.Variadic() {
+				if !try(choices, false) {
+					return
+				}
+				choices = append(choices, tail)
+			}
+		}
+		try(choices, false)
+	}
+}
+
+// An explicit type argument needs an identical name or alias. A value
+// argument need only be assignable: a named slice can supply []T, for
+// example. Keep its actual type so go/types sees its methods too.
+func (c comparison) producerChoices(input types.Type, matches, uses [][2]types.Type, accepts func(types.Type, types.Type) bool) [][2]types.Type {
+	concrete := func(t types.Type) bool {
+		switch u := types.Unalias(t).(type) {
+		case *types.Signature:
+			if u.TypeParams().Len() > 0 {
+				return false
+			}
+		case *types.Named:
+			if u.TypeParams().Len() != u.TypeArgs().Len() {
+				return false
+			}
+		}
+		if iface := interfaceOf(t); iface != nil && !iface.IsMethodSet() {
+			return false
+		}
+		return !mentionsTypeParam(t)
+	}
+	var choices [][2]types.Type
+	if mapped, ok := c.mapType(input, matches); ok && concrete(mapped) {
+		choices = append(choices, [2]types.Type{input, mapped})
+	}
+	for _, pair := range uses {
+		if len(choices) == maxWitnessCombinations {
+			break
+		}
+		if !concrete(pair[0]) || !accepts(pair[0], input) || !concrete(pair[1]) {
 			continue
 		}
-		choices[i] = slices.DeleteFunc(choices[i], func(t types.Type) bool {
-			return !types.Satisfies(t, interfaceOf(param.Constraint()))
-		})
-		// Don't spend the witness budget varying an independent argument
-		// that cannot affect either the result or validity.
-		isParam := func(p *types.TypeParam) bool { return p == param }
-		if len(choices[i]) > 1 && !mentions(current.Results(), isParam) && !slices.ContainsFunc(params, func(p *types.TypeParam) bool {
-			return mentions(p.Constraint(), isParam)
+		if !slices.ContainsFunc(choices, func(have [2]types.Type) bool {
+			return types.Identical(pair[0], have[0]) && types.Identical(pair[1], have[1])
 		}) {
-			choices[i] = choices[i][:1]
+			choices = append(choices, pair)
 		}
 	}
 	return choices
+}
+
+// Check the call in a fresh scope without modifying either snapshot. Unlike
+// types.Instantiate, CheckExpr also infers missing arguments and checks that
+// each input is assignable to its parameter after substitution.
+func producerCall(sig *types.Signature, inputs, explicit []types.Type, spread bool) *types.Signature {
+	pkg := types.NewPackage("caller", "caller")
+	fn := ast.NewIdent("f")
+	pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, fn.Name, sig))
+	call := &ast.CallExpr{Fun: fn}
+	if len(explicit) > 0 {
+		indices := make([]ast.Expr, len(explicit))
+		for i, typ := range explicit {
+			name := "T" + strconv.Itoa(i)
+			pkg.Scope().Insert(types.NewTypeName(token.NoPos, pkg, name, typ))
+			indices[i] = ast.NewIdent(name)
+		}
+		call.Fun = &ast.IndexListExpr{X: fn, Indices: indices}
+	}
+	for i, typ := range inputs {
+		name := "x" + strconv.Itoa(i)
+		pkg.Scope().Insert(types.NewVar(token.NoPos, pkg, name, typ))
+		call.Args = append(call.Args, ast.NewIdent(name))
+	}
+	if spread {
+		call.Ellipsis = 1
+	}
+	info := types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
+	if types.CheckExpr(token.NewFileSet(), pkg, token.NoPos, call, &info) != nil {
+		return nil
+	}
+	return info.TypeOf(call.Fun).(*types.Signature)
 }
 
 // A parameter can be inferred only through another argument's constraint,

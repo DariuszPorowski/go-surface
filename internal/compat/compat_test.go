@@ -184,6 +184,24 @@ func TestSelectedInferredProducerResult(t *testing.T) {
 		{"constraint fixes result", direct, `func X()b{return 0};func A[T any,E string](T)E{return ""}`, call, "breaking"},
 		{"new parameters still infer int", "func X()[]int{return nil};func A[T any](T)id[T]{return 0};func F(id[[]int]){}",
 			"func X()[]int{return nil};func A[T any](s []T)T{return s[0]}", call, "none"},
+		{"other input has wrong key", direct + ";func Y()a{return 0}",
+			"func X()map[int]int{return nil};func Y()map[bool]string{return nil};func A[T any](m map[int]T)T{return m[0]}", call, "none"},
+		{"assignable input keeps methods", "type list []int;func X()list{return nil};func A[T any]([]T)id[T]{return 0};func F(id[int]){}",
+			"type list []int;func(list)Get()string{return \"\"};func X()list{return nil};func A[S interface{Get()T},T any](s S)T{return s.Get()}", call, "breaking"},
+		{"basic input behind field", "var X struct{V int};func A[T any](T)id[T]{return 0};func F(id[int]){}",
+			"var X struct{V b};func A[T any](v T)T{return v}", "func f(){api.F(api.A(api.X.V))}", "breaking"},
+		{"slice expansion", "func X()[]int{return nil};func A[T any](...T)id[T]{return 0};func F(id[int]){}",
+			"func X()[]b{return nil};func A[T any](v ...T)T{return v[0]}", "func f(){api.F(api.A(api.X()...))}", "breaking"},
+		{"empty variadic", "func A[T any](...T)id[T]{return 0};func F(id[int]){}",
+			"func A[T any](...string)id[T]{return 0}", "func f(){api.F(api.A[int]())}", "breaking"},
+		{"explicit argument still matters", "func A[T any](int)id[T]{return 0};func F(id[any]){}",
+			"func A[T any](v T)T{return v}", "func f(){api.F(api.A[any](1))}", "breaking"},
+		{"explicit alias", "type First=a;type Second=a;func A[T any]()id[T]{return 0};func F(id[a]){}",
+			"type First=int;type Second=b;func A[T any]()T{panic(0)}", "func f(){api.F(api.A[api.Second]())}", "breaking"},
+		{"helper infers private argument", "func A[T any]()id[T]{return 0};func F(id[a]){}",
+			"func A[T any]()id[T]{return 0}", "func g[R any](func(R),func()R){};func f(){g(api.F,api.A)}", "breaking"},
+		{"helper now infers int", "func A[T any]()id[T]{return 0};func F(id[a]){}",
+			"type a int;func A[T any]()T{panic(0)}", "func g[R any](func(R),func()R){};func f(){g(api.F,api.A)}", "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkSelectedF(t, checkAPI(t, oldAPI+tc.old), checkAPI(t, currentAPI+tc.current), Modules{}, tc.client, tc.want)
@@ -196,6 +214,18 @@ func TestSelectedInferredProducerResult(t *testing.T) {
 		current := checkSnapshot(t, dep+currentAPI+"var X q.Box[b];func A[T any](v T)T{return v}", support)
 		checkSelectedF(t, old, current, Modules{}, "func f(){api.F(api.A(api.X.V))}", "breaking")
 	})
+	for _, tc := range []struct{ input, pattern, want string }{
+		{"[]int", "[]T", "none"},
+		{"[]string", "[]T", "breaking"},
+		{"map[string]int", "map[string]T", "none"},
+		{"chan int", "<-chan T", "none"},
+	} {
+		t.Run("named "+tc.input, func(t *testing.T) {
+			old := checkAPI(t, "type a "+tc.input+";type id[T any] int;func X()a{panic(0)};func A[T any](T)id[T]{return 0};func F(id[a]){}")
+			current := checkAPI(t, "type b "+tc.input+";func X()b{panic(0)};func A[T any]("+tc.pattern+")T{panic(0)};func F(int){}")
+			checkSelectedF(t, old, current, Modules{}, call, tc.want)
+		})
+	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {

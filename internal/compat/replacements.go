@@ -67,10 +67,11 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 	return selected
 }
 
-// keptSources pairs the types of surviving values and the signatures of
-// generic functions. A concrete result can supply a generic call's input.
+// keptSources pairs surviving values, names callers can write as type
+// arguments, and generic functions that can produce private instances.
 type keptSources struct {
 	values    [][2]types.Type
+	names     [][2]types.Type
 	functions [][2]*types.Signature
 }
 
@@ -78,18 +79,24 @@ type keptSources struct {
 // Pairing uses rather than names keeps track of renamed private types.
 func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 	var kept keptSources
+	// Keep basic types where an expression actually supplies a value,
+	// not just because a named type has that underlying type.
+	basicValue := func(a, b types.Type) {
+		if t, ok := types.Unalias(a).(*types.Basic); ok && !types.Identical(types.Default(t), types.Default(b)) {
+			kept.values = append(kept.values, [2]types.Type{types.Default(t), types.Default(b)})
+		}
+	}
 	var match func(a, b types.Type)
 	match = matchUses(old, current, func(a, b types.Type) bool {
 		switch x := a.(type) {
 		case *types.Named:
+			if x.TypeArgs().Len() > 0 || x.TypeParams().Len() == 0 {
+				kept.values = append(kept.values, [2]types.Type{x, b})
+			}
 			if x.Obj().Pkg() != old && x.TypeArgs().Len() == 0 {
 				return false // Another package can't refer to the private types.
 			}
-			if x.TypeArgs().Len() > 0 || !x.Obj().Exported() {
-				kept.values = append(kept.values, [2]types.Type{x, b})
-			}
 		case *types.Tuple, *types.TypeParam, *types.Basic:
-			// A basic underlying type alone isn't an input a caller received.
 		default:
 			// Keep the whole value (such as []a) as well as its components:
 			// another use of a might now supply a different type.
@@ -101,17 +108,34 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 			before, _, _ := types.LookupFieldOrMethod(a, true, nil, name)
 			after, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
 			if before != nil && after != nil {
+				basicValue(before.Type(), after.Type())
 				match(before.Type(), after.Type())
 			}
 		}
-		for _, pair := range alignShapes(a, b) {
-			match(pair[0], pair[1])
+		sameKind := reflect.TypeOf(a) == reflect.TypeOf(b)
+		before, after := rangeTypes(a), rangeTypes(b)
+		for i := range min(len(before), len(after)) {
+			basicValue(before[i], after[i])
+			if !sameKind {
+				match(before[i], after[i])
+			}
 		}
-		if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		if !sameKind {
+			// Align the shapes without losing the original selectors.
+			if p, ok := a.(*types.Pointer); ok {
+				match(p.Elem(), b)
+			} else if p, ok := b.(*types.Pointer); ok {
+				match(a, p.Elem())
+			} else if x, ok := a.(*types.Named); ok {
+				match(x.Underlying(), b)
+			} else if y, ok := b.(*types.Named); ok {
+				match(a, y.Underlying())
+			}
 			return false
 		}
 		switch x := a.(type) {
 		case *types.Named:
+			match(x.Underlying(), b.Underlying())
 			// Type arguments only correspond by position in the same type. The
 			// selectors above cover what callers reach through another one.
 			before, after := x.Obj(), b.(*types.Named).Obj()
@@ -125,50 +149,19 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 				kept.functions = append(kept.functions, [2]*types.Signature{x, next})
 			} else if x.TypeParams().Len() == 0 {
 				for i := range min(x.Results().Len(), next.Results().Len()) {
-					if t, ok := types.Unalias(x.Results().At(i).Type()).(*types.Basic); ok {
-						kept.values = append(kept.values, [2]types.Type{t, next.Results().At(i).Type()})
-					}
+					basicValue(x.Results().At(i).Type(), next.Results().At(i).Type())
 				}
 			}
+		case *types.Pointer:
+			basicValue(x.Elem(), b.(*types.Pointer).Elem())
 		}
 		return true
 	})
 	for _, use := range uses {
+		basicValue(use[0], use[1])
 		match(use[0], use[1])
 	}
 	return kept
-}
-
-// alignShapes takes one step toward the types that the same expression reaches
-// through a and b. Callers can index [1]T and []T alike, for example, or use a
-// defined type like its underlying type.
-func alignShapes(a, b types.Type) [][2]types.Type {
-	x, namedOld := a.(*types.Named)
-	y, namedNew := b.(*types.Named)
-	if namedOld && namedNew {
-		return [][2]types.Type{{x.Underlying(), y.Underlying()}}
-	}
-	if reflect.TypeOf(a) == reflect.TypeOf(b) {
-		return nil
-	}
-	if p, ok := a.(*types.Pointer); ok {
-		return [][2]types.Type{{p.Elem(), b}}
-	}
-	if p, ok := b.(*types.Pointer); ok {
-		return [][2]types.Type{{a, p.Elem()}}
-	}
-	if namedOld {
-		return [][2]types.Type{{x.Underlying(), b}}
-	}
-	if namedNew {
-		return [][2]types.Type{{a, y.Underlying()}}
-	}
-	var pairs [][2]types.Type
-	before, after := rangeTypes(a), rangeTypes(b)
-	for i := range min(len(before), len(after)) {
-		pairs = append(pairs, [2]types.Type{before[i], after[i]})
-	}
-	return pairs
 }
 
 // rangeTypes returns the types of the values that a range over t yields. The
@@ -216,15 +209,23 @@ func exportedSelectors(t types.Type) map[string]bool {
 }
 
 // exportedUses pairs the types of the exported declarations in both versions.
-func exportedUses(old, current *types.Package) [][2]types.Type {
+func exportedUses(old, current *types.Package) keptSources {
 	var uses [][2]types.Type
+	names := [][2]types.Type{} // nil would let mapType match private types by name.
 	for _, name := range old.Scope().Names() {
 		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)
 		if a.Exported() && b != nil {
 			uses = append(uses, [2]types.Type{a.Type(), b.Type()})
+			_, oldType := a.(*types.TypeName)
+			_, newType := b.(*types.TypeName)
+			if oldType && newType && typeParameters(a.Type()).Len() == 0 && typeParameters(b.Type()).Len() == 0 {
+				names = append(names, [2]types.Type{a.Type(), b.Type()})
+			}
 		}
 	}
-	return uses
+	kept := keptUses(old, current, uses...)
+	kept.names = names
+	return kept
 }
 
 // matchUses returns a function that walks the old and new types of a use. It

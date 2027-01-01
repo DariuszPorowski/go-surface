@@ -583,6 +583,10 @@ func (c comparison) mapType(t types.Type, matches [][2]types.Type) (types.Type, 
 			}
 			if origin, ok := findMatch(matches, t.Origin()).(*types.Named); ok {
 				name = origin.Obj().Name()
+			} else if !object.Exported() {
+				// An unobserved private name isn't evidence of a value
+				// callers could supply, even if the name still exists.
+				return nil, false
 			}
 		}
 		pkg := c.newPackage(object.Pkg())
