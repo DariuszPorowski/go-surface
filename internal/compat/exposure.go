@@ -213,9 +213,6 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			access.instances = []*types.Named{t}
 		}
 		e.record(t.Obj(), access)
-		if e.repeats(strconv.Itoa(level), t) {
-			return
-		}
 		e.constraints(t.TypeParams())
 		for argument := range t.TypeArgs().Types() {
 			e.visit(argument, members)
@@ -227,15 +224,20 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		default:
 			e.visit(underlying, members)
 		}
+		// Only a generic method introduces fresh type parameters. Even a
+		// repeated instance can have an argument we haven't visited yet.
+		repeated := e.repeats(strconv.Itoa(level), t)
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
-				if method.Obj().Exported() {
-					if members {
-						e.produce(method.Obj())
-					}
-					e.enter(method.Obj().(*types.Func))
-					e.visit(method.Obj().Type(), members)
+				fn := method.Obj().(*types.Func)
+				if !fn.Exported() || repeated && fn.Signature().TypeParams().Len() > 0 {
+					continue
 				}
+				if members {
+					e.produce(fn)
+				}
+				e.enter(fn)
+				e.visit(fn.Type(), members)
 			}
 		}
 	case *types.Pointer:

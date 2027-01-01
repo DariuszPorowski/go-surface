@@ -262,17 +262,38 @@ func methodSetOf(base types.Type) *types.MethodSet {
 // without giving clients a name for that interface either.
 func (c comparison) instanceLoss(old *types.Named, replacement types.Type) Compatibility {
 	ptr, nextPtr := types.NewPointer(old), types.NewPointer(replacement)
-	if _, basic := replacement.(*types.Basic); basic {
-		for m := range types.NewMethodSet(ptr).Methods() {
-			if m.Obj().Exported() {
+	class := Compatible
+	for m := range types.NewMethodSet(ptr).Methods() {
+		fn := m.Obj().(*types.Func)
+		if !fn.Exported() {
+			continue
+		}
+		if _, basic := replacement.(*types.Basic); basic {
+			return Breaking
+		}
+		// Even when neither the parameters nor the results mention T, a
+		// caller can supply []T to a method with a constraint like U ~[]T.
+		if fn.Signature().TypeParams().Len() == 0 {
+			continue
+		}
+		member, _, _ := types.LookupFieldOrMethod(replacement, true, nil, fn.Name())
+		current, ok := member.(*types.Func)
+		if !ok {
+			return Breaking
+		}
+		changes, _ := c.parameters(Event{OldObject: fn, NewObject: current}, fn.Signature().TypeParams(), current.Signature().TypeParams())
+		for _, change := range changes {
+			if change.Compatibility == Breaking {
 				return Breaking
+			}
+			if change.Compatibility == Unknown {
+				class = Unknown
 			}
 		}
 	}
-	class := Compatible
 	for _, pair := range c.uses().interfaces {
 		for _, form := range [][2]types.Type{{old, replacement}, {ptr, nextPtr}} {
-			switch c.implementationChange(form[0], form[1], pair[0], pair[1]) {
+			switch c.implementationChange(form[0], form[1], pair) {
 			case Breaking:
 				return Breaking
 			case Unknown:
@@ -285,9 +306,11 @@ func (c comparison) instanceLoss(old *types.Named, replacement types.Type) Compa
 
 // Check the same interface use and type arguments on both sides. In
 // particular, implementing Sealed[string] doesn't preserve Sealed[int].
-func (c comparison) implementationChange(old, replacement types.Type, before, after *types.Interface) Compatibility {
+func (c comparison) implementationChange(old, replacement types.Type, use interfaceUse) Compatibility {
+	before, after := use.before, use.after
 	var args map[*types.TypeParam]types.Type
 	params := appendParameters(nil, before)
+	shared := len(params) > 0 && mentionsTypeParam(old)
 	if before.NumMethods() != 0 {
 		// A method can also fix a parameter of the producer: seal(int)
 		// requires T=int in the result of func F[T any]() id[T].
@@ -322,6 +345,11 @@ func (c comparison) implementationChange(old, replacement types.Type, before, af
 		return types.Satisfies(t, iface)
 	}
 	if !accepts(old, before) {
+		// A single choice for both sides can't rule out a relation such as
+		// T = []P between the producer's and the interface's parameters.
+		if shared {
+			return Unknown
+		}
 		return Compatible
 	}
 	if len(args) > 0 && mentionsTypeParam(replacement) {
@@ -334,10 +362,66 @@ func (c comparison) implementationChange(old, replacement types.Type, before, af
 	if !ok {
 		return Unknown
 	}
-	if !accepts(replacement, interfaceOf(mapped)) {
-		return Breaking
+	after = interfaceOf(mapped)
+	if accepts(replacement, after) {
+		return Compatible
 	}
-	return Compatible
+	// Don't attribute a constraint change alone to the selected result.
+	// Both *id[int] and *int satisfy comparable, and neither fits ~string.
+	if accepts(replacement, before) {
+		if original, ok := c.counterpart(old); !ok || !accepts(original, after) {
+			return Compatible
+		}
+	}
+	if use.signature != nil {
+		return c.within(c.public()).constraintCall(use, old, args)
+	}
+	return Breaking
+}
+
+// A private result may meet the constraint on T without being usable in
+// Use[T Sealed, Q any](T): the caller can't write T to supply Q.
+func (c comparison) constraintCall(use interfaceUse, old types.Type, args map[*types.TypeParam]types.Type) Compatibility {
+	c.arguments = args
+	if c.arguments == nil {
+		c.arguments = map[*types.TypeParam]types.Type{}
+	}
+	c.arguments[use.parameter] = old
+	params := use.signature.TypeParams()
+	used := func(p *types.TypeParam) bool {
+		return mentions(use.signature, func(t types.Type) bool { return t == p })
+	}
+	if !used(use.parameter) {
+		// In Use[S ~[]E, E Sealed](S), the caller can pass a slice of
+		// the result and let Go infer E from S.
+		found := false
+		for p := range params.TypeParams() {
+			if !used(p) || !mentions(p.Constraint(), func(t types.Type) bool { return t == use.parameter }) {
+				continue
+			}
+			constraint, ok := c.counterpart(p.Constraint())
+			if !ok {
+				return Unknown
+			}
+			set := c.typeSet(constraint)
+			if len(set.terms) != 1 || !types.Satisfies(set.terms[0].typ, interfaceOf(constraint)) {
+				return Unknown
+			}
+			c.arguments[p] = set.terms[0].typ
+			found = true
+		}
+		if !found {
+			return Unknown // The constraint depends on another indirect argument.
+		}
+	}
+	if class := c.completeArguments(slices.Collect(params.TypeParams())); class != Breaking {
+		return class
+	}
+	arguments, prefix := c.callArguments(params)
+	if !acceptsPrefix(use.signature, arguments, prefix) {
+		return Compatible
+	}
+	return Breaking
 }
 
 // relevantSignatures returns the signatures that decide the relation and
@@ -525,7 +609,12 @@ func (c comparison) combinations(params []*types.TypeParam, inferred map[*types.
 func (c comparison) bind(pattern, concrete types.Type, params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) {
 	pattern, concrete = types.Unalias(pattern), types.Unalias(concrete)
 	if param, ok := pattern.(*types.TypeParam); ok {
-		if slices.Contains(params, param) && !mentionsTypeParam(concrete) {
+		// A parameter of another declaration can be part of an argument,
+		// as when Open[S](box[S]) receives a box[id[T]] from A[T].
+		if slices.Contains(params, param) && !mentions(concrete, func(t types.Type) bool {
+			p, ok := t.(*types.TypeParam)
+			return ok && slices.Contains(params, p)
+		}) {
 			if !slices.ContainsFunc(inferred[param], func(t types.Type) bool { return types.Identical(t, concrete) }) {
 				inferred[param] = append(inferred[param], concrete)
 			}

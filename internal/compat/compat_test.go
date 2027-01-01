@@ -409,12 +409,17 @@ func TestProducersOfDependencies(t *testing.T) {
 		source   = "package x;type id[T any] int;type X int;type T struct{};func(T)M(%s){};"
 		function = "func A[P,Q any]()id[P]{return 0};"
 		box      = "type Box[P any] struct{V id[P]};func New[P any]()Box[P]{panic(0)};"
+		opaque   = "type box[P any] struct{v P};func(T)Make()box[id[int]]{panic(0)};"
+		open     = "func Open[P any](box[P])P{panic(0)};"
 	)
 	for _, tc := range []struct{ root, directory, api, x, want string }{
 		{"example.com/api", "x", "", function, "breaking"},
 		{"example.com/api", "internal/x", "", function, "none"},
 		{"example.com/api", "internal/x", "func New[P any]()x.Box[P]{return x.New[P]()}", box, "unknown"},
 		{"example.com/api", "internal/x", "type Box[P any]=x.Box[P]", box, "unknown"},
+		{"example.com/api", "internal/x", "", opaque + open, "none"},
+		{"example.com/api", "internal/x", "", opaque + "type Box[P any]=box[P]", "none"},
+		{"example.com/api", "x", "", opaque + open, "breaking"},
 		// Clients that can import one internal package can import its siblings.
 		{"example.com/api/internal/front", "internal/x", "", function, "breaking"},
 		{"example.com/api/internal/front", "sub/internal/x", "", function, "none"},
@@ -428,6 +433,64 @@ func TestProducersOfDependencies(t *testing.T) {
 		if got := classification(DependencyChanges(old, new, []string{tc.root}, oldExposure, newExposure, Modules{})); got != tc.want {
 			t.Errorf("%s from %s with %q: got %s, want %s", tc.directory, tc.root, tc.api, got, tc.want)
 		}
+	}
+}
+
+func TestDependencyInterfaceUses(t *testing.T) {
+	const x = `package x;type id[T any] int;func(id[T])seal(){};type Sealed interface{seal()};type X struct{};func(X)Next()%s{return 0}`
+	for _, tc := range []struct{ use, want string }{
+		{"", "none"},
+		{"func Use(x.Sealed){}", "breaking"},
+		{"func Use[T x.Sealed](T){}", "breaking"},
+	} {
+		side := func(result string) (*types.Package, Exposure) {
+			api := checkSnapshot(t, `import "example.com/api/internal/x";func Get()x.X{return x.X{}};`+tc.use,
+				map[string]string{"internal/x": fmt.Sprintf(x, result)})
+			return api.Imports()[0], Expose([]*types.Package{api}, nil)
+		}
+		old, before := side("id[int]")
+		new, after := side("int")
+		events := DependencyChanges(old, new, []string{"example.com/api"}, before, after, Modules{})
+		changed := slices.ContainsFunc(events, func(e Event) bool {
+			return e.RuleID == "type.changed" && e.Symbol == "X" && e.Member == "Next" && e.Compatibility == Breaking
+		})
+		if classification(events) != tc.want || changed != (tc.want == "breaking") {
+			t.Errorf("%q: got %+v, want %s", tc.use, events, tc.want)
+		}
+	}
+}
+
+func TestGenericMethodPaths(t *testing.T) {
+	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
+		t.Skip("methods can have type parameters since Go 1.27")
+	}
+	const depth = maxExpansions + 1
+	wrapped := strings.Repeat("B[", depth) + "late[U]" + strings.Repeat("]", depth)
+	producer := `type id[T any] int;type late[T any] struct{ID id[T]};type B[T any] struct{V T};type S struct{};func(S)A[U any]()` + wrapped + `{panic(0)};`
+	const method = `import "iter";type box[T any] int;func(box[T])M[U ~[]T](){};`
+	for _, tc := range []struct{ old, new, client string }{
+		{producer + `func F(id[int]){}`, producer + `func F(int){}`,
+			`func f(){api.F(api.S{}.A[int]()` + strings.Repeat(".V", depth) + `.ID)}`},
+		{method + `func F()iter.Seq[box[int]]{return nil}`, method + `func F()iter.Seq[box[string]]{return nil}`,
+			`func f(){for x:=range api.F(){x.M[[]int]()}}`},
+	} {
+		old, new := checkVersion(t, "go1.27", tc.old, nil), checkVersion(t, "go1.27", tc.new, nil)
+		if err := checkClient("go1.27", old, tc.client); err != nil {
+			t.Fatal(err)
+		}
+		if checkClient("go1.27", new, tc.client) == nil {
+			t.Fatal("new client still compiles")
+		}
+		if got := ChangesSelected(old, new, only(old, "F"), only(new, "F"), Modules{}); classification(got) != "breaking" {
+			t.Errorf("missed generic method use: %+v", got)
+		}
+	}
+	old := checkVersion(t, "go1.27", producer, nil)
+	new := checkVersion(t, "go1.27", strings.Replace(producer, "ID id[T]", "ID string", 1), nil)
+	if events := Changes(old, new, Modules{}); !slices.ContainsFunc(events, func(e Event) bool {
+		return e.Symbol == "late" && e.Member == "ID" && e.Compatibility == Breaking
+	}) {
+		t.Errorf("missed a field below the method expansion limit: %+v", events)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
-	"maps"
 	"slices"
 	"strings"
 )
@@ -63,7 +62,7 @@ func (p *producer) receiverParams() []*types.TypeParam {
 	return nil
 }
 
-// clientFacts caches the answers of supplied, link, open, available and
+// clientFacts caches the answers of supplied, links, open, available and
 // replacedInstance.
 type clientFacts struct {
 	supplied      []types.Type
@@ -71,7 +70,7 @@ type clientFacts struct {
 	parts         []genericPart
 	partsKnown    bool
 	connections   map[linkKey][]connection
-	links         map[openKey]link
+	links         map[openKey]declarationLinks
 	available     []replacedType
 	open          map[openKey]link
 	aliases       map[*types.Package][]*types.TypeName
@@ -90,7 +89,7 @@ type replacedType struct {
 // the old one, Compatible if they can't and Unknown if we can't tell.
 func (c comparison) replacedInstance(old *types.Named, replacement types.Type) Compatibility {
 	c.likeApidiff, c.ignored = false, nil
-	if old.Obj().Exported() {
+	if old.Obj().Exported() || types.Comparable(old) && !types.Comparable(replacement) {
 		return Breaking
 	}
 	if mentionsTypeParam(old) || mentionsTypeParam(replacement) {
@@ -129,13 +128,14 @@ func (c comparison) canProduce(old *types.Named, replacement types.Type) (class 
 		// Clients can combine values from different declarations. Look at
 		// all their uses before ignoring either one, regardless of selection
 		// or the order in which the declarations are compared.
-		if types.Identical(use.old, old) {
+		result := Breaking
+		if !types.Identical(use.old, old) {
+			result = c.producerUse(use, old, replacement)
+		}
+		if result == Breaking && !use.uncertain {
 			return Breaking
 		}
-		switch c.producerUse(use, old, replacement) {
-		case Breaking:
-			return Breaking
-		case Unknown:
+		if result != Compatible {
 			class = Unknown
 		}
 	}
@@ -152,11 +152,25 @@ func (c comparison) producerUse(use instancePair, old *types.Named, replacement 
 		if len(params) == 0 {
 			return Compatible
 		}
+		if c.consumer != nil {
+			for p := range c.consumer.TypeParams().TypeParams() {
+				if !slices.Contains(params, p) {
+					params = append(params, p)
+				}
+			}
+		}
 		var ok bool
 		if before.arguments, ok = before.match(old, use.old, params); !ok {
 			return Compatible
 		}
-		return before.completeArguments(params)
+		if class := before.completeArguments(params); class != Breaking || c.consumer == nil {
+			return class
+		}
+		args, prefix := before.callArguments(c.consumer.TypeParams())
+		if !acceptsPrefix(c.consumer, args, prefix) {
+			return Compatible
+		}
+		return Breaking
 	}
 	current, ok := use.new.(*types.Named)
 	if !ok {
@@ -188,6 +202,19 @@ func (c comparison) producerUse(use instancePair, old *types.Named, replacement 
 		if prior == Compatible {
 			continue
 		}
+		// A(int) can preserve the call A(1) to a formerly generic A[T](T).
+		// There is no new generic producer in that case.
+		if fn, ok := p.Object.(*types.Func); ok && previous != nil && !c.unimportable {
+			for _, sig := range c.uses().specialized[fn.Signature()] {
+				next := c.specializedCall(p, use.old, previous, sig)
+				if prior == Breaking && next == Breaking {
+					return Breaking
+				}
+				if next != Compatible {
+					class = Unknown
+				}
+			}
+		}
 		for _, q := range c.newPublic().producers {
 			same, certain := c.sameProducer(p, q)
 			if !same {
@@ -200,7 +227,10 @@ func (c comparison) producerUse(use instancePair, old *types.Named, replacement 
 			}
 			next := after.supplies(q, current, target, replacement)
 			if prior == Breaking && next == Breaking && certain && direct {
-				return Breaking
+				next = c.sameCall(p, q, use, previous, target, replacement)
+				if next == Breaking {
+					return Breaking
+				}
 			}
 			if next != Compatible {
 				class = Unknown
@@ -208,6 +238,235 @@ func (c comparison) producerUse(use instancePair, old *types.Named, replacement 
 		}
 	}
 	return class
+}
+
+func (c comparison) specializedCall(p *producer, pattern, target *types.Named, current *types.Signature) Compatibility {
+	sig := p.Object.(*types.Func).Signature()
+	if sig.RecvTypeParams() != nil {
+		return Unknown
+	}
+	left := c.within(c.public())
+	var ok bool
+	if left.arguments, ok = left.match(pattern, target, p.params); !ok || left.completeArguments(p.params) != Breaking {
+		return Unknown
+	}
+	args, _ := left.callArguments(sig.TypeParams())
+	if !acceptsPrefix(sig, args, 0) {
+		return Compatible
+	}
+	instance, err := types.Instantiate(nil, sig, args, true)
+	if err != nil || !c.same(instance, current) {
+		return Unknown
+	}
+	return left.usable(p, target, nil, 0)
+}
+
+// sameCall requires a single choice of type arguments, not two independently
+// valid instantiations. Either result can determine an argument that the other
+// leaves open.
+func (c comparison) sameCall(p, q *producer, use instancePair, old, current *types.Named, replacement types.Type) Compatibility {
+	a, b := append(p.receiverParams(), p.params...), append(q.receiverParams(), q.params...)
+	if len(a) != len(b) || len(p.params) != len(q.params) {
+		return Unknown
+	}
+	left, right := c.within(c.public()), c.within(c.newPublic())
+	var ok bool
+	if left.arguments, ok = left.match(use.old, old, a); !ok {
+		return Unknown
+	}
+	if right.arguments, ok = right.match(use.new, current, b); !ok {
+		return Unknown
+	}
+	reverse := c
+	reverse.old, reverse.new = c.new, c.old
+	for i, x := range a {
+		y := b[i]
+		u, v := left.arguments[x], right.arguments[y]
+		switch {
+		case u != nil && v != nil:
+			if !c.same(u, v) {
+				return Unknown
+			}
+		case u != nil:
+			if arg, ok := c.counterpart(u); ok {
+				right.arguments[y] = arg
+			} else {
+				return Unknown
+			}
+		case v != nil:
+			if arg, ok := reverse.counterpart(v); ok {
+				left.arguments[x] = arg
+			} else {
+				return Unknown
+			}
+		}
+	}
+	if class := left.completeArguments(a); class != Breaking {
+		return class
+	}
+	if class := right.completeArguments(b); class != Breaking {
+		return class
+	}
+	for i, x := range a {
+		// Completion may have determined further arguments via constraints.
+		u, v := left.arguments[x], right.arguments[b[i]]
+		_, openLeft := u.(*types.TypeParam)
+		_, openRight := v.(*types.TypeParam)
+		if openLeft && openRight {
+			continue // Both sides can use the same caller parameter.
+		}
+		if openLeft || openRight || !c.same(u, v) {
+			return Unknown
+		}
+	}
+	if f, ok := p.Object.(*types.Func); ok {
+		g := q.Object.(*types.Func)
+		args, n := left.callArguments(f.Signature().TypeParams())
+		next, m := right.callArguments(g.Signature().TypeParams())
+		prefix := min(n, m)
+		if !acceptsPrefix(f.Signature(), args, prefix) || !acceptsPrefix(g.Signature(), next, prefix) {
+			return Unknown
+		}
+		if prefix < len(args) && (left.usable(p, old, nil, prefix) != Breaking || right.usable(q, current, replacement, prefix) != Breaking) {
+			return Unknown
+		}
+	}
+	return Breaking
+}
+
+// callArguments returns a full argument list and the longest prefix that
+// callers can write. They can't skip a private argument and name a later one.
+func (c comparison) callArguments(params *types.TypeParamList) ([]types.Type, int) {
+	args := make([]types.Type, params.Len())
+	prefix := 0
+	for i := range args {
+		args[i] = c.arguments[params.At(i)]
+		if i == prefix && !c.private(args[i]) {
+			prefix++
+		}
+	}
+	return args, prefix
+}
+
+// acceptsPrefix checks whether even the full instantiated function type
+// supplies enough context to infer the arguments after the given prefix.
+// This catches parameters erased by an empty interface and constraints
+// whose unions have no common underlying type.
+func acceptsPrefix(sig *types.Signature, args []types.Type, prefix int) bool {
+	return prefix == len(args) || inferredUses(sig, args, prefix)&asValue != 0
+}
+
+type inference uint8
+
+const (
+	asValue inference = 1 << iota
+	withArguments
+	withoutOptional
+)
+
+// A result can help infer a function value, but not a call. Even a parameter
+// can stop helping when the caller passes nil or omits a variadic argument.
+func inferredUses(sig *types.Signature, args []types.Type, prefix int) inference {
+	// Instantiate expects a method of an instance, not the declaration
+	// with its receiver parameters still bound.
+	if sig.RecvTypeParams() != nil {
+		for m := range methodSetOf(sig.Recv().Type()).Methods() {
+			fn := m.Obj().(*types.Func)
+			if fn.Origin().Signature() == sig {
+				sig = fn.Signature()
+				break
+			}
+		}
+		if sig.RecvTypeParams() != nil {
+			return 0
+		}
+	}
+	instance, err := types.Instantiate(nil, sig, args, true)
+	if err != nil {
+		return 0
+	}
+	client := types.NewPackage("client", "client")
+	client.Scope().Insert(types.NewFunc(token.NoPos, client, "f", sig))
+	param := types.NewVar(token.NoPos, client, "", instance)
+	take := types.NewSignatureType(nil, nil, nil, types.NewTuple(param), nil, false)
+	client.Scope().Insert(types.NewFunc(token.NoPos, client, "take", take))
+	name := "f"
+	if prefix > 0 {
+		names := make([]string, prefix)
+		for i := range names {
+			names[i] = fmt.Sprint("t", i)
+			client.Scope().Insert(types.NewTypeName(token.NoPos, client, names[i], args[i]))
+		}
+		name += "[" + strings.Join(names, ",") + "]"
+	}
+	var uses inference
+	check := func(form inference, expr string) {
+		if _, err := types.Eval(token.NewFileSet(), client, token.NoPos, expr); err == nil {
+			uses |= form
+		}
+	}
+	check(asValue, "take("+name+")")
+	var all, required []string
+	params := instance.(*types.Signature).Params()
+	for i := range params.Len() {
+		t := params.At(i).Type()
+		v := fmt.Sprint("v", i)
+		client.Scope().Insert(types.NewVar(token.NoPos, client, v, t))
+		if sig.Variadic() && i == params.Len()-1 {
+			all = append(all, v+"...")
+			break
+		}
+		all = append(all, v)
+		if types.AssignableTo(types.Typ[types.UntypedNil], t) {
+			v = "nil"
+		}
+		required = append(required, v)
+	}
+	check(withArguments, name+"("+strings.Join(all, ",")+")")
+	if !slices.Equal(all, required) {
+		check(withoutOptional, name+"("+strings.Join(required, ",")+")")
+	} else if uses&withArguments != 0 {
+		uses |= withoutOptional
+	}
+	return uses
+}
+
+// A caller can pass F[U] and F to the same generic helper. Even if every
+// occurrence of id[P] becomes int, the second F may stop inferring P.
+func lostInference(old, current *types.Signature) bool {
+	if old.TypeParams().Len() != current.TypeParams().Len() {
+		return false
+	}
+	args := make([]types.Type, old.TypeParams().Len())
+	for i := range args {
+		args[i] = callerParameter()
+	}
+	lost := func() bool {
+		for prefix := range args {
+			if inferredUses(old, args, prefix)&^inferredUses(current, args, prefix) != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if lost() {
+		return true
+	}
+	// For F[P any](id[P], P), a caller can pass nil for the second
+	// argument when the first fixes P to a pointer.
+	for v := range old.Params().Variables() {
+		p, ok := types.Unalias(v.Type()).(*types.TypeParam)
+		if !ok || p.Index() < 0 || p.Index() >= len(args) || old.TypeParams().At(p.Index()) != p {
+			continue
+		}
+		previous := args[p.Index()]
+		args[p.Index()] = types.NewPointer(types.Typ[types.Int])
+		if lost() {
+			return true
+		}
+		args[p.Index()] = previous
+	}
+	return false
 }
 
 // sameProducer reports whether a use of the old declaration now uses the other
@@ -262,12 +521,13 @@ func (c comparison) selectsGeneric() bool {
 // within returns a comparison of one version with itself. There, counterpart
 // only makes the replacements in arguments and abstract.
 func (c comparison) within(version *exposer) comparison {
-	pkg := c.old
+	pkg, selected := c.old, c.selectedOld
 	if version == c.newPublic() {
-		pkg = c.new
+		pkg, selected = c.new, c.selectedNew
 	}
 	public := func() *exposer { return version }
-	return comparison{old: pkg, new: pkg, public: public, newPublic: public, unimportable: c.unimportable, roots: c.roots}
+	return comparison{old: pkg, new: pkg, public: public, newPublic: public, selectedOld: selected, selectedNew: selected,
+		unimportable: c.unimportable, roots: c.roots}
 }
 
 // supplies checks whether clients can obtain target from p through pattern,
@@ -310,13 +570,11 @@ func (c comparison) supplies(p *producer, pattern, target *types.Named, replacem
 			continue
 		}
 		found := c.completeArguments(own)
-		if _, function := p.Object.(*types.Func); found == Breaking && function && len(all) == len(own) {
-			if c.inferable(p.params, slices.Collect(p.variables.Variables())) == Compatible {
+		if found == Breaking && len(all) == len(own) {
+			if fn, ok := p.Object.(*types.Func); ok && c.missingArgument(fn.Signature(), p.params) {
 				continue
 			}
-		}
-		if found == Breaking && len(all) == len(own) {
-			found = c.usable(p, target, replacement)
+			found = c.usable(p, target, replacement, -1)
 		}
 		if found == Breaking && instance.certain && len(all) == len(own) {
 			return Breaking
@@ -406,19 +664,31 @@ type linkKey struct {
 	index   int
 }
 
-// connection is a use of a generic type that links its type argument arg, which
-// depends on the type parameters of part.
+type declarationLinks map[types.Object]link
+
+// A connection has to match the entire instance: Open[T](box[T, T])
+// doesn't accept a box[id[int], string].
 type connection struct {
-	arg   types.Type
-	part  genericPart
-	level link
+	pattern *types.Named
+	part    genericPart
+	level   link
 }
 
 // transparent returns a function that reports whether clients can get to a type
 // argument of t without selecting it, given at least that link. A function such
 // as func use[R any](Box[R]) can infer it.
 func (c comparison) transparent(level link) func(*types.Named, int) bool {
-	return func(t *types.Named, i int) bool { return c.spellable(t) || c.link(t, i) >= level }
+	return func(t *types.Named, i int) bool {
+		if c.spellable(t) {
+			return true
+		}
+		for _, strength := range c.links(t, i) {
+			if strength >= level {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // spellable reports whether clients can write t with other type arguments.
@@ -537,51 +807,64 @@ func (c comparison) independent(t types.Type) bool {
 	})
 }
 
-// link returns the strongest link of the type argument of t at index.
-func (c comparison) link(t *types.Named, index int) link {
+// Keep links by declaration: a new accessor can't preserve a call through
+// a removed one, even if both expose exactly the same type argument.
+func (c comparison) links(t *types.Named, index int) declarationLinks {
 	facts := &c.public().clients
 	key := openKey{t, index}
 	if known, ok := facts.links[key]; ok {
 		return known
 	}
-	arg := t.TypeArgs().At(index)
-	strongest := unlinked
+	found := declarationLinks{}
+	if c.spellable(t) {
+		found[t.Obj()] = linked
+	}
 	for _, use := range c.connections(t.Obj(), index) {
-		if use.level <= strongest {
+		if use.level <= found[use.part.Object] {
 			continue
 		}
 		level := use.level
-		if mentionsTypeParam(arg) {
-			// Any type argument has to do.
-			c.arguments = map[*types.TypeParam]types.Type{}
-			p, ok := types.Unalias(use.arg).(*types.TypeParam)
-			if ok && types.Identical(p.Constraint().Underlying(), types.Universe.Lookup("any").Type().Underlying()) {
-				c.arguments[p] = arg
-			} else {
-				level = possible
+		var ok bool
+		c.arguments, ok = c.match(use.pattern, t, use.part.params)
+		if !ok {
+			// The producer may admit a more specific instantiation.
+			if mentionsTypeParam(t) {
+				found[use.part.Object] = max(found[use.part.Object], possible)
 			}
-		} else if found, ok := c.match(use.arg, arg, use.part.params); ok {
-			c.arguments = found
-		} else {
 			continue
 		}
 		class := c.completeArguments(use.part.params)
-		if class == Breaking && use.part.function {
-			class = c.inferable(use.part.params, use.part.variables)
+		if class == Breaking {
+			if fn, ok := use.part.Object.(*types.Func); ok {
+				sig := fn.Signature()
+				args, prefix := c.callArguments(sig.TypeParams())
+				if !acceptsPrefix(sig, args, prefix) {
+					continue
+				}
+			} else if slices.ContainsFunc(use.part.params, func(p *types.TypeParam) bool {
+				return c.private(c.arguments[p]) && c.private(p.Constraint())
+			}) {
+				// A helper cannot declare Box[R] if the necessary constraint
+				// on R is itself private.
+				continue
+			}
 		}
 		switch class {
 		case Compatible:
-			continue
+			if !mentionsTypeParam(t) {
+				continue
+			}
+			level = possible
 		case Unknown:
 			level = possible
 		}
-		strongest = max(strongest, level)
+		found[use.part.Object] = max(found[use.part.Object], level)
 	}
 	if facts.links == nil {
-		facts.links = map[openKey]link{}
+		facts.links = map[openKey]declarationLinks{}
 	}
-	facts.links[key] = strongest
-	return strongest
+	facts.links[key] = found
+	return found
 }
 
 // connections lists the uses that link the type argument of generic at index.
@@ -605,9 +888,9 @@ func (c comparison) connections(generic *types.TypeName, index int) []connection
 				}
 			}
 			if level != unlinked && !slices.ContainsFunc(found, func(use connection) bool {
-				return use.level >= level && types.Identical(use.arg, arg)
+				return use.part.Object == part.Object && use.level >= level && types.Identical(use.pattern, named)
 			}) {
-				found = append(found, connection{arg, part, level})
+				found = append(found, connection{named, part, level})
 			}
 			return false
 		})
@@ -622,11 +905,8 @@ func (c comparison) connections(generic *types.TypeName, index int) []connection
 // genericPart is a type that clients can reach from a generic declaration with
 // these type parameters.
 type genericPart struct {
-	t      types.Type
-	params []*types.TypeParam
-	// The parameters and results of a function, or a value of a type.
-	variables []*types.Var
-	function  bool
+	*producer
+	t types.Type
 	// certain is unset if clients need a method that they might not be able to
 	// call, and direct is set for one of the variables itself.
 	certain, direct bool
@@ -636,9 +916,14 @@ type genericPart struct {
 // index. In a function, it takes another use of p to make the connection.
 func (part genericPart) link(p *types.TypeParam, generic *types.TypeName, index int, unwritable func(types.Type) bool) link {
 	elsewhere := func(skip func(types.Type) bool) bool {
-		return slices.ContainsFunc(part.variables, func(v *types.Var) bool { return mentionsOutside(v.Type(), p, skip) })
+		for v := range part.variables.Variables() {
+			if mentionsOutside(v.Type(), p, skip) {
+				return true
+			}
+		}
+		return false
 	}
-	if !part.function || elsewhere(unwritable) {
+	if _, function := part.Object.(*types.Func); !function || elsewhere(unwritable) {
 		switch {
 		case !part.certain:
 			return possible
@@ -666,46 +951,16 @@ func (part genericPart) link(p *types.TypeParam, generic *types.TypeName, index 
 	return unlinked
 }
 
-// inferable reports whether Go can infer the type arguments that clients can't
-// write, and the later ones, from the variables of a function: Breaking if so,
-// Compatible if not and Unknown if we can't tell.
-func (c comparison) inferable(params []*types.TypeParam, variables []*types.Var) Compatibility {
-	hidden := slices.IndexFunc(params, func(p *types.TypeParam) bool { return c.arguments[p] != nil && c.private(c.arguments[p]) })
-	if hidden < 0 {
-		return Breaking
-	}
-	known := maps.Clone(c.arguments)
-	for i, p := range params {
-		if i >= hidden && !slices.ContainsFunc(variables, func(v *types.Var) bool {
-			return mentions(v.Type(), func(t types.Type) bool { return t == p })
-		}) {
-			delete(known, p)
-		}
-	}
-	c.arguments = known
-	for added := true; added; {
-		added = false
-		for _, p := range params {
-			if arg := known[p]; arg != nil {
-				more, _ := c.inferFrom(p.Constraint(), arg, params)
-				added = added || more
-			}
-		}
-	}
-	class := Breaking
-	for _, p := range params {
-		if known[p] != nil {
-			continue
-		}
-		class = Unknown
-		// Only an exact term can determine an argument from its constraint alone.
-		if !hasExactTerm(p.Constraint()) && !slices.ContainsFunc(params, func(other *types.TypeParam) bool {
-			return other != p && mentions(other.Constraint().Underlying(), func(t types.Type) bool { return t == p })
-		}) {
-			return Compatible
-		}
-	}
-	return class
+// An argument after the writable prefix needs a source of inference.
+// If there is one, usable still checks the call with the type checker.
+func (c comparison) missingArgument(sig *types.Signature, params []*types.TypeParam) bool {
+	_, prefix := c.callArguments(sig.TypeParams())
+	return slices.ContainsFunc(params[prefix:], func(p *types.TypeParam) bool {
+		isParam := func(t types.Type) bool { return t == p }
+		return !mentions(sig, isParam) && !hasExactTerm(p.Constraint()) && !slices.ContainsFunc(params, func(other *types.TypeParam) bool {
+			return other != p && mentions(other.Constraint().Underlying(), isParam)
+		})
+	})
 }
 
 // genericParts lists what clients can reach from each generic declaration.
@@ -716,13 +971,14 @@ func (c comparison) genericParts() []genericPart {
 	}
 	var parts []genericPart
 	follow := func(part genericPart) {
+		variables := slices.Collect(part.variables.Variables())
 		for _, part.certain = range []bool{true, false} {
-			skipped := c.reach(types.NewTuple(part.variables...), part.certain, func(t *types.Named, _ int) bool { return c.spellable(t) }, func(t types.Type) bool {
+			skipped := c.reach(part.variables, part.certain, func(t *types.Named, _ int) bool { return c.spellable(t) }, func(t types.Type) bool {
 				if !mentionsTypeParam(t) {
 					return false
 				}
 				part.t = t
-				part.direct = slices.ContainsFunc(part.variables, func(v *types.Var) bool { return types.Unalias(v.Type()) == t })
+				part.direct = slices.ContainsFunc(variables, func(v *types.Var) bool { return types.Unalias(v.Type()) == t })
 				parts = append(parts, part)
 				return true
 			})
@@ -731,23 +987,22 @@ func (c comparison) genericParts() []genericPart {
 			}
 		}
 	}
-	for _, name := range c.new.Scope().Names() {
-		if object, ok := c.new.Scope().Lookup(name).(*types.TypeName); ok && object.Exported() {
-			if declared := newProducer(object); declared != nil {
-				follow(genericPart{params: declared.params, variables: slices.Collect(declared.variables.Variables())})
-			}
-		}
-	}
 	// Each instance of a generic type has methods of its own.
 	seen := map[string]bool{}
-	for t := range c.public().visited {
-		sig, ok := t.(*types.Signature)
-		if !ok || sig.TypeParams().Len() == 0 || seen[types.TypeString(sig, nil)] {
+	for _, p := range c.public().producers {
+		// Exported names alone don't let a client call an internal
+		// dependency's accessor. A method of a supplied receiver can.
+		if c.unimportable && !c.selects(p.receiver()) {
 			continue
 		}
-		seen[types.TypeString(sig, nil)] = true
-		variables := slices.AppendSeq(slices.Collect(sig.Params().Variables()), sig.Results().Variables())
-		follow(genericPart{params: slices.Collect(sig.TypeParams().TypeParams()), variables: variables, function: true})
+		if fn, ok := p.Object.(*types.Func); ok && fn.Signature().Recv() != nil {
+			key := fn.Origin().FullName() + types.TypeString(fn.Type(), nil)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		follow(genericPart{producer: p})
 	}
 	facts.parts, facts.partsKnown = parts, true
 	return parts
@@ -785,7 +1040,7 @@ func (c comparison) reach(variables *types.Tuple, certain bool, transparent func
 		}
 		seen[t] = true
 		named, _ := t.(*types.Named)
-		if !visit(t) || (named != nil && methods.repeats("", named)) {
+		if !visit(t) {
 			return
 		}
 		if named != nil && transparent != nil {
@@ -820,18 +1075,24 @@ func (c comparison) reach(variables *types.Tuple, certain bool, transparent func
 		case *types.Map:
 			next(u.Key())
 			next(u.Elem())
+		case *types.Pointer:
+			next(u.Elem())
+			return // Visiting the element includes pointer methods.
 		case interface{ Elem() types.Type }:
 			next(u.Elem())
 		}
+		repeated := named != nil && methods.repeats("", named)
 		for method := range types.NewMethodSet(addressable).Methods() {
-			if sig := method.Obj().Type().(*types.Signature); method.Obj().Exported() {
-				class := c.instantiable(sig)
-				if class == Breaking || (class == Unknown && !certain) {
-					methods.enter(method.Obj().(*types.Func))
-					next(sig)
-				}
-				skipped = skipped || (class == Unknown && certain)
+			fn := method.Obj().(*types.Func)
+			if !fn.Exported() || repeated && fn.Signature().TypeParams().Len() > 0 {
+				continue
 			}
+			class := c.instantiable(fn.Signature())
+			if class == Breaking || (class == Unknown && !certain) {
+				methods.enter(fn)
+				next(fn.Signature())
+			}
+			skipped = skipped || (class == Unknown && certain)
 		}
 	}
 	each(variables)
@@ -914,13 +1175,17 @@ func (c comparison) completeArguments(params []*types.TypeParam) Compatibility {
 		// func f[U interface{int; string}]() { F(A[int, U]()) }
 		// A caller can also use the same U in a producer and an interface.
 		// Check the resulting substitution with types.Satisfies above.
-		empty := types.NewInterfaceType(nil, []types.Type{types.Typ[types.Int], types.Typ[types.String]}).Complete()
-		witness := types.NewTypeParam(types.NewTypeName(token.NoPos, nil, "U", nil), empty)
+		witness := callerParameter()
 		for _, p := range open {
 			c.arguments[p] = witness
 		}
 		unsatisfied = Unknown
 	}
+}
+
+func callerParameter() *types.TypeParam {
+	empty := types.NewInterfaceType(nil, []types.Type{types.Typ[types.Int], types.Typ[types.String]}).Complete()
+	return types.NewTypeParam(types.NewTypeName(token.NoPos, nil, "U", nil), empty)
 }
 
 // inferFrom adds the type arguments that a known one determines through its
@@ -1017,8 +1282,9 @@ func hasExactTerm(t types.Type) bool {
 // arguments: Breaking if so, Compatible if not and Unknown if we can't tell.
 // They can't write a private one, but Go may infer it, either from the values
 // they pass or, as in use(A, F), from a function that takes target. In that
-// case, Go may infer another argument if F takes the replacement.
-func (c comparison) usable(p *producer, target, replacement types.Type) Compatibility {
+// case, Go may infer another argument if F takes the replacement. A negative
+// prefix tries every writable prefix; otherwise check exactly that many.
+func (c comparison) usable(p *producer, target, replacement types.Type, prefix int) Compatibility {
 	client := types.NewPackage("client", "client")
 	declare := func(name string, t types.Type) string {
 		client.Scope().Insert(types.NewVar(token.NoPos, client, name, t))
@@ -1079,9 +1345,15 @@ func (c comparison) usable(p *producer, target, replacement types.Type) Compatib
 		client.Scope().Insert(types.NewTypeName(token.NoPos, client, "instance", instance))
 		return breakingIf(compiles("*new(instance)"))
 	}
-	if len(explicit) == len(args) {
+	if prefix >= 0 {
+		if prefix >= len(prefixes) {
+			return Unknown
+		}
+		prefixes = prefixes[prefix : prefix+1]
+	}
+	if len(explicit) == len(args) && (prefix < 0 || prefix == len(args)) {
 		// They need no values for func call[P, R any](func(P) R) R.
-		return breakingIf(compiles("%s", prefixes[len(args)]))
+		return breakingIf(compiles("%s", prefixes[len(prefixes)-1]))
 	}
 	instance, err := types.Instantiate(nil, fn.Signature(), args, true)
 	if err != nil {

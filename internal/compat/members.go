@@ -24,6 +24,12 @@ func (c comparison) overlooked(a, b types.Type, compared bool) Compatibility {
 		}
 		return Breaking
 	}
+	if old, ok := a.(*types.Signature); ok && old.TypeParams().Len() > 0 {
+		c.consumer = old
+		if current, ok := b.(*types.Signature); ok && lostInference(old, current) {
+			return Breaking
+		}
+	}
 	// One instance that clients can't obtain doesn't hide another change.
 	for _, class := range []Compatibility{Compatible, Unknown} {
 		if c.ignored = append(c.ignored, class); c.same(a, b) {

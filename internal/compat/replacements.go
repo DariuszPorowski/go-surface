@@ -53,15 +53,24 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 }
 
 type pairedUses struct {
-	named      map[*types.TypeName][]instancePair
-	methods    [][2]*types.Func
-	interfaces [][2]*types.Interface
-	parameters map[*types.TypeParam][]*types.TypeParam
+	named       map[*types.TypeName][]instancePair
+	methods     [][2]*types.Func
+	interfaces  []interfaceUse
+	parameters  map[*types.TypeParam][]*types.TypeParam
+	specialized map[*types.Signature][]*types.Signature
+}
+
+type interfaceUse struct {
+	before, after *types.Interface
+	// A constraint is useful only if the caller can instantiate its function.
+	signature *types.Signature
+	parameter *types.TypeParam
 }
 
 type instancePair struct {
-	old *types.Named
-	new types.Type
+	old       *types.Named
+	new       types.Type
+	uncertain bool
 }
 
 // pairedUses records the types of the same client expressions on both sides.
@@ -69,14 +78,59 @@ type instancePair struct {
 // another field previously had exactly that type.
 func (c comparison) pairedUses() *pairedUses {
 	before, after := c.public(), c.newPublic()
-	oldArg, newArg := c.within(before).transparent(possible), c.within(after).transparent(possible)
-	return matchUses(c.old, c.new, before.exposure[c.old.Path()], after.exposure[c.new.Path()],
-		func(x, y *types.Named, i int) bool { return oldArg(x, i) && newArg(y, i) })
+	previous, next := before.exposure[c.old.Path()], after.exposure[c.new.Path()]
+	if c.unimportable {
+		// Clients can't name other declarations of an internal dependency.
+		previous, next = c.selectedOld, c.selectedNew
+	}
+	left, right := c.within(before), c.within(after)
+	pairs := matchUses(c.old, c.new, previous, next, func(x, y *types.Named, i int) link {
+		if c.sameName(x.Obj(), y.Obj()) && c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) && left.spellable(x) && right.spellable(y) {
+			return linked
+		}
+		return c.commonLink(left.links(x, i), right.links(y, i))
+	})
+	if c.unimportable {
+		// A type parameter of the selected package can require an interface
+		// without exposing values of that interface.
+		for name, access := range previous {
+			if _, ok := next[name]; ok && !access.Held && !access.embeddingOnly() {
+				a, b := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
+				if a != nil && b != nil {
+					pairs.matchInterface(a.Type(), b.Type())
+				}
+			}
+		}
+	}
+	return pairs
+}
+
+func (c comparison) commonLink(old, current declarationLinks) link {
+	strongest := unlinked
+	for a, left := range old {
+		for b, right := range current {
+			if a.Name() != b.Name() || !c.samePackage(a.Pkg(), b.Pkg()) || reflect.TypeOf(a) != reflect.TypeOf(b) {
+				continue
+			}
+			strength := min(left, right)
+			if fn, ok := a.(*types.Func); ok {
+				x, y := fn.Signature().Recv(), b.(*types.Func).Signature().Recv()
+				if (x == nil) != (y == nil) {
+					continue
+				}
+				if (x != nil && !c.same(x.Type(), y.Type())) || !c.same(a.Type(), b.Type()) {
+					strength = possible
+				}
+			}
+			strongest = max(strongest, strength)
+		}
+	}
+	return strongest
 }
 
 func (p *pairedUses) matchInterface(a, b types.Type) {
 	if x, y := interfaceOf(a), interfaceOf(b); x != nil && !x.Empty() && y != nil {
-		p.interfaces = append(p.interfaces, [2]*types.Interface{x, y})
+		p.interfaces = append(p.interfaces, interfaceUse{before: x, after: y})
 	}
 }
 
@@ -88,7 +142,35 @@ func (p *pairedUses) matchParameters(a, b *types.TypeParamList) {
 			continue
 		}
 		p.parameters[x] = append(p.parameters[x], y)
-		p.matchInterface(x.Constraint(), y.Constraint())
+	}
+}
+
+func (p *pairedUses) matchSignature(x, y *types.Signature) {
+	p.matchParameters(x.TypeParams(), y.TypeParams())
+	p.matchParameters(x.RecvTypeParams(), y.RecvTypeParams())
+	if x.TypeParams().Len() == 0 {
+		return
+	}
+	if y.TypeParams().Len() == 0 {
+		if p.specialized == nil {
+			p.specialized = map[*types.Signature][]*types.Signature{}
+		}
+		p.specialized[x] = append(p.specialized[x], y)
+		return
+	}
+	// A caller can supply E indirectly through S in Use[S ~[]E, E C](S),
+	// but a constraint on an unused parameter doesn't expose a value.
+	used := appendParameters(nil, x)
+	for i := 0; i < len(used); i++ {
+		used = appendParameters(used, used[i].Constraint())
+	}
+	for i := range min(x.TypeParams().Len(), y.TypeParams().Len()) {
+		arg := x.TypeParams().At(i)
+		before := interfaceOf(arg.Constraint())
+		if !before.Empty() && slices.Contains(used, arg) {
+			after := interfaceOf(y.TypeParams().At(i).Constraint())
+			p.interfaces = append(p.interfaces, interfaceUse{before, after, x, arg})
+		}
 	}
 }
 
@@ -122,10 +204,11 @@ func (c comparison) applyArguments(t types.Type, old map[*types.TypeParam]types.
 // matchUses pairs each named type of old with the type now in its place.
 // Exposure follows all arguments; clients can only follow the ones that
 // argument accepts, starting from exported declarations.
-func matchUses(old, current *types.Package, previous, next map[string]Access, argument func(*types.Named, *types.Named, int) bool) *pairedUses {
+func matchUses(old, current *types.Package, previous, next map[string]Access, argument func(*types.Named, *types.Named, int) link) *pairedUses {
 	pairs := &pairedUses{named: map[*types.TypeName][]instancePair{}, parameters: map[*types.TypeParam][]*types.TypeParam{}}
 	clients := argument != nil
-	seen := map[[2]types.Type]bool{}
+	strength := linked
+	seen := map[[2]types.Type]link{}
 	var methods expansion
 	var match func(types.Type, types.Type)
 	matchFields := func(a, b types.Type) {
@@ -142,10 +225,10 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, ar
 			}
 		}
 	}
-	matchMethods := func(a, b types.Type) {
+	matchMethods := func(a, b types.Type, repeated bool) {
 		for selection := range types.NewMethodSet(a).Methods() {
 			fn := selection.Obj().(*types.Func)
-			if !fn.Exported() {
+			if !fn.Exported() || repeated && fn.Signature().TypeParams().Len() > 0 {
 				continue
 			}
 			other, _, _ := types.LookupFieldOrMethod(b, true, nil, fn.Name())
@@ -153,6 +236,9 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, ar
 				continue
 			}
 			if to, ok := other.(*types.Func); ok {
+				if repeated && to.Signature().TypeParams().Len() > 0 {
+					continue
+				}
 				pairs.methods = append(pairs.methods, [2]*types.Func{fn, to})
 				methods.enter(to)
 			} else if !clients {
@@ -165,37 +251,38 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, ar
 	match = func(a, b types.Type) {
 		a, b = types.Unalias(a), types.Unalias(b)
 		key := [2]types.Type{a, b}
-		if seen[key] || !clients && reflect.TypeOf(a) != reflect.TypeOf(b) {
+		if seen[key] >= strength || !clients && reflect.TypeOf(a) != reflect.TypeOf(b) {
 			return
 		}
-		seen[key] = true
+		seen[key] = strength
+		repeated := false
 		x, _ := a.(*types.Named)
 		y, _ := b.(*types.Named)
 		if x != nil {
 			if x.Obj().Pkg() == old {
-				pairs.named[x.Obj()] = append(pairs.named[x.Obj()], instancePair{x, b})
+				pairs.named[x.Obj()] = append(pairs.named[x.Obj()], instancePair{x, b, strength == possible})
 			}
 			if y != nil {
-				if methods.repeats("", x, y) {
-					return
-				}
 				for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
 					if _, param := types.Unalias(x.TypeArgs().At(i)).(*types.TypeParam); param {
 						continue
 					}
-					if !clients || argument(x, y, i) {
-						match(x.TypeArgs().At(i), y.TypeArgs().At(i))
+					prior := strength
+					if clients {
+						strength = min(prior, argument(x, y, i))
 					}
+					match(x.TypeArgs().At(i), y.TypeArgs().At(i))
+					strength = prior
 				}
-				if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
-					pairs.matchInterface(x, y)
+				if !clients && (x.Obj().Pkg() != old || y.Obj().Pkg() != current) {
 					return
 				}
-			} else if methods.repeats("old", x) {
-				return
+				repeated = methods.repeats("", x, y)
+			} else {
+				repeated = methods.repeats("old", x)
 			}
-		} else if y != nil && methods.repeats("new", y) {
-			return
+		} else if y != nil {
+			repeated = methods.repeats("new", y)
 		}
 		// Selectors, indexing and calls survive changes between named and
 		// unnamed containers. Resolve the selector on the value, not on its
@@ -204,9 +291,16 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, ar
 		case *types.Named, *types.Struct, *types.Interface:
 			if types.IsInterface(a) {
 				pairs.matchInterface(a, b)
-				matchMethods(a, b)
+				matchMethods(a, b, repeated)
 			} else {
-				matchMethods(types.NewPointer(a), b)
+				matchMethods(types.NewPointer(a), b, repeated)
+			}
+		}
+		// An index or the second value of a range can still yield the
+		// same element after the kind of container changes.
+		if elem := indexedElement(a); elem != nil {
+			if next := indexedElement(b); next != nil {
+				match(elem, next)
 			}
 		}
 		switch x := a.Underlying().(type) {
@@ -214,8 +308,9 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, ar
 			matchFields(a, b)
 		case *types.Signature:
 			if y, ok := b.Underlying().(*types.Signature); ok {
-				pairs.matchParameters(x.TypeParams(), y.TypeParams())
-				pairs.matchParameters(x.RecvTypeParams(), y.RecvTypeParams())
+				if clients {
+					pairs.matchSignature(x, y)
+				}
 				match(x.Params(), y.Params())
 				match(x.Results(), y.Results())
 			}
@@ -228,22 +323,17 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, ar
 		case *types.Map:
 			if y, ok := b.Underlying().(*types.Map); ok {
 				match(x.Key(), y.Key())
-				match(x.Elem(), y.Elem())
 			}
 		case *types.Pointer:
 			if y, ok := b.Underlying().(*types.Pointer); ok {
 				match(x.Elem(), y.Elem())
 			} else if clients {
 				matchFields(a, b)
-				matchMethods(a, b)
+				matchMethods(a, b, repeated)
 			}
 		case *types.Chan:
 			if y, ok := b.Underlying().(*types.Chan); ok {
 				match(x.Elem(), y.Elem())
-			}
-		case *types.Slice, *types.Array:
-			if elem := indexedElement(b); elem != nil {
-				match(indexedElement(a), elem)
 			}
 		}
 	}
@@ -273,8 +363,14 @@ func matchUses(old, current *types.Package, previous, next map[string]Access, ar
 
 func indexedElement(t types.Type) types.Type {
 	switch t := t.Underlying().(type) {
+	case *types.Map:
+		return t.Elem()
 	case *types.Array:
 		return t.Elem()
+	case *types.Pointer:
+		if array, ok := t.Elem().Underlying().(*types.Array); ok {
+			return array.Elem()
+		}
 	case *types.Slice:
 		return t.Elem()
 	}

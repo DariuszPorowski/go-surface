@@ -44,6 +44,8 @@ type comparison struct {
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.
 	declared [2]*types.TypeParamList
+	// The enclosing generic function when checking a replaced instance.
+	consumer *types.Signature
 	// comparing lists the unfinished interface comparisons of same. A method
 	// can mention an unnamed interface that embeds the method's own one.
 	comparing *interfacePair

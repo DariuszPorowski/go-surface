@@ -135,6 +135,13 @@ go-surface follows the same selectors in both versions. If the parameter
 of `F` and the field `A[int, string]().V` both change to `int`, adding a
 field `W` of the old type doesn't break the call through `V`.
 
+The producer must accept the same type arguments on both sides. For a
+partially explicit call, Go must also infer the arguments after the last
+one the caller can write. Inference can break even without a separate
+producer: changing `func F[P any](id[P])` to `func F[P any](int)` leaves
+Go no way to infer `P` from the argument. A result can help Go infer a
+function value's type, but not the type arguments of a direct call.
+
 Go checks generic callers even when nobody can instantiate them. For example,
 `func f[U interface{int; string}]() { F(A[int, U]()) }` can compile even
 though no concrete type satisfies `U`'s constraint. In contrast, if the
@@ -147,8 +154,11 @@ callers can still obtain the old instance, it reports `type.changed` as
 Callers can also pass a result to a parameter whose interface they can't
 name. When a private generic instance changes, go-surface checks whether
 it still implements that interface, including its unexported methods.
-For a file selection it checks uses elsewhere in the package for context
-but reports changes only in the selection.
+Even an unexported field can affect comparability. A method can also
+stop accepting a type argument if its constraint depends on the receiver.
+
+For a file selection, go-surface checks uses elsewhere in the package
+for context but reports changes only in the selection.
 
 When declarations alone don't show whether a generic type still implements
 an interface, go-surface tries a limited set of type arguments. If a case

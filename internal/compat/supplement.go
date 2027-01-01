@@ -136,6 +136,15 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 		case "type.comparability.lost":
 			return !access[event.Symbol].Held
 		case "type.changed":
+			// When the same private instance occurs in two members, apidiff
+			// can blame the unchanged one for a replacement in the other.
+			// missedChanges checks the actual selectors of the dependency.
+			if c.unimportable && event.Member != "" && c.unchanged(event) && mentions(event.OldObject.Type(), func(t types.Type) bool {
+				named, ok := t.(*types.Named)
+				return ok && named.Obj().Pkg() == c.old && !named.Obj().Exported() && named.TypeArgs().Len() > 0
+			}) {
+				return true
+			}
 			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] ||
 				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) })))
 		case "method.value.removed", "method.pointer.removed":
