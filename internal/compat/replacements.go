@@ -4,6 +4,7 @@ import (
 	"go/types"
 	"maps"
 	"reflect"
+	"slices"
 )
 
 // pairedExposure tracks types that replace a value in an existing API use.
@@ -66,11 +67,10 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 	return selected
 }
 
-// keptSources holds what can still supply an instance of a private generic
-// type: old instances that callers now get as another defined type, and the
-// old and new signatures of generic functions with results.
+// keptSources pairs the types of surviving values and the signatures of
+// generic functions. A concrete result can supply a generic call's input.
 type keptSources struct {
-	instances []*types.Named
+	values    [][2]types.Type
 	functions [][2]*types.Signature
 }
 
@@ -80,12 +80,24 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 	var kept keptSources
 	var match func(a, b types.Type)
 	match = matchUses(old, current, func(a, b types.Type) bool {
-		if x, ok := a.(*types.Named); ok && x.Obj().Pkg() != old && x.TypeArgs().Len() == 0 {
-			return false // Another package can't refer to the private types.
+		switch x := a.(type) {
+		case *types.Named:
+			if x.Obj().Pkg() != old && x.TypeArgs().Len() == 0 {
+				return false // Another package can't refer to the private types.
+			}
+			if x.TypeArgs().Len() > 0 || !x.Obj().Exported() {
+				kept.values = append(kept.values, [2]types.Type{x, b})
+			}
+		case *types.Tuple, *types.TypeParam, *types.Basic:
+			// A basic underlying type alone isn't an input a caller received.
+		default:
+			// Keep the whole value (such as []a) as well as its components:
+			// another use of a might now supply a different type.
+			kept.values = append(kept.values, [2]types.Type{a, b})
 		}
 		// A method can replace a field of function type, and a concrete type
 		// an interface, without breaking calls such as A[int]().M().
-		for name := range exportedSelectors(a) {
+		for _, name := range slices.Sorted(maps.Keys(exportedSelectors(a))) {
 			before, _, _ := types.LookupFieldOrMethod(a, true, nil, name)
 			after, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
 			if before != nil && after != nil {
@@ -100,9 +112,6 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 		}
 		switch x := a.(type) {
 		case *types.Named:
-			if x.TypeArgs().Len() > 0 && x.Obj().Pkg() == old && !x.Obj().Exported() {
-				kept.instances = append(kept.instances, x)
-			}
 			// Type arguments only correspond by position in the same type. The
 			// selectors above cover what callers reach through another one.
 			before, after := x.Obj(), b.(*types.Named).Obj()
@@ -111,8 +120,15 @@ func keptUses(old, current *types.Package, uses ...[2]types.Type) keptSources {
 			}
 			return before.Pkg().Path() == after.Pkg().Path() || (before.Pkg() == old && after.Pkg() == current)
 		case *types.Signature:
+			next := b.(*types.Signature)
 			if x.TypeParams().Len() > 0 && x.Results().Len() > 0 {
-				kept.functions = append(kept.functions, [2]*types.Signature{x, b.(*types.Signature)})
+				kept.functions = append(kept.functions, [2]*types.Signature{x, next})
+			} else if x.TypeParams().Len() == 0 {
+				for i := range min(x.Results().Len(), next.Results().Len()) {
+					if t, ok := types.Unalias(x.Results().At(i).Type()).(*types.Basic); ok {
+						kept.values = append(kept.values, [2]types.Type{t, next.Results().At(i).Type()})
+					}
+				}
 			}
 		}
 		return true

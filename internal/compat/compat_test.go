@@ -84,12 +84,28 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	}
 }
 
-func TestSelectedImportedArgument(t *testing.T) {
-	const client = `import "iter";func use[H any,T ~int](func(H,iter.Seq[T])){};func f(){use(api.F)}`
-	support := map[string]string{"q": "type I[T any] interface{z(T)};type L[T any] interface{~[]T}"}
+func checkSelectedF(t *testing.T, old, current *types.Package, modules Modules, client, want string) {
+	t.Helper()
+	if err := checkConsumer(old, client); err != nil {
+		t.Fatalf("old client invalid: %v", err)
+	}
+	if err := checkConsumer(current, client); (err != nil) != (want == "breaking") {
+		t.Fatalf("want %s, client error: %v", want, err)
+	}
 	onlyF := func(pkg *types.Package) Exposure {
 		return Expose([]*types.Package{pkg}, func(o types.Object) bool { return o.Name() == "F" })
 	}
+	events := ChangesSelected(old, current, onlyF(old), onlyF(current), modules)
+	if classification(events) != want || (want == "breaking" &&
+		(len(events) != 1 || events[0].Symbol != "F" || events[0].RuleID != "type.changed")) {
+		t.Errorf("want %s for F alone, got %+v", want, events)
+	}
+}
+
+const sequenceClient = `import "iter";func use[H any,T ~int](func(H,iter.Seq[T])){};func f(){use(api.F)}`
+
+func TestSelectedImportedArgument(t *testing.T) {
+	support := map[string]string{"q": "type I[T any] interface{z(T)};type L[T any] interface{~[]T}"}
 	for _, tc := range []struct{ old, new, definition, want string }{
 		// apidiff compares a with b despite another change.
 		{"func G(int)a{panic(0)}", "func G(string)b{panic(0)}", "int", "none"},
@@ -123,20 +139,63 @@ func TestSelectedImportedArgument(t *testing.T) {
 		{`import "example.com/api/q";var V interface{q.I[a];m(a)}`, `import "example.com/api/q";var V interface{q.I[c];m(b)}`, "string", "breaking"},
 		{`import "example.com/api/q";func G[T interface{q.I[a];m(a)}](T){}`, `import "example.com/api/q";func G[T interface{q.I[c];m(b)}](T){}`, "string", "breaking"},
 	} {
-		old := checkSnapshot(t, `import "iter";`+tc.old+`;type a int;type h int;func F(h,iter.Seq[a]){}`, support)
-		current := checkSnapshot(t, `import "iter";`+tc.new+`;type b `+tc.definition+`;type c int;type k int;func F(k,iter.Seq[b]){}`, support)
-		if err := checkConsumer(old, client); err != nil {
-			t.Fatalf("%s: old client invalid: %v", tc.old, err)
-		}
-		if err := checkConsumer(current, client); (err != nil) != (tc.want == "breaking") {
-			t.Fatalf("%s: want %s, client error: %v", tc.new, tc.want, err)
-		}
-		events := ChangesSelected(old, current, onlyF(old), onlyF(current), Modules{})
-		if classification(events) != tc.want || (tc.want == "breaking" &&
-			(len(events) != 1 || events[0].Symbol != "F" || events[0].RuleID != "type.changed")) {
-			t.Errorf("%s to %s: want %s, got %+v", tc.old, tc.new, tc.want, events)
-		}
+		t.Run(tc.old+" to "+tc.new, func(t *testing.T) {
+			old := checkSnapshot(t, `import "iter";`+tc.old+`;type a int;type h int;func F(h,iter.Seq[a]){}`, support)
+			current := checkSnapshot(t, `import "iter";`+tc.new+`;type b `+tc.definition+`;type c int;type k int;func F(k,iter.Seq[b]){}`, support)
+			checkSelectedF(t, old, current, Modules{}, sequenceClient, tc.want)
+		})
 	}
+}
+
+func TestSelectedArgumentAcrossModuleMove(t *testing.T) {
+	old := checkSnapshot(t, `import("iter";"example.com/api/q")
+		type a int;type h int
+		func F(h,iter.Seq[a]){}
+		func G(q.X,a){}`, map[string]string{"q": "type X int"})
+	current := checkSnapshot(t, `import("iter";"example.com/api/v2/q")
+		type b string;type k int
+		func F(k,iter.Seq[b]){}
+		func G(q.X,b){}`, map[string]string{"v2/q": "package q;type X int"})
+	modules := Modules{Old: "example.com/api", New: "example.com/api/v2",
+		Moved: map[string]string{"example.com/api/v2/q": "example.com/api/q"}}
+	checkSelectedF(t, old, current, modules, sequenceClient, "breaking")
+}
+
+func TestSelectedInferredProducerResult(t *testing.T) {
+	const oldAPI = "type a int;type id[T any] int;"
+	const currentAPI = "type b int;type id[T any] int;func F(int){};"
+	const direct = "func X()a{return 0};func A[T any](T)id[T]{return 0};func F(id[a]){}"
+	const call = "func f(){api.F(api.A(api.X()))}"
+	for _, tc := range []struct{ name, old, current, client, want string }{
+		{"renamed input", direct, "func X()b{return 0};func A[T any](v T)T{return v}", call, "breaking"},
+		{"input became int", direct, "func X()int{return 0};func A[T any](v T)T{return v}", call, "none"},
+		{"nested result", "func X()a{return 0};func A[T any](T)[]id[T]{return nil};func F(id[a]){}",
+			"func X()b{return 0};func A[T any](T)[]T{return nil}", "func f(){api.F(api.A(api.X())[0])}", "breaking"},
+		{"explicit string", "func A[T any]()id[T]{return 0};func F(id[string]){}",
+			"func A[T any]()T{panic(0)}", "func f(){api.F(api.A[string]())}", "breaking"},
+		{"competing uses", "func B(a){};func X()[]a{return nil};func A[T any]([]T)id[T]{return 0};func F(id[a]){}",
+			"func B(int){};func X()[]b{return nil};func A[T any]([]T)T{panic(0)}", call, "breaking"},
+		{"dependent result", "func X()[]a{return nil};func A[T any](T)id[T]{return 0};func F(id[[]a]){}",
+			"func X()[]b{return nil};func A[S ~[]E,E any](s S)E{return s[0]}", call, "breaking"},
+		{"dependent old argument", "func X()[]a{return nil};func A[S ~[]E,E any](S)id[S]{return 0};func F(id[[]a]){}",
+			"func X()[]b{return nil};func A[S ~[]E,E any](s S)E{return s[0]}", call, "breaking"},
+		{"method determines result", direct,
+			"func X()b{return 0};func(b)Get()b{return 0};func A[T interface{Get()E},E any](t T)E{return t.Get()}", call, "breaking"},
+		{"constraint fixes result", direct, `func X()b{return 0};func A[T any,E string](T)E{return ""}`, call, "breaking"},
+		{"new parameters still infer int", "func X()[]int{return nil};func A[T any](T)id[T]{return 0};func F(id[[]int]){}",
+			"func X()[]int{return nil};func A[T any](s []T)T{return s[0]}", call, "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkSelectedF(t, checkAPI(t, oldAPI+tc.old), checkAPI(t, currentAPI+tc.current), Modules{}, tc.client, tc.want)
+		})
+	}
+	t.Run("input behind imported type", func(t *testing.T) {
+		const dep = `import "example.com/api/q";`
+		support := map[string]string{"q": "type Box[T any] struct{V T}"}
+		old := checkSnapshot(t, dep+oldAPI+"var X q.Box[a];func A[T any](T)id[T]{return 0};func F(id[a]){}", support)
+		current := checkSnapshot(t, dep+currentAPI+"var X q.Box[b];func A[T any](v T)T{return v}", support)
+		checkSelectedF(t, old, current, Modules{}, "func f(){api.F(api.A(api.X.V))}", "breaking")
+	})
 }
 
 func TestMethodMemberIdentity(t *testing.T) {

@@ -325,8 +325,7 @@ func (c comparison) widenedInference(signature *types.Signature, params *types.T
 // exactType reports whether a constraint permits exactly one type, not a
 // ~type, so that Go can infer the type argument from the constraint alone.
 func (c comparison) exactType(constraint types.Type) bool {
-	set := c.typeSet(constraint)
-	return !set.all && len(set.terms) == 1 && !set.terms[0].tilde
+	return c.typeSet(constraint).exact() != nil
 }
 
 // sameDefinition reports whether two generic declarations are identical apart
@@ -622,9 +621,10 @@ func (c comparison) sameMatch(old *types.Named, b types.Type) bool {
 	if named {
 		return c.sameList(old.TypeArgs(), current.TypeArgs())
 	}
-	// Unlike apidiff, reject the basic type if callers can still get old.
+	// Unlike apidiff, check whether a caller can still supply an
+	// incompatible value where the instance was replaced by a basic type.
 	return c.likeApidiff || old.TypeArgs().Len() == 0 ||
-		(!old.Obj().Exported() && c.exposedInstance(old) == nil && !c.canProduce(old))
+		(!old.Obj().Exported() && c.exposedInstance(old) == nil && !c.canProduce(old, b))
 }
 
 // pairing returns the types that apidiff records if it matches old, a type of
@@ -664,6 +664,9 @@ func (c comparison) pairing(old *types.Named, b types.Type) (pair [2]types.Type,
 // their match. Matches it might not get to are left out: accepting one could
 // hide a change that nothing reports.
 func (c comparison) matchedTypes() [][2]types.Type {
+	// apidiff compares imported paths literally. Only the outer comparison
+	// knows that two different paths can refer to the same module package.
+	c.modules = Modules{}
 	c.likeApidiff = true
 	c.hints = &termHints{known: map[*types.Named]types.Type{}}
 	defined := func(object types.Object) bool {
@@ -979,25 +982,30 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 	return find(c.newPublic().exposure[c.new.Path()][name])
 }
 
-// canProduce checks whether a use such as A[int]() supplied the private
-// instance that another declaration replaced with a basic type, and has not
-// changed to a basic type itself. The result can be that instance or lead to
-// it, as in *A[int]() or A[int]()[0]. The old API alone determines the type
-// arguments, so it doesn't matter if the new one renames a type among them.
-func (c comparison) canProduce(old *types.Named) bool {
-	supplies := func(instances []*types.Named) bool {
-		return slices.ContainsFunc(instances, func(t *types.Named) bool { return types.Identical(t, old) })
+// canProduce checks whether the same expression that supplied old can now
+// supply a type the replacement doesn't accept, as in F(A(X())).
+func (c comparison) canProduce(old *types.Named, replacement types.Type) bool {
+	incompatible := func(values [][2]types.Type) bool {
+		return slices.ContainsFunc(values, func(pair [2]types.Type) bool {
+			_, open := pair[1].(*types.TypeParam)
+			return !open && types.Identical(pair[0], old) && !types.AssignableTo(pair[1], replacement)
+		})
 	}
 	kept := c.kept()
-	if supplies(kept.instances) {
+	if incompatible(kept.values) {
 		return true
 	}
 	for _, function := range kept.functions {
-		sig, results := function[0], function[1].Results()
+		// Discover candidates in the old results alone. The new result
+		// might just be T, which has no concrete shape until substitution.
+		sig := function[0]
+		exposed := newExposer()
+		exposed.visit(sig.Results(), true)
 		params := slices.Collect(sig.TypeParams().TypeParams())
-		for _, component := range keptUses(c.old, c.new, [2]types.Type{sig.Results(), results}).instances {
+		for _, component := range exposed.exposure[c.old.Path()][old.Obj().Name()].instances {
 			inferred := map[*types.TypeParam][]types.Type{}
 			c.bind(component, old, params, inferred)
+			c.inferDependentArgs(params, inferred)
 			args := make([]types.Type, 0, len(params))
 			for _, p := range params {
 				if len(inferred[p]) != 1 {
@@ -1009,12 +1017,124 @@ func (c comparison) canProduce(old *types.Named) bool {
 				continue
 			}
 			instance, err := types.Instantiate(nil, sig, args, true)
-			if err == nil && supplies(keptUses(c.old, c.new, [2]types.Type{instance.(*types.Signature).Results(), results}).instances) {
-				return true
+			if err != nil {
+				continue
+			}
+			before := instance.(*types.Signature)
+			for after := range c.producerResults(before, function[1], args) {
+				if incompatible(keptUses(c.old, c.new, [2]types.Type{before.Results(), after}).values) {
+					return true
+				}
 			}
 		}
 	}
 	return false
+}
+
+func (c comparison) producerResults(before, current *types.Signature, oldArgs []types.Type) func(func(*types.Tuple) bool) {
+	return func(yield func(*types.Tuple) bool) {
+		if current.TypeParams().Len() == 0 || !mentionsTypeParam(current.Results()) {
+			yield(current.Results())
+			return
+		}
+		choices := c.producerChoices(before, current, oldArgs)
+		for index := range choiceIndices(choices) {
+			args := make([]types.Type, len(choices))
+			for i := range choices {
+				args[i] = choices[i][index[i]]
+			}
+			instance, err := types.Instantiate(nil, current, args, true)
+			if err == nil && !yield(instance.(*types.Signature).Results()) {
+				return
+			}
+		}
+	}
+}
+
+// Infer the new arguments from the same inputs before falling back to
+// explicitly supplied arguments. Two uses that supplied a can now supply
+// different types, and an imported wrapper can hide a use from apidiff.
+func (c comparison) producerChoices(before, current *types.Signature, oldArgs []types.Type) [][]types.Type {
+	params := slices.Collect(current.TypeParams().TypeParams())
+	inferred := map[*types.TypeParam][]types.Type{}
+	uses := c.kept().values
+	matches := slices.Concat(c.matched(), uses)
+	for i := range min(before.Params().Len(), current.Params().Len()) {
+		input, pattern := before.Params().At(i).Type(), current.Params().At(i).Type()
+		if mapped, ok := c.mapType(input, matches); ok {
+			c.bind(pattern, mapped, params, inferred)
+		}
+		for _, pair := range uses {
+			if types.Identical(input, pair[0]) {
+				c.bind(pattern, pair[1], params, inferred)
+			}
+		}
+	}
+	c.inferDependentArgs(params, inferred)
+	choices := make([][]types.Type, len(params))
+	for i, param := range params {
+		choices[i] = inferred[param]
+		if len(choices[i]) == 0 {
+			// An unresolved argument can still prove that id[T] isn't int,
+			// but T on its own doesn't establish a mismatch.
+			choices[i] = []types.Type{param}
+			if i < len(oldArgs) {
+				if mapped, ok := c.mapType(oldArgs[i], matches); ok {
+					choices[i][0] = mapped
+				}
+			}
+		}
+		if len(choices[i]) < 2 || mentionsTypeParam(param.Constraint()) {
+			continue
+		}
+		choices[i] = slices.DeleteFunc(choices[i], func(t types.Type) bool {
+			return !types.Satisfies(t, interfaceOf(param.Constraint()))
+		})
+		// Don't spend the witness budget varying an independent argument
+		// that cannot affect either the result or validity.
+		isParam := func(p *types.TypeParam) bool { return p == param }
+		if len(choices[i]) > 1 && !mentions(current.Results(), isParam) && !slices.ContainsFunc(params, func(p *types.TypeParam) bool {
+			return mentions(p.Constraint(), isParam)
+		}) {
+			choices[i] = choices[i][:1]
+		}
+	}
+	return choices
+}
+
+// A parameter can be inferred only through another argument's constraint,
+// for example E in A[S ~[]E, E any](S) E.
+func (c comparison) inferDependentArgs(params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) {
+	for _, param := range params {
+		if len(inferred[param]) == 0 {
+			if t := c.byName().typeSet(param.Constraint()).exact(); t != nil && !mentionsTypeParam(t) {
+				inferred[param] = []types.Type{t}
+			}
+		}
+	}
+	for len(inferred) < len(params) {
+		known := len(inferred)
+		for _, param := range params {
+			if len(inferred[param]) == 0 || !mentionsTypeParam(param.Constraint()) {
+				continue
+			}
+			core := c.byName().typeSet(param.Constraint()).core()
+			for _, arg := range inferred[param] {
+				if core != nil {
+					c.bind(core, arg.Underlying(), params, inferred)
+				}
+				for method := range interfaceOf(param.Constraint()).Methods() {
+					member, _, _ := types.LookupFieldOrMethod(arg, false, method.Pkg(), method.Name())
+					if fn, ok := member.(*types.Func); ok {
+						c.bind(method.Type(), fn.Type(), params, inferred)
+					}
+				}
+			}
+		}
+		if len(inferred) == known {
+			return
+		}
+	}
 }
 
 // declares reports whether the compared function or method itself, not its
@@ -1080,6 +1200,13 @@ type termSet struct {
 	// While matching, comparable can restrict a term such as ~[1]E to
 	// some instances. Such a constraint has no core type for inference.
 	comparable bool
+}
+
+func (s termSet) exact() types.Type {
+	if !s.all && len(s.terms) == 1 && !s.terms[0].tilde {
+		return s.terms[0].typ
+	}
+	return nil
 }
 
 // Inference can use a constraint's underlying type only when all terms share it.

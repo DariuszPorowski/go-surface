@@ -110,8 +110,11 @@ is part of the signature even though `sync/atomic` hasn't changed.
 
 Callers can also infer a type argument they can't name. If `X()` returns
 `hidden` and `A[T any](T)` returns `id[T]`, a caller can pass `A(X())` to
-`func F(id[hidden])`. Renaming `hidden` consistently preserves that call. Changing
-`F` to take `int` breaks it, even if `id` is defined as `type id[T any] int`.
+`func F(id[hidden])`. Renaming `hidden` consistently preserves that call.
+Changing `F` to take `int` breaks it, even if `id` is defined as
+`type id[T any] int`. If `A` now returns `T` instead, what matters is
+the result of `X()`: a defined `type hidden int` still won't pass as `int`,
+but a plain `int` will.
 
 With `--scope file`, go-surface uses the rest of the package to match
 renamed types but reports only changes to the selected API. In
