@@ -50,6 +50,10 @@ type Modules struct {
 	// although it has its own version of them, such as api next to api/v2.
 	// The own packages are the ones that correspond to the old ones.
 	Kept map[string]bool
+	// Importable pairs the old and new versions of the packages that callers
+	// can import, such as the API and its public dependencies. Callers combine
+	// them, as one package can return a type that another takes.
+	Importable [][2]*types.Package
 }
 
 // OldPath returns the import path in the old version of the package that has
@@ -122,8 +126,13 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, scope c
 			return e
 		})
 	}
-	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()]}
-	c.producers = sync.OnceValue(c.producerUses)
+	// Callers reach a dependency through what they can import. Any other package
+	// is compared as an API of its own, even an internal one.
+	if own := [2]*types.Package{old, new}; scope != exposedDependency && !slices.Contains(modules.Importable, own) {
+		modules.Importable = append(slices.Clip(modules.Importable), own)
+	}
+	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), classified: &[]types.Type{}, selectedNew: newExposure[new.Path()]}
+	c.search = sync.OnceValue(func() *search { return newSearch(c) })
 	access := map[string]Access{}
 	maps.Copy(access, oldExposure[old.Path()])
 	for name, next := range c.selectedNew {

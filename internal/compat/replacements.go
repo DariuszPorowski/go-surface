@@ -37,48 +37,6 @@ func pairedExposure(old, current *types.Package, previous, next map[string]Acces
 
 	// Compare each surviving use, not the union of reachable names: Use may
 	// change its parameter even though Readers still returns the old type.
-	var match func(types.Type, types.Type)
-	match = matchUses(old, current, nil, func(a, b types.Type) bool {
-		x, okOld := a.(*types.Named)
-		y, okNew := b.(*types.Named)
-		if !okOld || !okNew {
-			return true
-		}
-		for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
-			match(x.TypeArgs().At(i), y.TypeArgs().At(i))
-		}
-		if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
-			return true
-		}
-		if from, to := x.Obj().Name(), y.Obj().Name(); from != to {
-			if access, ok := next[to]; ok {
-				access.replacesHeld = selected[to].replacesHeld || (access.Held && previous[from].Held)
-				selected[to] = access
-			}
-		}
-		return true
-	})
-	for name, prior := range previous {
-		// Follow inaccessible embeddings through the enclosing selectors,
-		// not as independent roots that bypass shadowing or ambiguity.
-		if !prior.Held || !next[name].Held {
-			continue
-		}
-		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)
-		if a == nil || b == nil {
-			continue
-		}
-		match(a.Type(), b.Type())
-	}
-	return selected
-}
-
-// matchUses returns a function that walks the old and new types of a use. It
-// calls visit once for each pair that callers reach alike. If visit returns
-// true and both are of the same kind, it goes on to their components. The
-// visitor decides which type arguments, if any, to follow. A generic method
-// visitor can keep the receiver substitutions before cycle normalization.
-func matchUses(old, current *types.Package, genericMethod func(a, b *types.Func), visit func(a, b types.Type) bool) func(a, b types.Type) {
 	seen := map[[2]types.Type]bool{}
 	var match func(types.Type, types.Type)
 	matchFields := func(a, b types.Type) {
@@ -101,30 +59,31 @@ func matchUses(old, current *types.Package, genericMethod func(a, b *types.Func)
 			}
 			other, _, _ := types.LookupFieldOrMethod(b, true, nil, method.Obj().Name())
 			if fn, ok := other.(*types.Func); ok {
-				m := method.Obj().(*types.Func)
-				if genericMethod != nil && m.Signature().TypeParams().Len()+fn.Signature().TypeParams().Len() > 0 {
-					genericMethod(m, fn)
-				} else {
-					match(methodSignature(m), methodSignature(fn))
-				}
+				match(method.Obj().Type(), fn.Type())
 			}
 		}
 	}
 	match = func(a, b types.Type) {
 		a, b = types.Unalias(a), types.Unalias(b)
 		pair := [2]types.Type{a, b}
-		if seen[pair] {
+		if reflect.TypeOf(a) != reflect.TypeOf(b) || seen[pair] {
 			return
 		}
 		seen[pair] = true
-		if !visit(a, b) || reflect.TypeOf(a) != reflect.TypeOf(b) {
-			return
-		}
 		switch x := a.(type) {
 		case *types.Named:
 			y := b.(*types.Named)
+			for i := range min(x.TypeArgs().Len(), y.TypeArgs().Len()) {
+				match(x.TypeArgs().At(i), y.TypeArgs().At(i))
+			}
 			if x.Obj().Pkg() != old || y.Obj().Pkg() != current {
 				return
+			}
+			if from, to := x.Obj().Name(), y.Obj().Name(); from != to {
+				if access, ok := next[to]; ok {
+					access.replacesHeld = selected[to].replacesHeld || (access.Held && previous[from].Held)
+					selected[to] = access
+				}
 			}
 			if _, ok := x.Underlying().(*types.Struct); ok {
 				matchFields(x, y)
@@ -157,5 +116,17 @@ func matchUses(old, current *types.Package, genericMethod func(a, b *types.Func)
 			match(x.Elem(), b.(interface{ Elem() types.Type }).Elem())
 		}
 	}
-	return match
+	for name, prior := range previous {
+		// Follow inaccessible embeddings through the enclosing selectors,
+		// not as independent roots that bypass shadowing or ambiguity.
+		if !prior.Held || !next[name].Held {
+			continue
+		}
+		a, b := old.Scope().Lookup(name), current.Scope().Lookup(name)
+		if a == nil || b == nil {
+			continue
+		}
+		match(a.Type(), b.Type())
+	}
+	return selected
 }

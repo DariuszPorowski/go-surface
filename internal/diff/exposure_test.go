@@ -2,6 +2,7 @@ package diff
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/dariuszporowski/go-surface/internal/testutil"
@@ -371,6 +372,68 @@ func (client) Use(`+side.param+`) {}
 	if len(result.Changes) != 1 || result.Changes[0].Origin != Exposed || result.Changes[0].RuleID != "interface.method.added" ||
 		result.APIChange != Breaking || result.DependencySummary.Breaking != 0 {
 		t.Fatalf("missed new Close requirement on V.Use: %+v", result.Changes)
+	}
+}
+
+// Callers can get a private type from any package that they import, not just
+// from the one that declares it.
+func TestReplacedPrivateInstance(t *testing.T) {
+	const producer = "func New() id[int] { return 0 }"
+	module := LoadOptions{Scope: Scope{Kind: "module"}}
+	for _, tc := range []struct {
+		name, dir, old, current, oldAPI, newAPI string
+		options                                 LoadOptions
+		want                                    bool
+	}{
+		{"API returns it", "internal/dep", producer, "func Make() id[int] { return 0 }", "var X = dep.New()", "var X = dep.Make()", module, true},
+		{"internal function returns it", "internal/dep", producer, producer, "", "", module, false},
+		{"internal function returns it to the same module", "internal/dep", producer, producer, "", "",
+			LoadOptions{Scope: Scope{Kind: "package", Selectors: Selectors{Packages: []string{"."}}}, IncludeInternal: true}, true},
+		{"exported function returns it", "dep", producer, producer, "", "", module, true},
+		{"only the new API returns it", "internal/dep", producer, producer, "", "var X = dep.New()", module, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roots := [2]string{t.TempDir(), t.TempDir()}
+			for i, root := range roots {
+				testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n")
+				testutil.Write(t, root, "api.go", "package api\nimport \"example.com/api/"+tc.dir+"\"\nvar V dep.Client\n"+[]string{tc.oldAPI, tc.newAPI}[i]+"\n")
+				testutil.Write(t, root, tc.dir+"/dep.go", "package dep\ntype id[T any] int\ntype Client struct{}\nfunc (Client) Use("+[]string{"id[int]", "int"}[i]+") {}\n"+[]string{tc.old, tc.current}[i]+"\n")
+			}
+			result := analyzeFixturePair(t, roots[0], roots[1], tc.options, false)
+			found := slices.ContainsFunc(result.Changes, func(c Change) bool { return c.RuleID == "type.changed" && c.Compatibility == Incompatible })
+			if found != tc.want || result.Status != Complete {
+				t.Fatalf("want a break of Use: %t, got %s: %+v", tc.want, result.Status, result.Changes)
+			}
+		})
+	}
+}
+
+// The public package of a dependency can return a type of an internal one. An
+// inventory compares the internal package for its own sake, whoever imports it.
+func TestReplacedPrivateInstanceInDependency(t *testing.T) {
+	for _, tc := range []struct {
+		name, facade string
+		origin       Origin
+	}{
+		{"public package returns it", "var New = x.New", Exposed},
+		{"internal package returns it", "", DependencyOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			roots := [2]string{t.TempDir(), t.TempDir()}
+			for i, root := range roots {
+				testutil.Write(t, root, "go.mod", "module example.com/api\n\ngo 1.26.0\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => ./dep\n")
+				testutil.Write(t, root, "api.go", "package api\nimport \"example.com/dep\"\nvar V dep.Client\n")
+				testutil.Write(t, root, "dep/go.mod", "module example.com/dep\n\ngo 1.26.0\n")
+				testutil.Write(t, root, "dep/dep.go", "package dep\nimport \"example.com/dep/internal/x\"\ntype Client = x.Client\n"+tc.facade+"\n")
+				testutil.Write(t, root, "dep/internal/x/x.go", "package x\ntype id[T any] int\ntype Client struct{}\nfunc (Client) Use("+[]string{"id[int]", "int"}[i]+") {}\nfunc New() id[int] { return 0 }\n")
+			}
+			result := analyzeFixturePair(t, roots[0], roots[1], LoadOptions{Scope: Scope{Kind: "module"}}, true)
+			if !slices.ContainsFunc(result.Changes, func(c Change) bool {
+				return c.RuleID == "type.changed" && c.Compatibility == Incompatible && c.Origin == tc.origin && *c.Symbol == "Client" && *c.Details.Member == "Use"
+			}) || (tc.origin == DependencyOnly && result.APIChange != None) {
+				t.Fatalf("want a break of Use as %s, got %s: %+v", tc.origin, result.APIChange, result.Changes)
+			}
+		})
 	}
 }
 

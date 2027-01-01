@@ -130,23 +130,26 @@ rely on operations that some of the newly allowed types don't support.
 
 Callers can use a private generic type without naming it. For example, if
 `Box[T]` has a field `V id[T]`, changing `F(id[int])` to `F(int)` breaks
-`F(Box[int]{}.V)`. go-surface checks whether the same use still gives callers
-the private type. A new `Box` or a field hidden by another selector doesn't
-count. An exported alias can let callers infer an argument even when the
-type it names is private. A value of that type alone doesn't let callers
-write its name as an explicit type argument.
+`F(Box[int]{}.V)`. If nothing gives callers an `id[int]`, the same change
+breaks nobody, and go-surface doesn't report it.
 
-Passing a function as a value can also reveal a break that a direct call
-would miss. For example, a helper taking `func() R` and `func(R)` lets Go
-infer `R` from the result of one function and the parameter of the other.
-If both functions are generic, go-surface checks whether their constraints
-allow matching types. The second type argument of one function can supply
-the first argument of the other.
+To tell the two apart, go-surface looks for an expression such as
+`Box[int]{}.V` that still gives callers the private type after the change. It
+searches the packages you select and the public packages they import. The
+change is breaking if callers can write all the type arguments that the
+expression needs, or if Go infers them from the old type.
 
-If the field doesn't determine all the type arguments, go-surface tries a
-limited set of candidates against both versions' constraints. If the search
-can't establish whether callers can supply the remaining arguments, the
-`type.changed` finding is `unknown` and the check exits with code 2.
+A private type can contain the one that changed. If `List() page[id[int]]` now
+returns `page[int]`, callers notice only if the fields or methods of `page`
+show them the difference, or if another declaration still uses
+`page[id[int]]`.
+
+Callers can also get the type in ways that go-surface can't confirm. Go may
+infer a type argument from another value that callers pass. A generic function
+in your API, such as `func Unwrap[T any](box[T]) T`, may take another private
+type apart. The declaration that returns the type may have changed in some
+other way. If callers might still get it like this, the `type.changed` finding
+is `unknown` and the check exits with code 2.
 
 When declarations alone don't show whether a generic type still implements
 an interface, go-surface tries a limited set of type arguments. If a case
@@ -176,6 +179,9 @@ unusual client code:
 - Changes to size, alignment, or field offsets that code using `unsafe`
   depends on.
 - Merging two types into one, which can break a type switch that lists both.
+- Replacing a private generic type wherever callers could get it. If
+  `func F[T any](id[T])` now takes an `int`, callers can no longer pass both
+  `F` and `F[int]` to a helper such as `func same[R any](a, b func(R))`.
 
 ## What is not checked
 

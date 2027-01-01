@@ -9,11 +9,12 @@ import (
 // overlooked classifies differences between a and b that apidiff doesn't
 // notice. It matches types of other packages by package and name, so Box[int]
 // is Box[string], and an instance of a generic type, such as ID[User], with the
-// basic type it is defined as. The second result distinguishes a match,
+// basic type it is defined as. It also accepts a new name for a private type,
+// if apidiff compared the two. The second result distinguishes a match,
 // including an unobservable replacement, from a change left to apidiff.
-func (c comparison) overlooked(a, b types.Type) (Compatibility, bool) {
+func (c comparison) overlooked(a, b types.Type, compared bool) (Compatibility, bool) {
 	class := Compatible
-	c.missed = &class
+	c.missed, c.compared = &class, compared
 	if !c.same(a, b) {
 		return Compatible, false
 	}
@@ -67,7 +68,7 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 	}
 	a, b := defined(old), defined(current)
 	if a == nil || b == nil {
-		if class, _ := c.overlooked(old.Type(), current.Type()); class != Compatible {
+		if class, _ := c.overlooked(old.Type(), current.Type(), compared); class != Compatible {
 			events = append(events, c.changedType(old.Name(), "", old, current, class))
 		}
 		return events
@@ -105,7 +106,7 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 				OldObject: old, NewObject: sealing, New: typeText(sealing, c.new), Reason: "added unexported method"})
 		}
 	default:
-		class, matched := c.overlooked(a.Underlying(), b.Underlying())
+		class, matched := c.overlooked(a.Underlying(), b.Underlying(), compared)
 		if !matched && !compared {
 			class = Breaking
 		}
@@ -174,7 +175,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				removed("field.removed", field)
 				continue
 			}
-			class, matched := c.overlooked(field.Type(), next.Type())
+			class, matched := c.overlooked(field.Type(), next.Type(), compared)
 			if !matched && !compared {
 				class = Breaking
 			}
@@ -218,7 +219,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				removed(rule, m)
 				continue
 			}
-			class, matched := c.overlooked(m.Type(), current.Type())
+			class, matched := c.overlooked(m.Type(), current.Type(), compared)
 			if !matched && (!compared || !c.changedWhereDeclared(m)) {
 				class = Breaking
 			}

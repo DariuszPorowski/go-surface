@@ -336,6 +336,34 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 			fmt.Sprintf("The module path changed from %s to %s.", old.Path, new.Path))
 	}
 	modules := modulePaths(old, new)
+	oldAll, newAll := map[string]*packages.Package{}, map[string]*packages.Package{}
+	if old != nil {
+		oldAll = old.All
+	}
+	if new != nil {
+		for path, pkg := range new.All {
+			if !modules.Kept[path] {
+				newAll[modules.OldPath(path)] = pkg
+			}
+		}
+	}
+	directPaths := map[string]bool{}
+	for _, group := range []map[string]*packages.Package{before, after} {
+		for _, pkg := range group {
+			directPaths[pkg.PkgPath] = true
+		}
+	}
+	for _, path := range unionKeys(oldAll, newAll) {
+		a, b := oldAll[path], newAll[path]
+		if a == nil || b == nil {
+			continue
+		}
+		// The callers of an internal package belong to the same module.
+		own := options.IncludeInternal && a.Module != nil && a.Module.Path == old.Path
+		if directPaths[path] || own || !internalPath(path) {
+			modules.Importable = append(modules.Importable, [2]*types.Package{a.Types, b.Types})
+		}
+	}
 	oldExposure, oldMethods := exposureForSelection(old, options)
 	newExposure, newMethods := exposureForSelection(new, options)
 	for _, relative := range unionKeys(before, after) {
@@ -358,23 +386,6 @@ func compareModule(old, new *LoadedModule, options LoadOptions, compareImports b
 			events = compat.Changes(oldPackage, newPackage, modules)
 		}
 		changes = append(changes, translateEvents(events, a, b, key, context, Direct, old, new)...)
-	}
-	oldAll, newAll := map[string]*packages.Package{}, map[string]*packages.Package{}
-	if old != nil {
-		oldAll = old.All
-	}
-	if new != nil {
-		for path, pkg := range new.All {
-			if !modules.Kept[path] {
-				newAll[modules.OldPath(path)] = pkg
-			}
-		}
-	}
-	directPaths := map[string]bool{}
-	for _, group := range []map[string]*packages.Package{before, after} {
-		for _, pkg := range group {
-			directPaths[pkg.PkgPath] = true
-		}
 	}
 	// A declaration may have moved into the selected file. Check the old
 	// package to see which dependency types callers could already use.

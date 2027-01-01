@@ -209,6 +209,16 @@ func TestFindingSubjects(t *testing.T) {
 			new: `import "example.com/api/box";type T struct{box.B}`, newSupport: map[string]string{"box": "type B int;func(B)M(){}"},
 			want: []string{"compatible method.added T.M: added"},
 		},
+		"imported type with more type arguments": {
+			old: `import "example.com/api/box";func F()box.B[int]{panic(0)}`, oldSupport: map[string]string{"box": "type B[T any] struct{}"},
+			new: `import "example.com/api/box";func F()box.B[int,int]{panic(0)}`, newSupport: map[string]string{"box": "type B[T,U any] struct{}"},
+			want: []string{"breaking type.changed F: changed from func() example.com/api/box.B[int] to func() example.com/api/box.B[int, int]"},
+		},
+		"private instance replaced by another kind of type": {
+			old:  "type box[T any] struct{v T};func F()box[int]{panic(0)}",
+			new:  "type box[T any] struct{v T};func F()int{panic(0)}",
+			want: []string{"breaking type.changed box: changed from struct{v int} to int"},
+		},
 		"method added to a renamed unexported type": {
 			old:  "type t struct{};func F()t{return t{}}",
 			new:  "type u struct{};func(u)M(){};func F()u{return u{}}",
@@ -236,7 +246,7 @@ func TestFindingSubjects(t *testing.T) {
 		"private instance moves to another result": {
 			old:  "type id[T any] int;func A[T any]()(id[T],int){return 0,0};func F(id[int]){}",
 			new:  "type id[T any] int;func A[T any]()(int,id[T]){return 0,0};func F(int){}",
-			want: []string{"breaking type.changed A: changed from func[T any]() (id[T], int) to func[T any]() (int, id[T])", "breaking type.changed F: changed from func(id[int]) to func(int)"},
+			want: []string{"breaking type.changed A: changed from func[T any]() (id[T], int) to func[T any]() (int, id[T])", "unknown type.changed F: changed from func(id[int]) to func(int); could not determine whether callers can still obtain the old type"},
 		},
 		"new field is not the old generic field": {
 			old:  "type id[T any] int;type Box[T any] struct{V id[T]};func F(id[int]){}",
@@ -247,6 +257,25 @@ func TestFindingSubjects(t *testing.T) {
 			old:  "type id[T any] int;func A[T ~int]()id[T]{return 0};func F(id[string],id[int]){}",
 			new:  "type id[T any] int;func A[T ~int]()id[T]{return 0};func F(int,int){}",
 			want: []string{"breaking type.changed F: changed from func(id[string], id[int]) to func(int, int)"},
+		},
+		"unchanged user of a replaced private instance": {
+			old:  "type id[T any] int;func F(id[int]){};func G()id[int]{return 0};type L []id[int];type S struct{V id[int]}",
+			new:  "type id[T any] int;func F(int){};func G()id[int]{return 0};type L []id[int];type S struct{V id[int]}",
+			want: []string{"breaking type.changed F: changed from func(id[int]) to func(int)"},
+		},
+		"unchanged user that keeps the instance to itself": {
+			old: "type id[T any] int;type wrap[T any] int;func F(id[int]){};func G()wrap[id[int]]{return 0}",
+			new: "type id[T any] int;type wrap[T any] int;func F(int){};func G()wrap[id[int]]{return 0}",
+		},
+		"unchanged user of a private type that was swapped": {
+			old:  "type a struct{X int};type b struct{X int};func F()a{panic(0)};func G()a{panic(0)}",
+			new:  "type a struct{X int};type b struct{X int};func F()b{panic(0)};func G()a{panic(0)}",
+			want: []string{"breaking type.changed G: changed from func() a to func() a, which now names a different type"},
+		},
+		"unchanged user of both": {
+			old:  "type id[T any] int;type a struct{X int};type b struct{X int};func F(id[int])a{panic(0)};func G()(id[int],a){panic(0)}",
+			new:  "type id[T any] int;type a struct{X int};type b struct{X int};func F(int)b{panic(0)};func G()(id[int],a){panic(0)}",
+			want: []string{"breaking type.changed F: changed from func(id[int]) a to func(int) b", "breaking type.changed G: changed from func() (id[int], a) to func() (id[int], a), which now names a different type"},
 		},
 		"alias of another type": {
 			old:  "type A int;type B int;type T=A;func F(T){}",
@@ -282,6 +311,13 @@ func TestGenericMethods(t *testing.T) {
 		{"restricted receiver", "type R[T ~string] struct{};func(R[T])Get[U any]()id[T]{return 0}", "1", "none"},
 		{"second path", "type R struct{};type r[T any] struct{};func(R)A[T ~string]()r[T]{panic(0)};func(R)B[T any]()r[T]{panic(0)};func(r[T])Get[U any]()id[T]{return 0}",
 			"api.R{}.B[int]().Get[bool]()", "breaking"},
+		{"shared method", "type R struct{};type r[T any] struct{};type q[T any] struct{};func(R)A[T ~string]()r[T]{panic(0)};func(R)B[T any]()r[T]{panic(0)};func(r[T])Next[U any]()q[T]{panic(0)};func(q[T])Get[U any]()id[T]{return 0}",
+			"api.R{}.B[int]().Next[bool]().Get[bool]()", "breaking"},
+		{"method reads a private field", "type R struct{};func(R)Read[T any](struct{v T})T{panic(0)};type S struct{v id[int]};func New()S{panic(0)}",
+			"api.R{}.Read(api.New())", "unknown"},
+		// Each Next nests the argument once more, without end.
+		{"growing argument", "type R[A any] struct{};func(R[A])Next[T ~[]A]()R[T]{panic(0)};func(R[A])Get[T any]()id[T]{return 0}",
+			"api.R[int]{}.Next[[]int]().Get[int]()", "breaking"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := "type id[T any] int;" + tc.source + ";func F"
@@ -291,11 +327,11 @@ func TestGenericMethods(t *testing.T) {
 			if err := checkConsumer(before, client); err != nil {
 				t.Fatal(err)
 			}
-			if err := checkConsumer(after, client); (err != nil) != (tc.want == "breaking") {
+			if err := checkConsumer(after, client); (err != nil) != (tc.want != "none") {
 				t.Fatalf("client after change: %v", err)
 			}
 			if events := Changes(before, after, Modules{}); classification(events) != tc.want ||
-				(tc.want == "breaking" && (len(events) != 1 || events[0].Symbol != "F")) {
+				(tc.want != "none" && (len(events) != 1 || events[0].Symbol != "F")) {
 				t.Errorf("want %s, got %+v", tc.want, events)
 			}
 		})
@@ -337,6 +373,34 @@ func TestUncomparedPrivateReplacement(t *testing.T) {
 				if events := Changes(old, current, Modules{}); classification(events) != test.want {
 					t.Errorf("%s: want %s, got %+v", test.other, test.want, events)
 				}
+			}
+		})
+	}
+}
+
+// Another package can let callers take a type apart, even if it doesn't know
+// the package that replaced a part of it.
+func TestReplacedTypeInForeignStruct(t *testing.T) {
+	for _, tc := range []struct{ name, dep, api, client, want string }{
+		{"alias of a private type", "type hidden[T any] struct{V T};type Public[T any]=hidden[T]", "func A[T any]()dep.Public[id[T]]{panic(0)};",
+			"func f(){api.F(api.A[int]().V)}", "breaking"},
+		{"function for a private field", "type open[T any]=struct{x T};type Closed[T any] open[T];func Unwrap[T any](open[T])T{panic(0)}", "type S dep.Closed[id[int]];var V S;",
+			`import "example.com/api/dep";func f(){api.F(dep.Unwrap(api.V))}`, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(declaration string) *types.Package {
+				return checkSnapshot(t, `import "example.com/api/dep";type id[T any] int;`+tc.api+declaration, map[string]string{"dep": tc.dep})
+			}
+			old, current := check("func F(id[int]){}"), check("func F(int){}")
+			if err := checkConsumer(old, tc.client); err != nil {
+				t.Fatal(err)
+			}
+			if checkConsumer(current, tc.client) == nil {
+				t.Fatal("the client still compiles")
+			}
+			modules := Modules{Importable: [][2]*types.Package{{old, current}, {old.Imports()[0], current.Imports()[0]}}}
+			if events := Changes(old, current, modules); classification(events) != tc.want {
+				t.Errorf("want %s, got %+v", tc.want, events)
 			}
 		})
 	}

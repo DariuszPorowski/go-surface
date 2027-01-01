@@ -136,7 +136,7 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 		case "type.comparability.lost":
 			return !access[event.Symbol].Held
 		case "type.changed":
-			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] ||
+			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] || c.blamed(event.OldObject) ||
 				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) })))
 		case "method.value.removed", "method.pointer.removed":
 			if removed[[2]string{event.Symbol, event.Member}] {
@@ -169,6 +169,38 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 		events = append(events, event)
 	}
 	return append(events, added...)
+}
+
+// blamed reports whether apidiff complains about an unchanged object only
+// because another declaration replaced a private instance. It expects each type
+// to have one counterpart: if F(id[int]) becomes F(int), it also complains about
+// G() id[int]. search has classified the change to F.
+func (c comparison) blamed(object types.Object) bool {
+	t := object.Type()
+	if name, ok := object.(*types.TypeName); ok && !name.IsAlias() {
+		t = t.Underlying()
+	}
+	found, other := false, false
+	var explained func(types.Type) bool
+	explained = func(t types.Type) bool {
+		t = types.Unalias(t)
+		if _, ok := t.(*types.TypeParam); ok {
+			return false
+		}
+		if slices.ContainsFunc(*c.classified, func(x types.Type) bool { return types.Identical(x, t) }) {
+			found = true
+			return true
+		}
+		known := false
+		for _, part := range components(t) {
+			known = explained(part) || known
+		}
+		named, ok := t.(*types.Named)
+		other = other || (ok && !known && named.Obj().Pkg() == c.old && !named.Obj().Exported())
+		return known
+	}
+	explained(t)
+	return found && !other
 }
 
 // unchanged reports whether the objects of event have the same type, or the
@@ -452,30 +484,26 @@ func (c comparison) same(a, b types.Type) bool {
 			if !basic || c.missed == nil || x.TypeArgs().Len() == 0 || x.Obj().Pkg() != c.old {
 				return false
 			}
-			if !types.Identical(x.Underlying(), b) {
-				*c.missed = Breaking
-				return true
+			if c.search == nil {
+				return types.Identical(x.Underlying(), b) // noticed classifies it.
 			}
-			if *c.missed != Breaking {
-				class := c.replacedInstance(x)
-				if class != Compatible {
-					*c.missed = class
-				}
+			class := Breaking
+			// apidiff reports a different definition itself, if it compared them.
+			if !x.Obj().Exported() && (c.compared || types.Identical(x.Underlying(), b)) {
+				class = c.search().replaced(x, b, c.declared[0])
+				*c.classified = append(*c.classified, x)
 			}
+			c.miss(class)
 			return true
 		}
-		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
+		renamed := c.missed != nil && c.compared && !x.Obj().Exported() && x.Obj().Pkg() == c.old
+		if (x.Obj().Name() != y.Obj().Name() && !renamed) || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
 		}
-		if c.missed != nil && x.Obj().Pkg() != c.old {
-			strict := c
-			strict.missed = nil
-			if !strict.sameList(x.TypeArgs(), y.TypeArgs()) {
-				*c.missed = Breaking
-			}
-			return true
+		if c.missed == nil {
+			return c.sameList(x.TypeArgs(), y.TypeArgs())
 		}
-		return c.sameList(x.TypeArgs(), y.TypeArgs())
+		return c.sameArguments(x, y)
 	case *types.Pointer:
 		y, ok := b.(*types.Pointer)
 		return ok && c.same(x.Elem(), y.Elem())
@@ -495,7 +523,6 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Signature)
 		if ok && x.TypeParams().Len()+y.TypeParams().Len() > 0 {
 			c.declared = [2]*types.TypeParamList{x.TypeParams(), y.TypeParams()}
-			c.consumer = x
 		}
 		return ok && x.Variadic() == y.Variadic() && c.sameTuple(x.Params(), y.Params()) && c.sameTuple(x.Results(), y.Results())
 	case *types.Tuple:
@@ -548,6 +575,49 @@ func (c comparison) same(a, b types.Type) bool {
 		return true
 	default:
 		return types.Identical(a, b)
+	}
+}
+
+// sameArguments compares two instances while collecting what apidiff overlooks.
+func (c comparison) sameArguments(x, y *types.Named) bool {
+	own := x.Obj().Pkg() == c.old
+	if x.TypeArgs().Len() != y.TypeArgs().Len() {
+		if !own {
+			c.miss(Breaking) // apidiff ignores the arguments of imported types.
+		}
+		return !own
+	}
+	class := Compatible
+	for i := range x.TypeArgs().Len() {
+		argument := c
+		argument.missed, argument.compared = &class, c.compared && own
+		if !argument.same(x.TypeArgs().At(i), y.TypeArgs().At(i)) {
+			if own {
+				return false
+			}
+			class = Breaking
+		}
+	}
+	exact := c
+	exact.missed = nil
+	if own && !exact.sameList(x.TypeArgs(), y.TypeArgs()) {
+		// Callers can't take a page[id[int]] apart if they can't write page[T].
+		switch {
+		case c.search == nil && !x.Obj().Exported():
+			class = Compatible // noticed classifies it.
+		case c.search != nil && !c.search().nameable(x):
+			class = c.search().noticed(x, y, c.declared[0])
+			*c.classified = append(*c.classified, x)
+		}
+	}
+	c.miss(class)
+	return true
+}
+
+// miss records a change that apidiff overlooks, unless it knows a worse one.
+func (c comparison) miss(class Compatibility) {
+	if class == Breaking || (class == Unknown && *c.missed == Compatible) {
+		*c.missed = class
 	}
 }
 
