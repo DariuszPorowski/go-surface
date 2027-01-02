@@ -6,16 +6,40 @@ import (
 	"slices"
 )
 
-// overlooked reports whether a and b differ only in ways that apidiff doesn't
-// notice. It matches types of other packages by package and name, so Box[int]
-// is Box[string], and an instance of a generic type, such as ID[User], with the
-// basic type it is defined as.
-func (c comparison) overlooked(a, b types.Type) bool {
+// overlooked classifies differences that apidiff misses. Leave other
+// differences to apidiff unless it skipped this declaration altogether.
+func (c comparison) overlooked(a, b types.Type, compared bool) Compatibility {
 	if c.same(a, b) {
-		return false
+		return Compatible
 	}
-	c.likeApidiff = true
-	return c.same(a, b)
+	upstream := c
+	upstream.likeApidiff = true
+	if !upstream.same(a, b) {
+		if compared {
+			return Compatible
+		}
+		return Breaking
+	}
+	// An undecided producer must not hide a definite break elsewhere in
+	// the same signature.
+	class := Compatible
+	check := c
+	check.ignoreInstance = func(old *types.Named) bool {
+		if old.Obj().Exported() || c.exposedInstance(old) != nil {
+			return false
+		}
+		switch c.canProduce(old) {
+		case Breaking:
+			return false
+		case Unknown:
+			class = Unknown
+		}
+		return true
+	}
+	if !check.same(a, b) || !compared && class == Compatible {
+		return Breaking
+	}
+	return class
 }
 
 // missedChanges reports what apidiff misses in the declaration old, or reports
@@ -65,8 +89,8 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 	}
 	a, b := defined(old), defined(current)
 	if a == nil || b == nil {
-		if c.overlooked(old.Type(), current.Type()) {
-			events = append(events, c.changedType(old.Name(), "", old, current))
+		if class := c.overlooked(old.Type(), current.Type(), true); class != Compatible {
+			events = append(events, c.changedType(old.Name(), "", old, current, class))
 		}
 		return events
 	}
@@ -103,10 +127,10 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 				OldObject: old, NewObject: sealing, New: typeText(sealing, c.new), Reason: "added unexported method"})
 		}
 	default:
-		if c.overlooked(a.Underlying(), b.Underlying()) || (!compared && !c.same(a.Underlying(), b.Underlying())) {
+		if class := c.overlooked(a.Underlying(), b.Underlying(), compared); class != Compatible {
 			before, after := definition(a, c.old), definition(b, c.new)
-			event := Event{RuleID: "type.changed", Compatibility: Breaking, Symbol: old.Name(),
-				OldObject: old, NewObject: current, Old: &before, New: &after, Reason: "changed from " + before + " to " + after}
+			event := Event{RuleID: "type.changed", Compatibility: class, Symbol: old.Name(),
+				OldObject: old, NewObject: current, Old: &before, New: &after, Reason: changedReason(before, after, class)}
 			switch from := underlying.(type) {
 			case *types.Basic:
 				if numericWidening(from.Kind(), b.Underlying().(*types.Basic).Kind()) {
@@ -127,10 +151,18 @@ func (c comparison) declarationChanges(old, current types.Object, compared bool,
 	return append(events, c.memberChanges(old, current, a, b, compared, -1)...)
 }
 
-func (c comparison) changedType(symbol, member string, a, b types.Object) Event {
+func (c comparison) changedType(symbol, member string, a, b types.Object, class Compatibility) Event {
 	before, after := typeText(a, c.old), typeText(b, c.new)
-	return Event{RuleID: "type.changed", Compatibility: Breaking, Symbol: symbol, Member: member,
-		OldObject: a, NewObject: b, Old: before, New: after, Reason: "changed from " + *before + " to " + *after}
+	return Event{RuleID: "type.changed", Compatibility: class, Symbol: symbol, Member: member,
+		OldObject: a, NewObject: b, Old: before, New: after, Reason: changedReason(*before, *after, class)}
+}
+
+func changedReason(before, after string, class Compatibility) string {
+	reason := "changed from " + before + " to " + after
+	if class == Unknown {
+		reason += "; could not determine whether callers can supply the producer's type arguments"
+	}
+	return reason
 }
 
 // For an unnamed struct, attribute only selectors that go through the
@@ -158,8 +190,8 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 			next, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
 			if _, ok := next.(*types.Var); !ok {
 				removed("field.removed", field)
-			} else if c.overlooked(field.Type(), next.Type()) || (!compared && !c.same(field.Type(), next.Type())) {
-				events = append(events, c.changedType(old.Name(), name, field, next))
+			} else if class := c.overlooked(field.Type(), next.Type(), compared); class != Compatible {
+				events = append(events, c.changedType(old.Name(), name, field, next, class))
 			}
 		}
 		if !compared {
@@ -198,8 +230,8 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 				removed(rule, m)
 				continue
 			}
-			if c.overlooked(m.Type(), current.Type()) || (!c.same(m.Type(), current.Type()) && (!compared || !c.changedWhereDeclared(m))) {
-				events = append(events, c.changedType(old.Name(), m.Name(), m, current))
+			if class := c.overlooked(m.Type(), current.Type(), compared && c.changedWhereDeclared(m)); class != Compatible {
+				events = append(events, c.changedType(old.Name(), m.Name(), m, current, class))
 			}
 			parameters, _ := c.parameters(Event{Symbol: old.Name(), Member: m.Name(), OldObject: m, NewObject: current},
 				m.Signature().TypeParams(), current.Signature().TypeParams())

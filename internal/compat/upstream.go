@@ -20,6 +20,9 @@ type comparison struct {
 	selectedOld, selectedNew map[string]Access
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
+	// ignoreInstance allows a private instance to match its basic type
+	// when checking which differences a caller can observe.
+	ignoreInstance func(*types.Named) bool
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.

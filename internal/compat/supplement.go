@@ -1,6 +1,8 @@
 package compat
 
 import (
+	"errors"
+	"go/token"
 	"go/types"
 	"maps"
 	"slices"
@@ -449,14 +451,19 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Named)
 		if !ok {
 			_, basic := b.(*types.Basic)
-			return basic && c.likeApidiff && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
-				(x.Obj().Exported() || c.exposedInstance(x) != nil || c.canProduce(x))
+			return basic && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
+				(c.likeApidiff || c.ignoreInstance != nil && types.Identical(x.Underlying(), b) && c.ignoreInstance(x))
 		}
 		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
 		}
-		if c.likeApidiff && x.Obj().Pkg() != c.old {
-			return true
+		if x.Obj().Pkg() != c.old {
+			if c.likeApidiff {
+				return true
+			}
+			// Imported generic arguments are part of the signature even
+			// when nothing else in this package produces their values.
+			c.ignoreInstance = nil
 		}
 		return c.sameList(x.TypeArgs(), y.TypeArgs())
 	case *types.Pointer:
@@ -535,7 +542,6 @@ func (c comparison) same(a, b types.Type) bool {
 
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
-	c.likeApidiff = false
 	find := func(access Access) *types.Named {
 		for _, named := range access.instances {
 			if c.same(old, named) {
@@ -551,43 +557,122 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 	return find(c.newPublic().exposure[c.new.Path()][name])
 }
 
-// canProduce checks whether a call such as A[int]() can still supply the
-// private instance that another declaration replaced with a basic type. The
-// result can be that instance or lead to it, as in *A[int]() or A[int]()[0].
-func (c comparison) canProduce(old *types.Named) bool {
+// canProduce reports Breaking if a generic result can still supply the
+// private instance, Compatible if no producer matches and Unknown if an
+// explicit instantiation might work but we couldn't verify it.
+func (c comparison) canProduce(old *types.Named) Compatibility {
 	target, ok := c.counterpart(old)
 	if !ok {
-		return false
+		return Compatible
 	}
 	reachable := func(sig *types.Signature) []*types.Named {
 		e := newExposer()
 		e.visit(sig.Results(), true)
 		return e.exposure[c.new.Path()][old.Obj().Name()].instances
 	}
-	for _, sig := range c.newPublic().producers {
+	class := Compatible
+	for _, fn := range c.newPublic().producers {
+		sig := fn.Signature()
 		params := slices.Collect(sig.TypeParams().TypeParams())
+	components:
 		for _, component := range reachable(sig) {
 			inferred := map[*types.TypeParam][]types.Type{}
 			c.bind(component, target, params, inferred)
-			args := make([]types.Type, 0, len(params))
-			for _, p := range params {
-				if len(inferred[p]) != 1 {
-					break
+			args := make([]types.Type, len(params))
+			for i, p := range params {
+				switch len(inferred[p]) {
+				case 0:
+					args[i] = callerParameter()
+				case 1:
+					args[i] = inferred[p][0]
+				default:
+					continue components
 				}
-				args = append(args, inferred[p][0])
 			}
-			if len(args) != len(params) {
+			partial := len(inferred) < len(params)
+			var before *types.Func
+			if partial && sig.Recv() == nil {
+				before, _ = c.old.Scope().Lookup(fn.Name()).(*types.Func)
+				if before == nil {
+					continue // No old call to this function.
+				}
+			}
+			if sig.RecvTypeParams().Len() != 0 {
+				// Instantiate requires an instantiated receiver.
+				class = Unknown
 				continue
 			}
 			instance, err := types.Instantiate(nil, sig, args, true)
-			if err == nil && slices.ContainsFunc(reachable(instance.(*types.Signature)), func(t *types.Named) bool {
-				return types.Identical(t, target)
-			}) {
-				return true
+			if err != nil {
+				if partial && !rejectsFixedArgument(sig, args, err) {
+					class = Unknown
+				}
+				continue
+			}
+			results := instance.(*types.Signature)
+			if !slices.ContainsFunc(reachable(results), func(t *types.Named) bool { return types.Identical(t, target) }) {
+				continue
+			}
+			if !partial {
+				return Breaking
+			}
+			switch c.explicitProducer(before, sig, args, old) {
+			case Breaking:
+				return Breaking
+			case Unknown:
+				class = Unknown
 			}
 		}
 	}
-	return false
+	return class
+}
+
+// Go checks f[U interface{int; string}] even though no concrete type can
+// instantiate f. Its U has an empty type set, a subset of every constraint.
+// Only arguments not fixed by the result can use this choice.
+func callerParameter() *types.TypeParam {
+	empty := types.NewInterfaceType(nil, []types.Type{types.Typ[types.Int], types.Typ[types.String]}).Complete()
+	return types.NewTypeParam(types.NewTypeName(token.NoPos, nil, "U", nil), empty)
+}
+
+// S=[]int in [S ~[]E, E any] needs a specific E. Rejecting one choice
+// doesn't rule out the call when the constraint depends on another argument.
+func rejectsFixedArgument(sig *types.Signature, args []types.Type, err error) bool {
+	invalid, ok := errors.AsType[*types.ArgumentError](err)
+	if !ok {
+		return false
+	}
+	_, chosen := args[invalid.Index].(*types.TypeParam)
+	return !chosen && !mentionsTypeParam(sig.TypeParams().At(invalid.Index).Constraint())
+}
+
+// Confirm the same explicit instantiation in the old API. For an indirect
+// result, a receiver or an argument that may require a private name, leave
+// the question of what an external caller can reach open.
+func (c comparison) explicitProducer(before *types.Func, sig *types.Signature, args []types.Type, old *types.Named) Compatibility {
+	if before == nil || before.Signature().TypeParams().Len() != len(args) || !c.same(before.Type(), sig) {
+		return Unknown
+	}
+	for _, arg := range args {
+		switch arg.(type) {
+		case *types.Basic, *types.TypeParam:
+		default:
+			return Unknown
+		}
+	}
+	previous, err := types.Instantiate(nil, before.Type(), args, true)
+	if err != nil {
+		if rejectsFixedArgument(before.Signature(), args, err) {
+			return Compatible
+		}
+		return Unknown
+	}
+	for result := range previous.(*types.Signature).Results().Variables() {
+		if types.Identical(result.Type(), old) {
+			return Breaking
+		}
+	}
+	return Unknown
 }
 
 // declares reports whether the compared function or method itself, not its

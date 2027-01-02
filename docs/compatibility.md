@@ -128,6 +128,14 @@ These cases share the rule ID `type.parameter.constraint.widened`. An
 Widening an exported constraint interface is breaking. Generic code may
 rely on operations that some of the newly allowed types don't support.
 
+With `func A[T, U any]() id[T]`, a caller can write `F(A[int, string]())`
+even though the result of `A` doesn't mention `U`. Changing `F(id[int])`
+to `F(int)` breaks that call. go-surface checks the explicit arguments
+against both versions of `A`. If `T` cannot be `int`, this call isn't
+evidence of a break. If a constraint ties the arguments together and
+go-surface can't establish whether a valid choice exists, it reports
+`type.changed` as `unknown`.
+
 When declarations alone don't show whether a generic type still implements
 an interface, go-surface tries a limited set of type arguments. If a case
 that used to work now fails, it reports `interface.implementation.lost`.

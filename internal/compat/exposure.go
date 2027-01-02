@@ -51,7 +51,7 @@ func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool
 			object := pkg.Scope().Lookup(name)
 			if (include == nil && object.Exported()) || (include != nil && include(object)) {
 				e.record(object, Access{Held: true})
-				e.visit(object.Type(), true)
+				e.visitObject(object, true)
 			}
 		}
 	}
@@ -71,7 +71,7 @@ type exposer struct {
 	// Unnamed structs and interfaces can supply promoted methods, too.
 	unnamed []types.Type
 	// Generic results can supply private instances not written out in the API.
-	producers []*types.Signature
+	producers []*types.Func
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -102,6 +102,17 @@ func (e Exposure) add(path, name string, access Access) {
 }
 
 func (e *exposer) visit(t types.Type, held bool) { e.visitAs(t, held, held) }
+
+func (e *exposer) visitObject(obj types.Object, members bool) {
+	// Keep the declaration so a newly added function can't stand in for
+	// an explicit call in the old API.
+	if fn, ok := obj.(*types.Func); ok && members && e.visited[fn.Type()] < 2 {
+		if sig := fn.Signature(); sig.TypeParams().Len() != 0 && sig.Results().Len() != 0 {
+			e.producers = append(e.producers, fn)
+		}
+	}
+	e.visit(obj.Type(), members)
+}
 
 func (e *exposer) constraints(parameters *types.TypeParamList) {
 	if parameters != nil {
@@ -157,7 +168,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
 				if method.Obj().Exported() {
-					e.visit(method.Obj().Type(), members)
+					e.visitObject(method.Obj(), members)
 				}
 			}
 		}
@@ -173,9 +184,6 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Chan:
 		e.visit(t.Elem(), members)
 	case *types.Signature:
-		if members && t.TypeParams().Len() != 0 && t.Results().Len() != 0 {
-			e.producers = append(e.producers, t)
-		}
 		e.constraints(t.TypeParams())
 		e.constraints(t.RecvTypeParams())
 		e.visit(t.Params(), members)
@@ -214,7 +222,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		t.Complete()
 		for method := range t.Methods() {
 			// Clients cannot call an unexported method.
-			e.visit(method.Type(), members && method.Exported())
+			e.visitObject(method, members && method.Exported())
 		}
 		for etyp := range t.EmbeddedTypes() {
 			named, ok := etyp.(*types.Named)
