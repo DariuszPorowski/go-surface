@@ -49,8 +49,8 @@ type search struct {
 	roots      [][2]types.Object // Exported declarations that can refer to the compared package.
 	imports    map[*types.Package]bool
 	importable map[*types.Package]bool
-	// Exported aliases let callers write some private types, and define others
-	// from them.
+	// Exported aliases let callers write some private types, such as wrap[int]
+	// with type Public[T any] = wrap[T], and define others from them.
 	written []types.Type
 	defined map[*types.TypeName]bool
 	// The private names that generic code of the API mentions with a type
@@ -58,6 +58,11 @@ type search struct {
 	// interface{get() T}. Callers can use that code to get at the argument of a
 	// wrap[id[int]], or at the result of a method get.
 	opened map[string]bool
+	// The generic structs in generic code of the API or its callers, and their
+	// private fields. Go infers the T of an S[T any] struct{v T} from a
+	// struct{v id[int]} that has no name.
+	structs map[*types.TypeName]bool
+	matched map[string]bool
 	// loose is the same search, but acts as if everything was opened.
 	loose          *search
 	everything     bool
@@ -77,7 +82,7 @@ type answer struct {
 func newSearch(c comparison) *search {
 	c.clientTypes, c.renamed = true, renames(c)
 	s := &search{comparison: c, imports: map[*types.Package]bool{}, importable: map[*types.Package]bool{}, defined: map[*types.TypeName]bool{},
-		opened: map[string]bool{}, privateMethods: map[types.Type][]*types.Func{}, answers: map[string][]answer{}}
+		opened: map[string]bool{}, structs: map[*types.TypeName]bool{}, matched: map[string]bool{}, privateMethods: map[types.Type][]*types.Func{}, answers: map[string][]answer{}}
 	for _, pair := range c.modules.Importable {
 		s.importable[pair[0]], s.importable[pair[1]] = true, true
 	}
@@ -89,7 +94,13 @@ func newSearch(c comparison) *search {
 			}
 			u := use{symbolic(a), symbolic(b)}
 			if alias, ok := a.(*types.TypeName); ok && alias.IsAlias() {
-				if next, ok := s.counterpart(u.old); ok && types.Identical(next, u.new) {
+				params, others := declarationParameters(a.Type()), declarationParameters(b.Type())
+				pattern := s.comparison
+				pattern.arguments = map[*types.TypeParam]types.Type{}
+				for i := range min(len(params), len(others)) {
+					pattern.arguments[params[i]] = others[i]
+				}
+				if next, ok := pattern.counterpart(u.old); ok && len(params) == len(others) && types.Identical(next, u.new) {
 					s.written = append(s.written, u.old, u.new)
 				}
 				for _, t := range []types.Type{u.old, u.new} {
@@ -101,7 +112,11 @@ func newSearch(c comparison) *search {
 			for side, t := range []types.Type{u.old, u.new} {
 				s.open(side, t)
 				if named, ok := t.(*types.Named); ok {
-					s.openMembers(side, named)
+					for m := range named.Methods() {
+						if m.Exported() && m.Signature().TypeParams().Len() > 0 {
+							s.open(side, m.Signature())
+						}
+					}
 				}
 			}
 			if s.refers(1, pair[1]) {
@@ -128,49 +143,53 @@ func (s *search) open(side int, t types.Type) []types.Type {
 		sig, ok := t.(*types.Signature)
 		return !ok || !slices.Contains(slices.Collect(sig.TypeParams().TypeParams()), p) || slices.Contains(parts, types.Type(p))
 	}
-	note := func(name string, t types.Type) {
-		if !token.IsExported(name) && mentionsTypeParam(t) {
-			s.opened[name] = true
+	note := func(member types.Object) {
+		if !member.Exported() && mentions(member.Type(), shown) {
+			s.opened[member.Id()] = true
+		}
+	}
+	var generic func(types.Type)
+	generic = func(t types.Type) {
+		t = types.Unalias(t)
+		if _, ok := t.(*types.TypeParam); ok {
+			return
+		}
+		if named, ok := t.(*types.Named); ok && !s.apart(side, named) && mentions(named, shown) {
+			s.opened[named.Obj().Id()] = true
+		}
+		for _, part := range components(t) {
+			generic(part)
 		}
 	}
 	for _, part := range parts {
-		if named, ok := part.(*types.Named); ok && !s.apart(side, named) && mentions(named, shown) {
-			s.opened[named.Obj().Name()] = true
+		generic(part)
+		if named, ok := part.(*types.Named); ok && !s.structs[named.Obj()] && mentions(named, shown) {
+			s.structs[named.Obj()] = true
+			if x, ok := named.Underlying().(*types.Struct); ok {
+				for f := range x.Fields() {
+					generic(f.Type())
+					s.matched[f.Id()] = s.matched[f.Id()] || (!f.Exported() && mentionsTypeParam(f.Type()))
+				}
+			}
 		}
 		if x, ok := part.(*types.Struct); ok {
 			for f := range x.Fields() {
-				note(f.Name(), f.Type())
+				note(f)
 			}
 		}
 		if x, ok := part.Underlying().(*types.Interface); ok {
 			for m := range x.Methods() {
-				note(m.Name(), m.Type())
+				note(m)
 			}
 		}
 	}
 	return parts
 }
 
-// openMembers does the same for the generic methods of t and for its fields. Go
-// infers the T of an S[T any] struct{v wrap[T]} from a struct{v wrap[id[int]]}
-// that has no name.
-func (s *search) openMembers(side int, t *types.Named) {
-	for m := range t.Methods() {
-		if m.Exported() && m.Signature().TypeParams().Len() > 0 {
-			s.open(side, m.Signature())
-		}
-	}
-	if x, ok := t.Underlying().(*types.Struct); ok {
-		for f := range x.Fields() {
-			s.open(side, f.Type())
-		}
-	}
-}
-
 // apart reports whether callers can get at the type arguments of t. They can't
 // write wrap[T] in generic code of their own.
 func (s *search) apart(side int, t *types.Named) bool {
-	return s.everything || t.Obj().Pkg() != s.pkg(side) || s.opened[t.Obj().Name()] || s.nameable(t)
+	return s.everything || t.Obj().Pkg() != s.pkg(side) || s.opened[t.Obj().Id()] || s.nameable(t)
 }
 
 // renames finds the private types that got another name. apidiff accepts that if
@@ -232,7 +251,7 @@ func privateMember(t types.Type) types.Object {
 			}
 		}
 	case *types.Interface:
-		for m := range t.ExplicitMethods() {
+		for m := range t.Methods() {
 			if !m.Exported() {
 				return m
 			}
@@ -294,46 +313,65 @@ func (s *search) replaced(old *types.Named, by types.Type, declared *types.TypeP
 // page[id[int]] by page[int]. Callers can't write page[T] to get at the argument,
 // so they notice only what the fields, methods and operations of page show.
 func (s *search) noticed(old, by *types.Named, declared *types.TypeParamList) Compatibility {
-	like := s.like()
-	replacements := func(by types.Type) []use {
-		var found []use
+	type replacement struct {
+		use
+		read bool // Only generic code of the API sees it, in a private member.
+	}
+	like, full := s.like(), false
+	replacements := func(by types.Type) []replacement {
+		var found []replacement
+		var private []use
+		read := false
 		w := newWalker(nil)
 		w.visit = func(u use) []use {
 			pairs := s.aligned(u, false)
 			for _, v := range pairs {
+				private = append(private, s.openedMembers(v)...)
 				x, ok := v.old.(*types.Named)
 				if !ok || x.TypeArgs().Len() == 0 || s.same(x, v.new) || !like.same(x, v.new) {
 					continue
 				}
 				// Only a type with the same definition can be x under a new name.
 				if y, ok := v.new.(*types.Named); !ok || x.Obj().Name() == y.Obj().Name() || like.same(x.Underlying(), y.Underlying()) {
-					found = append(found, v)
+					found = append(found, replacement{v, read})
 				}
 			}
 			return pairs
 		}
 		w.walk(use{old, by})
+		for read = true; len(private) > 0; {
+			u := private[0]
+			private = private[1:]
+			w.walk(u)
+		}
+		full = full || w.full
 		return found
 	}
 	// A new definition of page is a change of its own.
-	var other []use
+	var other []replacement
 	if current, ok := s.counterpart(old); ok {
 		other = replacements(current)
 	}
 	found := replacements(by)
 	class := Compatible
-	like.missed = &class
+	result := like
+	result.missed = &class
+	if full {
+		result.miss(Unknown)
+	}
 	for _, v := range found {
-		if slices.ContainsFunc(other, v.is) {
+		if slices.ContainsFunc(other, func(o replacement) bool { return o.is(v.use) }) {
 			continue
 		}
+		change := Compatible
+		like.missed = &change
 		x := v.old.(*types.Named)
 		y, named := v.new.(*types.Named)
 		switch {
 		case x.Obj().Pkg() != s.old:
 			like.sameArguments(x, y)
-		case x.Obj().Exported() && !named:
-			like.miss(Breaking)
+		case !named && (x.Obj().Exported() || len(selectors(x)) > 0):
+			like.miss(Breaking) // A basic type has no methods.
 		case x != old:
 			// Callers write the arguments of a function before they use what its
 			// result shows.
@@ -341,8 +379,39 @@ func (s *search) noticed(old, by *types.Named, declared *types.TypeParamList) Co
 		default:
 			like.miss(s.replaced(x, v.new, declared))
 		}
+		if v.read && change == Breaking {
+			change = Unknown // The generic code may require something else.
+		}
+		result.miss(change)
 	}
 	return class
+}
+
+// openedMembers pairs the private fields and methods of both sides of u that
+// generic code of the API reads.
+func (s *search) openedMembers(u use) []use {
+	members := func(t types.Type) map[string]types.Type {
+		found := map[string]types.Type{}
+		for _, m := range s.openedMethods(t) {
+			found[m.Name()] = methodSignature(m)
+		}
+		if x, ok := t.Underlying().(*types.Struct); ok {
+			for f := range x.Fields() {
+				if s.opened[f.Id()] {
+					found[f.Name()] = f.Type()
+				}
+			}
+		}
+		return found
+	}
+	var pairs []use
+	before, after := members(u.old), members(u.new)
+	for _, name := range slices.Sorted(maps.Keys(before)) {
+		if t, ok := after[name]; ok {
+			pairs = append(pairs, use{before[name], t})
+		}
+	}
+	return pairs
 }
 
 // A walker visits uses, except those that an earlier walker has visited. It
@@ -551,6 +620,18 @@ func components(t types.Type) []types.Type {
 func (s *search) parts(side int, t types.Type) []types.Type {
 	var parts []types.Type
 	var add func(types.Type)
+	field := func(f *types.Var) {
+		if f.Exported() || !f.Embedded() {
+			add(f.Type())
+			return
+		}
+		// Go can't infer an embedded type, just its arguments.
+		if base, ok := target(f.Type()).(*types.Named); ok && s.apart(side, base) {
+			for arg := range base.TypeArgs().Types() {
+				add(arg)
+			}
+		}
+	}
 	add = func(t types.Type) {
 		t = types.Unalias(t)
 		named, ok := t.(*types.Named)
@@ -561,21 +642,33 @@ func (s *search) parts(side int, t types.Type) []types.Type {
 		for _, m := range s.openedMethods(t) {
 			add(methodSignature(m))
 		}
-		inner := components(t)
-		if ok && !s.apart(side, named) {
-			inner = nil
-		}
-		for i, part := range inner {
-			if x, ok := t.(*types.Struct); ok && x.Field(i).Embedded() && !x.Field(i).Exported() {
-				// Go can't infer an embedded type, just its arguments.
-				if base, ok := target(part).(*types.Named); ok && s.apart(side, base) {
-					for arg := range base.TypeArgs().Types() {
-						add(arg)
-					}
+		switch x := t.(type) {
+		case *types.Named:
+			if s.apart(side, x) {
+				for arg := range x.TypeArgs().Types() {
+					add(arg)
 				}
-				continue
 			}
-			add(part)
+		case *types.Struct:
+			for f := range x.Fields() {
+				if f.Exported() || f.Embedded() || s.everything || s.opened[f.Id()] || s.matched[f.Id()] {
+					field(f)
+				}
+			}
+		case *types.Interface:
+			// A promoted method can return the interface itself.
+			for m := range x.ExplicitMethods() {
+				if m.Exported() || s.everything || s.opened[m.Id()] {
+					add(m.Type())
+				}
+			}
+			for elem := range x.EmbeddedTypes() {
+				add(elem)
+			}
+		default:
+			for _, part := range components(t) {
+				add(part)
+			}
 		}
 		if !ok {
 			return
@@ -585,8 +678,10 @@ func (s *search) parts(side int, t types.Type) []types.Type {
 			// Adding a field is compatible by policy, so callers can't rely
 			// on the list of fields that a named type has. Go infers the T of a
 			// struct{x T} from any struct with this field, though.
-			if slices.ContainsFunc(slices.Collect(underlying.Fields()), func(f *types.Var) bool { return !f.Exported() && s.opened[f.Name()] }) {
-				add(underlying)
+			for f := range underlying.Fields() {
+				if s.opened[f.Id()] {
+					field(f)
+				}
 			}
 		case *types.Interface:
 			for elem := range underlying.EmbeddedTypes() {
@@ -617,7 +712,7 @@ func (s *search) openedMethods(t types.Type) []*types.Func {
 		}
 		s.privateMethods[t] = methods
 	}
-	return slices.DeleteFunc(slices.Clone(methods), func(m *types.Func) bool { return !s.opened[m.Name()] })
+	return slices.DeleteFunc(slices.Clone(methods), func(m *types.Func) bool { return !s.opened[m.Id()] })
 }
 
 // fits reports whether type arguments might turn p into t, both types of the
@@ -769,15 +864,39 @@ func (s *search) adapts(part, new, by types.Type, inferred []*types.TypeParam) b
 		return false
 	}
 	for p, args := range before {
-		if len(after[p]) > 0 && types.Identical(args[0], after[p][0]) {
-			continue
+		if len(after[p]) == 0 {
+			return false
 		}
-		private := s.private(args[0])
-		if !slices.Contains(inferred, p) || len(private) == 0 || slices.ContainsFunc(private, s.mentioned) {
+		if a, b := args[0], after[p][0]; !types.Identical(a, b) && (!slices.Contains(inferred, p) || s.tied(a, b)) {
 			return false
 		}
 	}
 	return true
+}
+
+// tied reports whether callers notice a by where Go inferred old. They do if
+// they can write old, or call a method that by doesn't have, or if the new
+// version uses a private type elsewhere that by replaces.
+func (s *search) tied(old, by types.Type) bool {
+	old, by = types.Unalias(old), types.Unalias(by)
+	if types.Identical(old, by) {
+		return false
+	}
+	private := s.private(old)
+	_, basic := by.(*types.Basic)
+	if len(private) == 0 || (basic && len(selectors(old)) > 0) || (types.Identical(private[0], old) && s.mentioned(old)) {
+		return true
+	}
+	if !alike(old, by) {
+		return false
+	}
+	parts, others := components(old), components(by)
+	for i := range min(len(parts), len(others)) {
+		if s.tied(parts[i], others[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // mentioned reports whether the new version uses t, a type that callers can't
@@ -789,7 +908,7 @@ func (s *search) mentioned(t types.Type) bool {
 		loose.collect()
 		s.loose = &loose
 	}
-	return s.loose.available(1, t)
+	return s.loose.full || s.loose.available(1, t)
 }
 
 // another reports whether new, a part of r, might be old under another name.
@@ -856,18 +975,34 @@ func (s *search) private(t types.Type) []types.Type {
 	if _, ok := t.(*types.TypeParam); ok {
 		return nil
 	}
-	writable := privateMember(t) == nil
-	if named, ok := t.(*types.Named); ok {
-		writable = s.nameable(named)
+	writable, inner := privateMember(t) == nil, components(t)
+	switch x := t.(type) {
+	case *types.Named:
+		writable = s.nameable(x)
+	case *types.Interface:
+		if x.IsMethodSet() {
+			// An interface{hidden} is the same type as one that lists the methods
+			// of hidden.
+			inner = nil
+			for m := range x.Methods() {
+				inner = append(inner, m.Type())
+			}
+		}
 	}
 	found := []types.Type{t}
 	if writable {
 		found = nil
-		for _, part := range components(t) {
+		for _, part := range inner {
 			found = append(found, s.private(part)...)
 		}
 	}
-	if len(found) > 0 && slices.ContainsFunc(s.written, func(alias types.Type) bool { return types.Identical(alias, t) }) {
+	if len(found) > 0 && slices.ContainsFunc(s.written, func(alias types.Type) bool {
+		bound, ok := s.fits(0, alias, t)
+		for _, args := range bound {
+			ok = ok && len(s.private(args[0])) == 0
+		}
+		return ok
+	}) {
 		return nil
 	}
 	return found
@@ -1116,7 +1251,7 @@ func (s *search) choose(params, others []*types.TypeParam, hints map[token.Pos][
 	for i, p := range params {
 		add := func(t types.Type) {
 			next, ok := s.counterpart(t)
-			if ok && len(choices[i]) < maxArgumentCandidates && len(s.private(t)) == 0 && s.accepts(p, t) && s.accepts(others[i], next) &&
+			if ok && len(choices[i]) < maxArgumentCandidates && len(s.private(t))+len(s.private(next)) == 0 && s.accepts(p, t) && s.accepts(others[i], next) &&
 				!slices.ContainsFunc(choices[i], func(have use) bool { return types.Identical(have.old, t) }) {
 				choices[i] = append(choices[i], use{t, next})
 			}
@@ -1139,6 +1274,9 @@ func (s *search) choose(params, others []*types.TypeParam, hints map[token.Pos][
 				add(types.Unalias(root[0].Type()))
 			}
 		}
+	}
+	if slices.ContainsFunc(choices, func(c []use) bool { return len(c) == 0 }) {
+		return // Without this, pick would go through all the other arguments in vain.
 	}
 	tries := maxWitnessCombinations
 	args, next := make([]types.Type, len(params)), make([]types.Type, len(params))

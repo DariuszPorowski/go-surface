@@ -60,6 +60,12 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 			t.Errorf("A returns %s: want %s, got %+v", result, want, events)
 		}
 	}
+	// F isn't selected here. apidiff blames G for the change to F.
+	old = checkAPI(t, "type id[T any] int;func F(id[int]){};func G()id[int]{return 0}")
+	current := checkAPI(t, "type id[T any] int;func F(int){};func G()id[int]{return 0}")
+	if events := ChangesSelected(old, current, only(old, "G"), only(current, "G"), Modules{}); len(events) != 0 {
+		t.Errorf("G didn't change: %+v", events)
+	}
 }
 
 func TestMethodMemberIdentity(t *testing.T) {
@@ -386,6 +392,8 @@ func TestReplacedTypeInForeignStruct(t *testing.T) {
 			"func f(){api.F(api.A[int]().V)}", "breaking"},
 		{"function for a private field", "type open[T any]=struct{x T};type Closed[T any] open[T];func Unwrap[T any](open[T])T{panic(0)}", "type S dep.Closed[id[int]];var V S;",
 			`import "example.com/api/dep";func f(){api.F(dep.Unwrap(api.V))}`, "unknown"},
+		{"function for another package's private field", "func Unwrap[T any](struct{v T})T{panic(0)}", "type box[T any] struct{v T};func A()box[id[int]]{panic(0)};var V=dep.Unwrap[int];",
+			"func f(){api.F(1)}", "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check := func(declaration string) *types.Package {
@@ -395,8 +403,8 @@ func TestReplacedTypeInForeignStruct(t *testing.T) {
 			if err := checkConsumer(old, tc.client); err != nil {
 				t.Fatal(err)
 			}
-			if checkConsumer(current, tc.client) == nil {
-				t.Fatal("the client still compiles")
+			if err := checkConsumer(current, tc.client); (err != nil) != (tc.want != "none") {
+				t.Fatalf("client after change: %v", err)
 			}
 			modules := Modules{Importable: [][2]*types.Package{{old, current}, {old.Imports()[0], current.Imports()[0]}}}
 			if events := Changes(old, current, modules); classification(events) != tc.want {

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // supplement adds classifications that golang.org/x/exp/apidiff does not
@@ -123,6 +124,23 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 	implementers := slices.DeleteFunc(names, func(name string) bool { return !access[name].Held })
 	added = append(added, c.implementations(implementers)...)
 	added = append(added, c.genericImplementations(implementers, reported)...)
+	// apidiff compares the whole package, so declarations outside the selection
+	// can be to blame, too.
+	classifyRest := sync.OnceFunc(func() {
+		for name, access := range c.public().exposure[c.old.Path()] {
+			before, after := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
+			if !selected[name] && before != nil && after != nil {
+				c.missedChanges(before, after, reached[name], access)
+			}
+		}
+	})
+	blamed := func(object types.Object) bool {
+		if c.blamed(object) {
+			return true
+		}
+		classifyRest()
+		return c.blamed(object)
+	}
 	superseded := func(event Event) bool {
 		if access[event.Symbol].embeddingOnly() {
 			if c.selectedNew[event.Symbol].replacesHeld && (event.RuleID == "interface.method.added" || event.RuleID == "interface.sealed") {
@@ -136,8 +154,8 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 		case "type.comparability.lost":
 			return !access[event.Symbol].Held
 		case "type.changed":
-			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] || c.blamed(event.OldObject) ||
-				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) })))
+			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] ||
+				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) }) || blamed(event.OldObject)))
 		case "method.value.removed", "method.pointer.removed":
 			if removed[[2]string{event.Symbol, event.Member}] {
 				return true
@@ -488,8 +506,9 @@ func (c comparison) same(a, b types.Type) bool {
 				return types.Identical(x.Underlying(), b) // noticed classifies it.
 			}
 			class := Breaking
-			// apidiff reports a different definition itself, if it compared them.
-			if !x.Obj().Exported() && (c.compared || types.Identical(x.Underlying(), b)) {
+			// If apidiff compared them, it reports a different definition or lost
+			// methods itself.
+			if !x.Obj().Exported() && (c.compared || (types.Identical(x.Underlying(), b) && len(selectors(x)) == 0)) {
 				class = c.search().replaced(x, b, c.declared[0])
 				*c.classified = append(*c.classified, x)
 			}
