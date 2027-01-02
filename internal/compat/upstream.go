@@ -16,10 +16,20 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
+	// Whether callers can still obtain a private instance that was replaced.
+	search func() *search
+	// clientTypes permits client imports that the API no longer needs.
+	clientTypes bool
+	// What counterpart maps type parameters and renamed private types to.
+	arguments map[*types.TypeParam]types.Type
+	renamed   map[*types.TypeName]*types.TypeName
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
-	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
-	likeApidiff bool
+	notes                    *notes
+	// While matching like apidiff, collect the strongest overlooked change.
+	missed *Compatibility
+	// Whether apidiff compared the types that missed is about.
+	compared bool
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.
@@ -27,6 +37,14 @@ type comparison struct {
 	// comparing lists the unfinished interface comparisons of same. A method
 	// can mention an unnamed interface that embeds the method's own one.
 	comparing *interfacePair
+}
+
+// notes is what comparing the declarations reveals about private types.
+type notes struct {
+	classified []types.Type // The instances that search classified.
+	// The types that a declaration replaced by another private type. apidiff
+	// accepts that, unless another declaration keeps the old one.
+	swapped map[*types.TypeName]bool
 }
 
 type interfacePair struct {

@@ -70,8 +70,6 @@ type exposer struct {
 	exposure Exposure
 	// Unnamed structs and interfaces can supply promoted methods, too.
 	unnamed []types.Type
-	// Generic results can supply private instances not written out in the API.
-	producers []*types.Signature
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -157,7 +155,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
 				if method.Obj().Exported() {
-					e.visit(method.Obj().Type(), members)
+					e.visit(methodSignature(method.Obj().(*types.Func)), members)
 				}
 			}
 		}
@@ -173,9 +171,6 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 	case *types.Chan:
 		e.visit(t.Elem(), members)
 	case *types.Signature:
-		if members && t.TypeParams().Len() != 0 && t.Results().Len() != 0 {
-			e.producers = append(e.producers, t)
-		}
 		e.constraints(t.TypeParams())
 		e.constraints(t.RecvTypeParams())
 		e.visit(t.Params(), members)
@@ -227,6 +222,20 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 			e.visit(term.Type(), members)
 		}
 	}
+}
+
+// Walking R[A].Next[T]() R[T] produces a fresh T on each visit, defeating
+// pointer-based cycle detection. For open receivers look up the method
+// on the declaration's R[A]. Unlike the origin signature, this one has
+// the receiver parameters substituted, as types.Instantiate requires.
+func methodSignature(method *types.Func) *types.Signature {
+	sig := method.Signature()
+	if sig.TypeParams().Len() > 0 && sig.Recv() != nil && mentionsTypeParam(sig.Recv().Type()) {
+		recv := method.Origin().Signature().Recv().Type()
+		fn, _, _ := types.LookupFieldOrMethod(recv, true, method.Pkg(), method.Name())
+		return fn.(*types.Func).Signature()
+	}
+	return sig
 }
 
 // Names returns the names exposed in pkg; a nil pkg exposes nothing.

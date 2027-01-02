@@ -128,6 +128,29 @@ These cases share the rule ID `type.parameter.constraint.widened`. An
 Widening an exported constraint interface is breaking. Generic code may
 rely on operations that some of the newly allowed types don't support.
 
+Callers can use a private generic type without naming it. For example, if
+`Box[T]` has a field `V id[T]`, changing `F(id[int])` to `F(int)` breaks
+`F(Box[int]{}.V)`. If nothing gives callers an `id[int]`, the same change
+breaks nobody, and go-surface doesn't report it.
+
+To tell the two apart, go-surface looks for an expression such as
+`Box[int]{}.V` that still gives callers the private type after the change. It
+searches the packages you select and the public packages they import. The
+change is breaking if callers can write all the type arguments that the
+expression needs, or if Go infers them from the old type.
+
+A private type can contain the one that changed. If `List() page[id[int]]` now
+returns `page[int]`, callers notice only if the fields or methods of `page`
+show them the difference, or if another declaration still uses
+`page[id[int]]`.
+
+Callers can also get the type in ways that go-surface can't confirm. Go may
+infer a type argument from another value that callers pass. A generic function
+in your API, such as `func Unwrap[T any](box[T]) T`, may take another private
+type apart. The declaration that returns the type may have changed in some
+other way. If callers might still get it like this, the `type.changed` finding
+is `unknown` and the check exits with code 2.
+
 When declarations alone don't show whether a generic type still implements
 an interface, go-surface tries a limited set of type arguments. If a case
 that used to work now fails, it reports `interface.implementation.lost`.
@@ -156,6 +179,9 @@ unusual client code:
 - Changes to size, alignment, or field offsets that code using `unsafe`
   depends on.
 - Merging two types into one, which can break a type switch that lists both.
+- Replacing a private generic type wherever callers could get it. If
+  `func F[T any](id[T])` now takes an `int`, callers can no longer pass both
+  `F` and `F[int]` to a helper such as `func same[R any](a, b func(R))`.
 
 ## What is not checked
 

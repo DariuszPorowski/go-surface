@@ -534,6 +534,9 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 	switch t := t.(type) {
 	case *types.Basic:
 		return t, true
+	case *types.TypeParam:
+		arg, ok := c.arguments[t]
+		return arg, ok
 	case *types.Alias:
 		return c.counterpart(types.Unalias(t))
 	case *types.Named:
@@ -541,13 +544,20 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		if object.Pkg() == nil {
 			return t, true
 		}
-		pkg := c.newPackage(object.Pkg())
-		if pkg == nil {
-			return nil, false
-		}
-		mapped, ok := pkg.Scope().Lookup(object.Name()).(*types.TypeName)
-		if !ok {
-			return nil, false
+		mapped := object
+		if c.old != c.new {
+			pkg := c.newPackage(object.Pkg())
+			if pkg == nil {
+				return nil, false
+			}
+			var ok bool
+			mapped, ok = pkg.Scope().Lookup(object.Name()).(*types.TypeName)
+			if !ok {
+				mapped = c.renamed[object]
+			}
+			if mapped == nil {
+				return nil, false
+			}
 		}
 		if t.TypeArgs().Len() == 0 {
 			if named, ok := mapped.Type().(*types.Named); ok && named.TypeParams().Len() == 0 {
@@ -685,5 +695,16 @@ func (c comparison) newPackage(old *types.Package) *types.Package {
 		}
 		return nil
 	}
-	return find(c.new)
+	pkg := find(c.new)
+	if pkg != nil || !c.clientTypes {
+		return pkg
+	}
+	// Callers import other packages, too. They still import the package of a
+	// type argument if the API no longer does.
+	for _, pair := range c.modules.Importable {
+		if pkg := find(pair[1]); pkg != nil {
+			return pkg
+		}
+	}
+	return old
 }

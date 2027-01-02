@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // supplement adds classifications that golang.org/x/exp/apidiff does not
@@ -123,6 +124,20 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 	implementers := slices.DeleteFunc(names, func(name string) bool { return !access[name].Held })
 	added = append(added, c.implementations(implementers)...)
 	added = append(added, c.genericImplementations(implementers, reported)...)
+	// apidiff compares the whole package, so declarations outside the selection
+	// can be to blame, too.
+	classifyRest := sync.OnceFunc(func() {
+		for name, access := range c.public().exposure[c.old.Path()] {
+			before, after := c.old.Scope().Lookup(name), c.new.Scope().Lookup(name)
+			if !selected[name] && before != nil && after != nil {
+				c.missedChanges(before, after, reached[name], access)
+			}
+		}
+	})
+	blamed := func(object types.Object) bool {
+		classifyRest()
+		return c.blamed(object)
+	}
 	superseded := func(event Event) bool {
 		if access[event.Symbol].embeddingOnly() {
 			if c.selectedNew[event.Symbol].replacesHeld && (event.RuleID == "interface.method.added" || event.RuleID == "interface.sealed") {
@@ -137,7 +152,7 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 			return !access[event.Symbol].Held
 		case "type.changed":
 			return replaced[[2]string{event.Symbol, event.Member}] || (c.unchanged(event) && (promoted[event.OldObject] ||
-				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) })))
+				slices.ContainsFunc(repeated, func(name string) bool { return strings.Contains(event.Reason, name) }) || blamed(event.OldObject)))
 		case "method.value.removed", "method.pointer.removed":
 			if removed[[2]string{event.Symbol, event.Member}] {
 				return true
@@ -169,6 +184,35 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 		events = append(events, event)
 	}
 	return append(events, added...)
+}
+
+// blamed reports whether apidiff complains about an unchanged object only
+// because another declaration replaced a private instance. It expects each type
+// to have one counterpart: if F(id[int]) becomes F(int), it also complains about
+// G() id[int]. search has classified the change to F. If another declaration
+// swapped one of its types for another private type, only the complaint shows it.
+func (c comparison) blamed(object types.Object) bool {
+	t := object.Type()
+	if name, ok := object.(*types.TypeName); ok && !name.IsAlias() {
+		t = t.Underlying()
+	}
+	classified, swapped := false, false
+	var visit func(types.Type)
+	visit = func(t types.Type) {
+		t = types.Unalias(t)
+		if _, ok := t.(*types.TypeParam); ok {
+			return
+		}
+		if named, ok := t.(*types.Named); ok {
+			swapped = swapped || c.notes.swapped[named.Obj()]
+		}
+		classified = classified || slices.ContainsFunc(c.notes.classified, func(x types.Type) bool { return types.Identical(x, t) })
+		for _, part := range components(t) {
+			visit(part)
+		}
+	}
+	visit(t)
+	return classified && !swapped
 }
 
 // unchanged reports whether the objects of event have the same type, or the
@@ -449,16 +493,33 @@ func (c comparison) same(a, b types.Type) bool {
 		y, ok := b.(*types.Named)
 		if !ok {
 			_, basic := b.(*types.Basic)
-			return basic && c.likeApidiff && x.TypeArgs().Len() > 0 && x.Obj().Pkg() == c.old &&
-				(x.Obj().Exported() || c.exposedInstance(x) != nil || c.canProduce(x))
-		}
-		if x.Obj().Name() != y.Obj().Name() || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
-			return false
-		}
-		if c.likeApidiff && x.Obj().Pkg() != c.old {
+			if !basic || c.missed == nil || x.TypeArgs().Len() == 0 || x.Obj().Pkg() != c.old {
+				return false
+			}
+			if c.search == nil {
+				return types.Identical(x.Underlying(), b) // noticed classifies it.
+			}
+			class := Breaking
+			// If apidiff compared them, it reports a different definition or lost
+			// methods itself.
+			if !x.Obj().Exported() && (c.compared || (types.Identical(x.Underlying(), b) && len(selectors(x)) == 0)) {
+				class = c.search().replaced(x, b, c.declared[0])
+				c.notes.classified = append(c.notes.classified, x)
+			}
+			c.miss(class)
 			return true
 		}
-		return c.sameList(x.TypeArgs(), y.TypeArgs())
+		renamed := c.missed != nil && c.compared && !x.Obj().Exported() && x.Obj().Pkg() == c.old
+		if (x.Obj().Name() != y.Obj().Name() && !renamed) || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
+			return false
+		}
+		if c.search != nil && x.Obj().Name() != y.Obj().Name() {
+			c.notes.swapped[x.Obj()] = true
+		}
+		if c.missed == nil {
+			return c.sameList(x.TypeArgs(), y.TypeArgs())
+		}
+		return c.sameArguments(x, y)
 	case *types.Pointer:
 		y, ok := b.(*types.Pointer)
 		return ok && c.same(x.Elem(), y.Elem())
@@ -533,9 +594,52 @@ func (c comparison) same(a, b types.Type) bool {
 	}
 }
 
+// sameArguments compares two instances while collecting what apidiff overlooks.
+func (c comparison) sameArguments(x, y *types.Named) bool {
+	own := x.Obj().Pkg() == c.old
+	if x.TypeArgs().Len() != y.TypeArgs().Len() {
+		if !own {
+			c.miss(Breaking) // apidiff ignores the arguments of imported types.
+		}
+		return !own
+	}
+	class := Compatible
+	for i := range x.TypeArgs().Len() {
+		argument := c
+		argument.missed, argument.compared = &class, c.compared && own
+		if !argument.same(x.TypeArgs().At(i), y.TypeArgs().At(i)) {
+			if own {
+				return false
+			}
+			class = Breaking
+		}
+	}
+	exact := c
+	exact.missed = nil
+	if own && !exact.sameList(x.TypeArgs(), y.TypeArgs()) {
+		// Callers can't take a page[id[int]] apart if they can't write page[T].
+		switch {
+		case c.search == nil && !x.Obj().Exported():
+			class = Compatible // noticed classifies it.
+		case c.search != nil && !c.search().nameable(x):
+			class = c.search().noticed(x, y, c.declared[0])
+			c.notes.classified = append(c.notes.classified, x)
+		}
+	}
+	c.miss(class)
+	return true
+}
+
+// miss records a change that apidiff overlooks, unless it knows a worse one.
+func (c comparison) miss(class Compatibility) {
+	if class == Breaking || (class == Unknown && *c.missed == Compatible) {
+		*c.missed = class
+	}
+}
+
 // exposedInstance finds the same private instance in the new API, if any.
 func (c comparison) exposedInstance(old *types.Named) *types.Named {
-	c.likeApidiff = false
+	c.missed = nil
 	find := func(access Access) *types.Named {
 		for _, named := range access.instances {
 			if c.same(old, named) {
@@ -549,45 +653,6 @@ func (c comparison) exposedInstance(old *types.Named) *types.Named {
 		return named
 	}
 	return find(c.newPublic().exposure[c.new.Path()][name])
-}
-
-// canProduce checks whether a call such as A[int]() can still supply the
-// private instance that another declaration replaced with a basic type. The
-// result can be that instance or lead to it, as in *A[int]() or A[int]()[0].
-func (c comparison) canProduce(old *types.Named) bool {
-	target, ok := c.counterpart(old)
-	if !ok {
-		return false
-	}
-	reachable := func(sig *types.Signature) []*types.Named {
-		e := newExposer()
-		e.visit(sig.Results(), true)
-		return e.exposure[c.new.Path()][old.Obj().Name()].instances
-	}
-	for _, sig := range c.newPublic().producers {
-		params := slices.Collect(sig.TypeParams().TypeParams())
-		for _, component := range reachable(sig) {
-			inferred := map[*types.TypeParam][]types.Type{}
-			c.bind(component, target, params, inferred)
-			args := make([]types.Type, 0, len(params))
-			for _, p := range params {
-				if len(inferred[p]) != 1 {
-					break
-				}
-				args = append(args, inferred[p][0])
-			}
-			if len(args) != len(params) {
-				continue
-			}
-			instance, err := types.Instantiate(nil, sig, args, true)
-			if err == nil && slices.ContainsFunc(reachable(instance.(*types.Signature)), func(t *types.Named) bool {
-				return types.Identical(t, target)
-			}) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // declares reports whether the compared function or method itself, not its
