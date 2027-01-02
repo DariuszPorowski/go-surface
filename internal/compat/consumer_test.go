@@ -375,6 +375,8 @@ func TestReplacedTypeInPrivateType(t *testing.T) {
 		{"field hides an exported argument", page, "box[ID[int]]", "box[int]", "func f(){_=api.F().Next}", "none"},
 		{"field shows an exported argument", show, "box[ID[int]]", "box[int]", "func f(){var _ api.ID[int]=api.F().V}", "breaking"},
 		{"field shows another imported type", show, "box[iter.Seq[string]]", "box[iter.Seq[int]]", `func f(){for s:=range api.F().V{_=s+""}}`, "breaking"},
+		{"unwrapped type shows the argument", box + "type rec[T any] struct{V T};func Unwrap[T any](box[T])T{panic(0)};" + use, "box[rec[id[int]]]", "box[rec[int]]",
+			"func f(){api.Use(api.Unwrap(api.F()).V)}", "unknown"},
 		{"function reads a private field", box + "func Read[T any](struct{v T})T{panic(0)};" + use, "box[id[int]]", "box[int]", "func f(){api.Use(api.Read(api.F()))}", "unknown"},
 		{"function reads a private method", "type box[T any] struct{};func(box[T])next()T{panic(0)};func Read[T any](interface{next()T})T{panic(0)};" + use, "box[id[int]]", "box[int]",
 			"func f(){api.Use(api.Read(api.F()))}", "unknown"},
