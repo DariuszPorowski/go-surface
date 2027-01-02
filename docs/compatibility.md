@@ -128,37 +128,13 @@ These cases share the rule ID `type.parameter.constraint.widened`. An
 Widening an exported constraint interface is breaking. Generic code may
 rely on operations that some of the newly allowed types don't support.
 
-Suppose `F` takes a private `id[int]` and now takes `int`. With
-`func A[T, U any]() id[T]`, the call `F(A[int, string]())` stops compiling
-and go-surface reports `type.changed`. If `A` returns a struct instead,
-go-surface follows the same selectors in both versions. If the parameter
-of `F` and the field `A[int, string]().V` both change to `int`, adding a
-field `W` of the old type doesn't break the call through `V`.
-
-The producer must accept the same type arguments on both sides. For a
-partially explicit call, Go must also infer the arguments after the last
-one the caller can write. Inference can break even without a separate
-producer: changing `func F[P any](id[P])` to `func F[P any](int)` leaves
-Go no way to infer `P` from the argument. A result can help Go infer a
-function value's type, but not the type arguments of a direct call.
-
-Go checks generic callers even when nobody can instantiate them. For example,
-`func f[U interface{int; string}]() { F(A[int, U]()) }` can compile even
-though no concrete type satisfies `U`'s constraint. In contrast, if the
-result fixes `T` to `int`, then `int` itself has to satisfy `T`'s constraint.
-An exported alias can name a private type, but callers must be able to
-write every argument of the alias. If go-surface can't establish whether
-callers can still obtain the old instance, it reports `type.changed` as
-`unknown`.
-
-Callers can also pass a result to a parameter whose interface they can't
-name. When a private generic instance changes, go-surface checks whether
-it still implements that interface, including its unexported methods.
-Even an unexported field can affect comparability. A method can also
-stop accepting a type argument if its constraint depends on the receiver.
-
-For a file selection, go-surface checks uses elsewhere in the package
-for context but reports changes only in the selection.
+With `func A[T, U any]() id[T]`, a caller can write `F(A[int, string]())`
+even though the result of `A` doesn't mention `U`. Changing `F(id[int])`
+to `F(int)` breaks that call. go-surface checks the explicit arguments
+against both versions of `A`. If `T` cannot be `int`, this call isn't
+evidence of a break. If a constraint ties the arguments together and
+go-surface can't establish whether a valid choice exists, it reports
+`type.changed` as `unknown`.
 
 When declarations alone don't show whether a generic type still implements
 an interface, go-surface tries a limited set of type arguments. If a case

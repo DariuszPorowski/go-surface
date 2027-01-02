@@ -1,9 +1,6 @@
 package compat
 
-import (
-	"go/types"
-	"strconv"
-)
+import "go/types"
 
 // Exposure records how clients reach each package-level object, by package
 // path and name.
@@ -54,8 +51,7 @@ func (e *exposer) expose(roots []*types.Package, include func(types.Object) bool
 			object := pkg.Scope().Lookup(name)
 			if (include == nil && object.Exported()) || (include != nil && include(object)) {
 				e.record(object, Access{Held: true})
-				e.produce(object)
-				e.visit(object.Type(), true)
+				e.visitObject(object, true)
 			}
 		}
 	}
@@ -74,13 +70,8 @@ type exposer struct {
 	exposure Exposure
 	// Unnamed structs and interfaces can supply promoted methods, too.
 	unnamed []types.Type
-	// Generic declarations can supply private instances not written out in the
-	// API.
-	producers []*producer
-	produced  map[types.Object]bool
-	// What canProduce has worked out about this version of the package.
-	clients clientFacts
-	expansion
+	// Generic results can supply private instances not written out in the API.
+	producers []*types.Func
 	// A type is visited again only when clients can do more with it: hold its
 	// values (2) rather than only use its members (1) or neither (0).
 	visited map[types.Type]int
@@ -89,68 +80,7 @@ type exposer struct {
 }
 
 func newExposer() *exposer {
-	return &exposer{exposure: Exposure{}, visited: map[types.Type]int{}, produced: map[types.Object]bool{}}
-}
-
-func (e *exposer) produce(object types.Object) {
-	if p := newProducer(object); p != nil && !e.produced[object] {
-		e.produced[object] = true
-		e.producers = append(e.producers, p)
-	}
-}
-
-// maxExpansions limits the instances of one declaration.
-const maxExpansions = 200
-
-// expansion stops at types that generic methods lead to over and over again.
-// The List[U] that func (List[T]) Map[U any](func(T) U) List[U] returns has a
-// Map method with a type parameter of its own, and so on.
-type expansion struct {
-	params map[*types.TypeParam]string
-	seen   map[string]bool
-	count  map[string]int
-}
-
-func (e *expansion) enter(method *types.Func) {
-	for p := range method.Signature().TypeParams().TypeParams() {
-		if e.params == nil {
-			e.params, e.seen, e.count = map[*types.TypeParam]string{}, map[string]bool{}, map[string]int{}
-		}
-		e.params[p] = method.FullName() + ":" + strconv.Itoa(p.Index())
-	}
-}
-
-// repeats reports whether another call had the same kind and instances that look
-// like these. Methods that each replace one of many type parameters lead to
-// every combination, so there is a limit for each declaration.
-func (e *expansion) repeats(kind string, instances ...*types.Named) bool {
-	if e.params == nil {
-		return false
-	}
-	declaration, key := kind, kind
-	// A[T ~string] and B[T any] both return box[T], but only the latter
-	// can provide box[int]. The spelling of the result isn't a cycle key.
-	for _, t := range instances {
-		mentions(t, func(t types.Type) bool {
-			if p, ok := t.(*types.TypeParam); ok && e.params[p] != "" {
-				key += " " + e.params[p]
-			}
-			return false
-		})
-	}
-	if key == kind {
-		return false
-	}
-	for _, t := range instances {
-		declaration += " " + types.TypeString(t.Origin(), nil)
-		key += " " + types.TypeString(t, nil)
-	}
-	if e.seen[key] || e.count[declaration] >= maxExpansions {
-		return true
-	}
-	e.seen[key] = true
-	e.count[declaration]++
-	return false
+	return &exposer{exposure: Exposure{}, visited: map[types.Type]int{}}
 }
 
 func (e *exposer) record(object types.Object, access Access) {
@@ -172,6 +102,17 @@ func (e Exposure) add(path, name string, access Access) {
 }
 
 func (e *exposer) visit(t types.Type, held bool) { e.visitAs(t, held, held) }
+
+func (e *exposer) visitObject(obj types.Object, members bool) {
+	// Keep the declaration so a newly added function can't stand in for
+	// an explicit call in the old API.
+	if fn, ok := obj.(*types.Func); ok && members && e.visited[fn.Type()] < 2 {
+		if sig := fn.Signature(); sig.TypeParams().Len() != 0 && sig.Results().Len() != 0 {
+			e.producers = append(e.producers, fn)
+		}
+	}
+	e.visit(obj.Type(), members)
+}
 
 func (e *exposer) constraints(parameters *types.TypeParamList) {
 	if parameters != nil {
@@ -224,20 +165,11 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		default:
 			e.visit(underlying, members)
 		}
-		// Only a generic method introduces fresh type parameters. Even a
-		// repeated instance can have an argument we haven't visited yet.
-		repeated := e.repeats(strconv.Itoa(level), t)
 		for _, receiver := range []types.Type{t, types.NewPointer(t)} {
 			for method := range types.NewMethodSet(receiver).Methods() {
-				fn := method.Obj().(*types.Func)
-				if !fn.Exported() || repeated && fn.Signature().TypeParams().Len() > 0 {
-					continue
+				if method.Obj().Exported() {
+					e.visitObject(method.Obj(), members)
 				}
-				if members {
-					e.produce(fn)
-				}
-				e.enter(fn)
-				e.visit(fn.Type(), members)
 			}
 		}
 	case *types.Pointer:
@@ -290,7 +222,7 @@ func (e *exposer) visitAs(t types.Type, self, members bool) {
 		t.Complete()
 		for method := range t.Methods() {
 			// Clients cannot call an unexported method.
-			e.visit(method.Type(), members && method.Exported())
+			e.visitObject(method, members && method.Exported())
 		}
 		for etyp := range t.EmbeddedTypes() {
 			named, ok := etyp.(*types.Named)

@@ -16,36 +16,17 @@ type comparison struct {
 	modules  Modules
 	// Whole-package exposure, including types outside a file selection.
 	public, newPublic func() *exposer
-	// Uses that survive at the same place in the whole API, even when
-	// only one of the declarations involved is selected.
-	uses func() *pairedUses
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
-	// unimportable is set for an internal package that only a dependency uses.
-	// Clients reach just what the selected API exposes of it.
-	unimportable bool
-	// roots lists the paths of the selected packages.
-	roots []string
 	// likeApidiff makes same ignore what apidiff overlooks (see overlooked).
 	likeApidiff bool
-	// ignored makes same ignore replaced instances of private generic types if
-	// replacedInstance returns one of these classes (see ignoresInstance).
-	ignored []Compatibility
-	// spelling lists the alias lookups in progress.
-	spelling *aliasLookup
-	// alone makes usable ignore that Go can infer a type argument from another
-	// function.
-	alone bool
-	// arguments replaces type parameters in counterpart, and abstract any type
-	// for which it returns another one.
-	arguments map[*types.TypeParam]types.Type
-	abstract  func(types.Type) types.Type
+	// ignoreInstance allows a private instance to match its basic type
+	// when checking which differences a caller can observe.
+	ignoreInstance func(*types.Named) bool
 	// declared holds the type parameters of the functions or methods whose
 	// types same compares. A receiver has separate ones, which also start at
 	// index 0.
 	declared [2]*types.TypeParamList
-	// The enclosing generic function when checking a replaced instance.
-	consumer *types.Signature
 	// comparing lists the unfinished interface comparisons of same. A method
 	// can mention an unnamed interface that embeds the method's own one.
 	comparing *interfacePair

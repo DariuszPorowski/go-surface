@@ -32,10 +32,6 @@ func (r relationSide) symbolic() types.Type {
 	return r.instantiate(args, false)
 }
 
-func symbolicType(t types.Type) types.Type {
-	return (relationSide{origin: t, params: declarationParameters(t)}).symbolic()
-}
-
 func (r relationSide) instantiate(args []types.Type, validate bool) types.Type {
 	if len(r.params) == 0 {
 		return r.origin
@@ -257,173 +253,6 @@ func methodSetOf(base types.Type) *types.MethodSet {
 	return types.NewMethodSet(types.NewPointer(base))
 }
 
-// instanceLoss checks the operations clients can use even when they can't
-// name the instance. A parameter or constraint can expose a sealed interface
-// without giving clients a name for that interface either.
-func (c comparison) instanceLoss(old *types.Named, replacement types.Type) Compatibility {
-	ptr, nextPtr := types.NewPointer(old), types.NewPointer(replacement)
-	class := Compatible
-	for m := range types.NewMethodSet(ptr).Methods() {
-		fn := m.Obj().(*types.Func)
-		if !fn.Exported() {
-			continue
-		}
-		if _, basic := replacement.(*types.Basic); basic {
-			return Breaking
-		}
-		// Even when neither the parameters nor the results mention T, a
-		// caller can supply []T to a method with a constraint like U ~[]T.
-		if fn.Signature().TypeParams().Len() == 0 {
-			continue
-		}
-		member, _, _ := types.LookupFieldOrMethod(replacement, true, nil, fn.Name())
-		current, ok := member.(*types.Func)
-		if !ok {
-			return Breaking
-		}
-		changes, _ := c.parameters(Event{OldObject: fn, NewObject: current}, fn.Signature().TypeParams(), current.Signature().TypeParams())
-		for _, change := range changes {
-			if change.Compatibility == Breaking {
-				return Breaking
-			}
-			if change.Compatibility == Unknown {
-				class = Unknown
-			}
-		}
-	}
-	for _, pair := range c.uses().interfaces {
-		for _, form := range [][2]types.Type{{old, replacement}, {ptr, nextPtr}} {
-			switch c.implementationChange(form[0], form[1], pair) {
-			case Breaking:
-				return Breaking
-			case Unknown:
-				class = Unknown
-			}
-		}
-	}
-	return class
-}
-
-// Check the same interface use and type arguments on both sides. In
-// particular, implementing Sealed[string] doesn't preserve Sealed[int].
-func (c comparison) implementationChange(old, replacement types.Type, use interfaceUse) Compatibility {
-	before, after := use.before, use.after
-	var args map[*types.TypeParam]types.Type
-	params := appendParameters(nil, before)
-	shared := len(params) > 0 && mentionsTypeParam(old)
-	if before.NumMethods() != 0 {
-		// A method can also fix a parameter of the producer: seal(int)
-		// requires T=int in the result of func F[T any]() id[T].
-		params = appendParameters(params, old)
-	}
-	if len(params) > 0 {
-		for i := 0; i < len(params); i++ {
-			params = appendParameters(params, params[i].Constraint())
-		}
-		view := c.within(c.public())
-		args = map[*types.TypeParam]types.Type{}
-		view.arguments = args
-		if _, possible := view.inferFrom(before, old, params); !possible {
-			return Compatible
-		}
-		if class := view.completeArguments(params); class != Breaking {
-			return class
-		}
-		instance, ok := view.counterpart(before)
-		if !ok {
-			return Unknown
-		}
-		before = interfaceOf(instance)
-		if old, ok = view.counterpart(old); !ok {
-			return Unknown
-		}
-	}
-	accepts := func(t types.Type, iface *types.Interface) bool {
-		if iface.IsMethodSet() {
-			return types.Implements(t, iface)
-		}
-		return types.Satisfies(t, iface)
-	}
-	if !accepts(old, before) {
-		// A single choice for both sides can't rule out a relation such as
-		// T = []P between the producer's and the interface's parameters.
-		if shared {
-			return Unknown
-		}
-		return Compatible
-	}
-	if len(args) > 0 && mentionsTypeParam(replacement) {
-		var ok bool
-		if replacement, ok = c.applyArguments(replacement, args); !ok {
-			return Unknown
-		}
-	}
-	mapped, ok := c.applyArguments(after, args)
-	if !ok {
-		return Unknown
-	}
-	after = interfaceOf(mapped)
-	if accepts(replacement, after) {
-		return Compatible
-	}
-	// Don't attribute a constraint change alone to the selected result.
-	// Both *id[int] and *int satisfy comparable, and neither fits ~string.
-	if accepts(replacement, before) {
-		if original, ok := c.counterpart(old); !ok || !accepts(original, after) {
-			return Compatible
-		}
-	}
-	if use.signature != nil {
-		return c.within(c.public()).constraintCall(use, old, args)
-	}
-	return Breaking
-}
-
-// A private result may meet the constraint on T without being usable in
-// Use[T Sealed, Q any](T): the caller can't write T to supply Q.
-func (c comparison) constraintCall(use interfaceUse, old types.Type, args map[*types.TypeParam]types.Type) Compatibility {
-	c.arguments = args
-	if c.arguments == nil {
-		c.arguments = map[*types.TypeParam]types.Type{}
-	}
-	c.arguments[use.parameter] = old
-	params := use.signature.TypeParams()
-	used := func(p *types.TypeParam) bool {
-		return mentions(use.signature, func(t types.Type) bool { return t == p })
-	}
-	if !used(use.parameter) {
-		// In Use[S ~[]E, E Sealed](S), the caller can pass a slice of
-		// the result and let Go infer E from S.
-		found := false
-		for p := range params.TypeParams() {
-			if !used(p) || !mentions(p.Constraint(), func(t types.Type) bool { return t == use.parameter }) {
-				continue
-			}
-			constraint, ok := c.counterpart(p.Constraint())
-			if !ok {
-				return Unknown
-			}
-			set := c.typeSet(constraint)
-			if len(set.terms) != 1 || !types.Satisfies(set.terms[0].typ, interfaceOf(constraint)) {
-				return Unknown
-			}
-			c.arguments[p] = set.terms[0].typ
-			found = true
-		}
-		if !found {
-			return Unknown // The constraint depends on another indirect argument.
-		}
-	}
-	if class := c.completeArguments(slices.Collect(params.TypeParams())); class != Breaking {
-		return class
-	}
-	arguments, prefix := c.callArguments(params)
-	if !acceptsPrefix(use.signature, arguments, prefix) {
-		return Compatible
-	}
-	return Breaking
-}
-
 // relevantSignatures returns the signatures that decide the relation and
 // reports whether they, and the value or pointer receiver of every concrete
 // method involved, are structurally unchanged.
@@ -461,64 +290,45 @@ func (c comparison) relevantSignatures(oldBase, newBase types.Type, oldIface, ne
 
 // mentionsTypeParam reports whether t refers to any type parameter.
 func mentionsTypeParam(t types.Type) bool {
-	return mentions(t, func(t types.Type) bool { _, ok := t.(*types.TypeParam); return ok })
+	return mentions(t, func(*types.TypeParam) bool { return true })
 }
 
-func appendParameters(params []*types.TypeParam, t types.Type) []*types.TypeParam {
-	mentions(t, func(t types.Type) bool {
-		if p, ok := t.(*types.TypeParam); ok && !slices.Contains(params, p) {
-			params = append(params, p)
-		}
-		return false
-	})
-	return params
-}
-
-// mentions reports whether match accepts t or a type that t is written with.
-func mentions(t types.Type, match func(types.Type) bool) bool {
-	return mentionsExcept(t, func(types.Type) bool { return false }, match)
-}
-
-// mentionsExcept is like mentions but skips whole subtrees, including their roots.
-func mentionsExcept(t types.Type, skip, match func(types.Type) bool) bool {
-	if skip(t) {
-		return false
-	}
-	if match(t) {
-		return true
-	}
+// mentions reports whether t refers to a type parameter that match accepts.
+func mentions(t types.Type, match func(*types.TypeParam) bool) bool {
 	switch t := t.(type) {
+	case *types.TypeParam:
+		return match(t)
 	case *types.Alias:
-		return mentionsExcept(types.Unalias(t), skip, match)
+		return mentions(types.Unalias(t), match)
 	case *types.Named:
 		for arg := range t.TypeArgs().Types() {
-			if mentionsExcept(arg, skip, match) {
+			if mentions(arg, match) {
 				return true
 			}
 		}
 		return false
 	case *types.Pointer:
-		return mentionsExcept(t.Elem(), skip, match)
+		return mentions(t.Elem(), match)
 	case *types.Slice:
-		return mentionsExcept(t.Elem(), skip, match)
+		return mentions(t.Elem(), match)
 	case *types.Array:
-		return mentionsExcept(t.Elem(), skip, match)
+		return mentions(t.Elem(), match)
 	case *types.Chan:
-		return mentionsExcept(t.Elem(), skip, match)
+		return mentions(t.Elem(), match)
 	case *types.Map:
-		return mentionsExcept(t.Key(), skip, match) || mentionsExcept(t.Elem(), skip, match)
+		return mentions(t.Key(), match) || mentions(t.Elem(), match)
 	case *types.Signature:
-		return mentionsExcept(t.Params(), skip, match) || mentionsExcept(t.Results(), skip, match)
+		return mentions(t.Params(), match) || mentions(t.Results(), match)
 	case *types.Tuple:
 		for variable := range t.Variables() {
-			if mentionsExcept(variable.Type(), skip, match) {
+			if mentions(variable.Type(), match) {
 				return true
 			}
 		}
 		return false
 	case *types.Struct:
 		for field := range t.Fields() {
-			if mentionsExcept(field.Type(), skip, match) {
+			if mentions(field.Type(), match) {
 				return true
 			}
 		}
@@ -526,19 +336,19 @@ func mentionsExcept(t types.Type, skip, match func(types.Type) bool) bool {
 	case *types.Interface:
 		// A method of an embedded interface can mention t itself.
 		for method := range t.ExplicitMethods() {
-			if mentionsExcept(method.Type(), skip, match) {
+			if mentions(method.Type(), match) {
 				return true
 			}
 		}
 		for embedded := range t.EmbeddedTypes() {
-			if mentionsExcept(embedded, skip, match) {
+			if mentions(embedded, match) {
 				return true
 			}
 		}
 		return false
 	case *types.Union:
 		for term := range t.Terms() {
-			if mentionsExcept(term.Type(), skip, match) {
+			if mentions(term.Type(), match) {
 				return true
 			}
 		}
@@ -609,12 +419,7 @@ func (c comparison) combinations(params []*types.TypeParam, inferred map[*types.
 func (c comparison) bind(pattern, concrete types.Type, params []*types.TypeParam, inferred map[*types.TypeParam][]types.Type) {
 	pattern, concrete = types.Unalias(pattern), types.Unalias(concrete)
 	if param, ok := pattern.(*types.TypeParam); ok {
-		// A parameter of another declaration can be part of an argument,
-		// as when Open[S](box[S]) receives a box[id[T]] from A[T].
-		if slices.Contains(params, param) && !mentions(concrete, func(t types.Type) bool {
-			p, ok := t.(*types.TypeParam)
-			return ok && slices.Contains(params, p)
-		}) {
+		if slices.Contains(params, param) && !mentionsTypeParam(concrete) {
 			if !slices.ContainsFunc(inferred[param], func(t types.Type) bool { return types.Identical(t, concrete) }) {
 				inferred[param] = append(inferred[param], concrete)
 			}
@@ -724,20 +529,11 @@ func (c comparison) argumentCandidates(param *types.TypeParam, inferred []types.
 
 // counterpart maps an old-snapshot type to the corresponding new-snapshot
 // type. Named types of the compared package correspond by name, those of other
-// packages by import path; predeclared and universe types are shared. It also
-// makes the replacements in arguments and abstract, even within a constraint.
+// packages by import path; predeclared and universe types are shared.
 func (c comparison) counterpart(t types.Type) (types.Type, bool) {
-	if c.abstract != nil {
-		if replacement := c.abstract(t); replacement != nil {
-			return replacement, true
-		}
-	}
 	switch t := t.(type) {
 	case *types.Basic:
 		return t, true
-	case *types.TypeParam:
-		arg, ok := c.arguments[t]
-		return arg, ok
 	case *types.Alias:
 		return c.counterpart(types.Unalias(t))
 	case *types.Named:
@@ -770,8 +566,7 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 			}
 			args[i] = arg
 		}
-		// A constraint such as Ordered[T] can apply to T itself.
-		instance, err := types.Instantiate(nil, mapped.Type(), args, c.arguments == nil)
+		instance, err := types.Instantiate(nil, mapped.Type(), args, true)
 		return instance, err == nil
 	case *types.Pointer:
 		elem, ok := c.counterpart(t.Elem())
@@ -806,7 +601,7 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 	case *types.Signature:
 		return c.counterpartSignature(t)
 	case *types.Interface:
-		if !t.IsMethodSet() && c.arguments == nil {
+		if !t.IsMethodSet() {
 			return nil, false
 		}
 		// Rebuild explicit methods only. A promoted method can refer back
@@ -823,22 +618,12 @@ func (c comparison) counterpart(t types.Type) (types.Type, bool) {
 		var embedded []types.Type
 		for elem := range t.EmbeddedTypes() {
 			mapped, ok := c.counterpart(elem)
-			if !ok || (types.IsInterface(elem) && !types.IsInterface(mapped)) {
+			if !ok || !types.IsInterface(mapped) {
 				return nil, false
 			}
 			embedded = append(embedded, mapped)
 		}
 		return types.NewInterfaceType(methods, embedded).Complete(), true
-	case *types.Union:
-		terms := make([]*types.Term, t.Len())
-		for i := range terms {
-			typ, ok := c.counterpart(t.Term(i).Type())
-			if !ok {
-				return nil, false
-			}
-			terms[i] = types.NewTerm(t.Term(i).Tilde(), typ)
-		}
-		return types.NewUnion(terms), true
 	default:
 		return nil, false
 	}

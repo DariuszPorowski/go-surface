@@ -80,32 +80,21 @@ const (
 // declarations and the unexported types they expose (see [Expose]). A nil
 // side means the package is absent on that side.
 func Changes(old, new *types.Package, modules Modules) []Event {
-	return changes(old, new, paths(old, new), Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil), wholePackage, modules)
+	return changes(old, new, Expose([]*types.Package{old}, nil), Expose([]*types.Package{new}, nil), wholePackage, modules)
 }
 
 // ChangesSelected classifies only what oldExposure and newExposure, computed
 // by [Expose] for selected declarations, expose in old and new.
 func ChangesSelected(old, new *types.Package, oldExposure, newExposure Exposure, modules Modules) []Event {
-	return changes(old, new, paths(old, new), oldExposure, newExposure, selectedDeclarations, modules)
+	return changes(old, new, oldExposure, newExposure, selectedDeclarations, modules)
 }
 
-// DependencyChanges compares uses that the selected packages, whose paths are
-// roots, already exposed.
-func DependencyChanges(old, new *types.Package, roots []string, oldExposure, newExposure Exposure, modules Modules) []Event {
-	return changes(old, new, roots, oldExposure, newExposure, exposedDependency, modules)
+// DependencyChanges compares uses that the selected API already exposed.
+func DependencyChanges(old, new *types.Package, oldExposure, newExposure Exposure, modules Modules) []Event {
+	return changes(old, new, oldExposure, newExposure, exposedDependency, modules)
 }
 
-func paths(packages ...*types.Package) []string {
-	var paths []string
-	for _, pkg := range packages {
-		if pkg != nil {
-			paths = append(paths, pkg.Path())
-		}
-	}
-	return paths
-}
-
-func changes(old, new *types.Package, roots []string, oldExposure, newExposure Exposure, scope comparisonScope, modules Modules) []Event {
+func changes(old, new *types.Package, oldExposure, newExposure Exposure, scope comparisonScope, modules Modules) []Event {
 	if old == nil && new == nil {
 		return nil
 	}
@@ -133,9 +122,7 @@ func changes(old, new *types.Package, roots []string, oldExposure, newExposure E
 			return e
 		})
 	}
-	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()],
-		roots: roots, unimportable: true}
-	c.unimportable = !c.importable(new)
+	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), selectedNew: newExposure[new.Path()]}
 	access := map[string]Access{}
 	maps.Copy(access, oldExposure[old.Path()])
 	for name, next := range c.selectedNew {
@@ -179,7 +166,6 @@ func changes(old, new *types.Package, roots []string, oldExposure, newExposure E
 		reported = append(reported, event)
 	}
 	c.selectedOld = access
-	c.uses = sync.OnceValue(c.pairedUses)
 	events = append(events, c.supplement(reported, selected)...)
 	slices.SortFunc(events, func(a, b Event) int {
 		uninstantiated := func(e Event) int {

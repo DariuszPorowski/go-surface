@@ -6,37 +6,40 @@ import (
 	"slices"
 )
 
-// overlooked classifies a change from a to b that apidiff doesn't notice. It
-// matches types of other packages by package and name, so Box[int] is
-// Box[string], and an instance of a generic type, such as ID[User], with the
-// basic type it is defined as. The result is Compatible if a and b don't differ
-// or the change can't affect clients. Other changes are Compatible, too, if
-// apidiff has compared a and b and reports them.
+// overlooked classifies differences that apidiff misses. Leave other
+// differences to apidiff unless it skipped this declaration altogether.
 func (c comparison) overlooked(a, b types.Type, compared bool) Compatibility {
 	if c.same(a, b) {
 		return Compatible
 	}
-	lenient := c
-	lenient.likeApidiff = true
-	if !lenient.same(a, b) {
+	upstream := c
+	upstream.likeApidiff = true
+	if !upstream.same(a, b) {
 		if compared {
 			return Compatible
 		}
 		return Breaking
 	}
-	if old, ok := a.(*types.Signature); ok && old.TypeParams().Len() > 0 {
-		c.consumer = old
-		if current, ok := b.(*types.Signature); ok && lostInference(old, current) {
-			return Breaking
+	// An undecided producer must not hide a definite break elsewhere in
+	// the same signature.
+	class := Compatible
+	check := c
+	check.ignoreInstance = func(old *types.Named) bool {
+		if old.Obj().Exported() || c.exposedInstance(old) != nil {
+			return false
 		}
-	}
-	// One instance that clients can't obtain doesn't hide another change.
-	for _, class := range []Compatibility{Compatible, Unknown} {
-		if c.ignored = append(c.ignored, class); c.same(a, b) {
-			return class
+		switch c.canProduce(old) {
+		case Breaking:
+			return false
+		case Unknown:
+			class = Unknown
 		}
+		return true
 	}
-	return Breaking
+	if !check.same(a, b) || !compared && class == Compatible {
+		return Breaking
+	}
+	return class
 }
 
 // missedChanges reports what apidiff misses in the declaration old, or reports
@@ -157,7 +160,7 @@ func (c comparison) changedType(symbol, member string, a, b types.Object, class 
 func changedReason(before, after string, class Compatibility) string {
 	reason := "changed from " + before + " to " + after
 	if class == Unknown {
-		reason += "; could not determine whether callers can still obtain the old type"
+		reason += "; could not determine whether callers can supply the producer's type arguments"
 	}
 	return reason
 }
@@ -187,9 +190,7 @@ func (c comparison) memberChanges(old, current types.Object, a, b types.Type, co
 			next, _, _ := types.LookupFieldOrMethod(b, true, nil, name)
 			if _, ok := next.(*types.Var); !ok {
 				removed("field.removed", field)
-				continue
-			}
-			if class := c.overlooked(field.Type(), next.Type(), compared); class != Compatible {
+			} else if class := c.overlooked(field.Type(), next.Type(), compared); class != Compatible {
 				events = append(events, c.changedType(old.Name(), name, field, next, class))
 			}
 		}

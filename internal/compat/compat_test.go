@@ -11,10 +11,6 @@ import (
 	"golang.org/x/exp/apidiff"
 )
 
-func only(pkg *types.Package, name string) Exposure {
-	return Expose([]*types.Package{pkg}, func(object types.Object) bool { return object.Name() == name })
-}
-
 func TestLifecycleAndSelectedRoots(t *testing.T) {
 	empty := checkAPI(t, "")
 	for _, pair := range []struct {
@@ -28,6 +24,9 @@ func TestLifecycleAndSelectedRoots(t *testing.T) {
 	}
 	old := checkAPI(t, "type hidden struct{X int};func New()hidden{return hidden{}};const Other=1")
 	new := checkAPI(t, "type hidden struct{};func New()hidden{return hidden{}};const Other=2")
+	only := func(pkg *types.Package, name string) Exposure {
+		return Expose([]*types.Package{pkg}, func(object types.Object) bool { return object.Name() == name })
+	}
 	events := ChangesSelected(old, new, only(old, "hidden"), only(new, "hidden"), Modules{})
 	if classification(events) != "breaking" {
 		t.Fatalf("forced reachable type lost: %+v", events)
@@ -225,163 +224,6 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type t struct{F int};type T=t",
 			want: []string{"compatible field.added T.F: added"},
 		},
-		"private instance becomes an alias": {
-			old:  "type id[T any] int;func A[T,U any]()id[T]{return 0};func F(id[int]){}",
-			new:  "type next[T any] int;type id[T any]=next[T];func A[T,U any]()id[T]{return 0};func F(int){}",
-			want: []string{"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		},
-		"private argument before an explicit one": {
-			old: "type id[T any] int;type hidden int;func A[T,U any]()id[T]{return 0};func F(id[hidden]){}",
-			new: "type id[T any] int;type hidden int;func A[T,U any]()id[T]{return 0};func F(int){}",
-		},
-		"private argument before one that a parameter ignores": {
-			old:  "type id[T any] int;type hidden int;type C[U any] interface{};func A[T,U any](interface{C[U]})id[T]{return 0};func F(id[hidden]){}",
-			new:  "type id[T any] int;type hidden int;type C[U any] interface{};func A[T,U any](interface{C[U]})id[T]{return 0};func F(int){}",
-			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
-		},
-		"private argument of an instance in a field": {
-			old:  "type id[T any] int;type hidden int;type node[T any] struct{V id[T]};func A[T any]()node[T]{panic(0)};func F(id[hidden]){}",
-			new:  "type id[T any] int;type hidden int;type node[T any] struct{V id[T]};func A[T any]()node[T]{panic(0)};func F(int){}",
-			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
-		},
-		"private argument that a constraint determines only for us": {
-			old:  "type id[T any] int;type hidden int;func A[S interface{~[]E|~map[string]E},E any]()id[S]{return 0};func F(id[[]hidden]){}",
-			new:  "type id[T any] int;type hidden int;func A[S interface{~[]E|~map[string]E},E any]()id[S]{return 0};func F(int){}",
-			want: []string{"unknown type.changed F: changed from func(id[[]hidden]) to func(int); could not determine whether callers can still obtain the old type"},
-		},
-		"extra argument from an internal package": {
-			old:        `import "example.com/api/internal/x";type id[T any] int;func A[T any,U interface{x.X}]()id[T]{return 0};func F(id[int]){}`,
-			new:        `import "example.com/api/internal/x";type id[T any] int;func A[T any,U interface{x.X}]()id[T]{return 0};func F(int){}`,
-			oldSupport: map[string]string{"internal/x": "package x;type X int"}, newSupport: map[string]string{"internal/x": "package x;type X int"},
-			want: []string{"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		},
-		"unobtainable instance beside an imported one": {
-			old: `import "example.com/api/box";type k[T any] int;func F(k[int],box.B[int]){}`, oldSupport: map[string]string{"box": "type B[T any] struct{V T}"},
-			new: `import "example.com/api/box";type k[T any] int;func F(int,box.B[string]){}`, newSupport: map[string]string{"box": "type B[T any] struct{V T}"},
-			want: []string{"breaking type.changed F: changed from func(k[int], example.com/api/box.B[int]) to func(int, example.com/api/box.B[string])"},
-		},
-		"private value that nothing supplies": {
-			old:  "type id[T any] int;type hidden int;type node[T any] struct{V id[T]};func Take(hidden){};func A[T,U any](T,U)node[T]{panic(0)};func F(id[hidden]){}",
-			new:  "type id[T any] int;type hidden int;type node[T any] struct{V id[T]};func Take(hidden){};func A[T,U any](T,U)node[T]{panic(0)};func F(int){}",
-			want: []string{"unknown type.changed F: changed from func(id[hidden]) to func(int); could not determine whether callers can still obtain the old type"},
-		},
-		"inferred argument that adapts to the change": {
-			old: "type id[T any] int;type box[T any] int;func A[T any]()box[T]{return 0};func F(box[id[int]]){}",
-			new: "type id[T any] int;type box[T any] int;func A[T any]()box[T]{return 0};func F(box[int]){}",
-		},
-		"accessor of a pair after a swap": {
-			old:  "type id[T any] int;type pair[K,V any] struct{k K;v V};func Swap[K,V any](pair[K,V])pair[V,K]{panic(0)};func Second[K,V any](pair[K,V])V{panic(0)};func A[T any]()pair[id[T],string]{panic(0)};func F(id[int]){}",
-			new:  "type id[T any] int;type pair[K,V any] struct{k K;v V};func Swap[K,V any](pair[K,V])pair[V,K]{panic(0)};func Second[K,V any](pair[K,V])V{panic(0)};func A[T any]()pair[id[T],string]{panic(0)};func F(int){}",
-			want: []string{"unknown type.changed F: changed from func(id[int]) to func(int); could not determine whether callers can still obtain the old type"},
-		},
-		"accessor that doesn't accept the argument": {
-			old: "type id[T any] int;type box[T any] struct{v T};func Open[T ~string](box[T])T{panic(0)};func A[T any]()id[T]{return 0};func F(box[id[int]]){}",
-			new: "type id[T any] int;type box[T any] struct{v T};func Open[T ~string](box[T])T{panic(0)};func A[T any]()id[T]{return 0};func F(box[int]){}",
-		},
-		"unreachable argument of a repeated type": {
-			old: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;V V};func A[T any]()id[T]{return 0};func F()iter.Seq[pair[id[int],id[int]]]{return nil}",
-			new: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;V V};func A[T any]()id[T]{return 0};func F()iter.Seq[pair[int,id[int]]]{return nil}",
-		},
-		"reachable argument of a repeated type": {
-			old:  "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;V V};func A[T any]()id[T]{return 0};func F()iter.Seq[pair[id[int],id[int]]]{return nil}",
-			new:  "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;V V};func A[T any]()id[T]{return 0};func F()iter.Seq[pair[id[int],int]]{return nil}",
-			want: []string{"breaking type.changed F: changed from func() iter.Seq[pair[id[int], id[int]]] to func() iter.Seq[pair[id[int], int]]"},
-		},
-		"one unobtainable type with two replacements": {
-			old: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;v V};func F()iter.Seq[pair[id[int],id[string]]]{return nil};func G()iter.Seq[pair[id[int],id[string]]]{return nil}",
-			new: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;v V};func F()iter.Seq[pair[int,id[string]]]{return nil};func G()iter.Seq[pair[id[int],int]]{return nil}",
-			want: []string{"breaking type.changed F: changed from func() iter.Seq[pair[id[int], id[string]]] to func() iter.Seq[pair[int, id[string]]]",
-				"breaking type.changed G: changed from func() iter.Seq[pair[id[int], id[string]]] to func() iter.Seq[pair[id[int], int]]"},
-		},
-		"one unobtainable type with the same replacement": {
-			old: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;v V};func F()iter.Seq[pair[id[int],id[string]]]{return nil};func G()iter.Seq[pair[id[int],id[string]]]{return nil}",
-			new: "import \"iter\";type id[T any] int;type pair[K,V any] struct{k K;v V};func F()iter.Seq[pair[int,id[string]]]{return nil};func G()iter.Seq[pair[int,id[string]]]{return nil}",
-		},
-		"private method that no generic interface has": {
-			old: "type id[T any] int;type Sealed[T any] interface{seal(T)};func(id[T])seal(){};func F()id[int]{return 0}",
-			new: "type id[T any] int;type Sealed[T any] interface{seal(T)};func(id[T])seal(){};func F()int{return 0}",
-		},
-		"private method that no interface has": {
-			old: "type id[T any] int;type Sealed interface{seal()};func(id[T])seal(T){};func F()id[int]{return 0}",
-			new: "type id[T any] int;type Sealed interface{seal()};func(id[T])seal(T){};func F()int{return 0}",
-		},
-		"unreachable argument beside a nested one": {
-			old: "import \"iter\";type id[T any] int;type cell[T any] struct{v T};type pair[K,V any] struct{k K;C cell[V]};func A[T any]()id[T]{return 0};func B[T any]()cell[id[T]]{panic(0)};func F()iter.Seq[pair[id[int],id[int]]]{return nil}",
-			new: "import \"iter\";type id[T any] int;type cell[T any] struct{v T};type pair[K,V any] struct{k K;C cell[V]};func A[T any]()id[T]{return 0};func B[T any]()cell[id[T]]{panic(0)};func F()iter.Seq[pair[int,id[int]]]{return nil}",
-		},
-		"private value from a function with an empty constraint": {
-			old:  "type id[T any] int;type hidden int;func Get[U interface{~int;~string}]()hidden{return 0};type node[T any] struct{V id[T]};func A[T any](T)node[T]{panic(0)};func F(id[hidden]){}",
-			new:  "type id[T any] int;type hidden int;func Get[U interface{~int;~string}]()hidden{return 0};type node[T any] struct{V id[T]};func A[T any](T)node[T]{panic(0)};func F(int){}",
-			want: []string{"breaking type.changed F: changed from func(id[hidden]) to func(int)"},
-		},
-		"private value from a type with an empty constraint": {
-			old:  "type id[T any] int;type hidden int;type Get[U interface{~int;~string}] struct{H hidden};type node[T any] struct{V id[T]};func A[T any](T)node[T]{panic(0)};func F(id[hidden]){}",
-			new:  "type id[T any] int;type hidden int;type Get[U interface{~int;~string}] struct{H hidden};type node[T any] struct{V id[T]};func A[T any](T)node[T]{panic(0)};func F(int){}",
-			want: []string{"breaking type.changed F: changed from func(id[hidden]) to func(int)"},
-		},
-		"aliases whose constraints lead to larger types": {
-			old:  "type id[T any] int;type hidden int;type wrap[T any] int;type Public=wrap[hidden];type Rows[T any,X ~[][]T]=[]T;type Wraps[T any,X ~[]wrap[[]T]]=wrap[T];func A[T,U any]()id[T]{return 0};func F(id[[]wrap[hidden]]){}",
-			new:  "type id[T any] int;type hidden int;type wrap[T any] int;type Public=wrap[hidden];type Rows[T any,X ~[][]T]=[]T;type Wraps[T any,X ~[]wrap[[]T]]=wrap[T];func A[T,U any]()id[T]{return 0};func F(int){}",
-			want: []string{"breaking type.changed F: changed from func(id[[]wrap[hidden]]) to func(int)"},
-		},
-		"aliases whose constraints lead back to them": {
-			old:  "type id[T any] int;type Number[T any]=int;type Rows[T any,X ~[][]T]=[]T;func A[T,U any]()id[T]{return 0};func F(id[int]){}",
-			new:  "type id[T any] int;type Number[T any]=int;type Rows[T any,X ~[][]T]=[]T;func A[T,U any]()id[T]{return 0};func F(int){}",
-			want: []string{"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		},
-		"accessor that needs a comparable argument": {
-			old:  "type id[T any] int;type box[T any] struct{v T};func Open[T comparable](box[T])T{panic(0)};func A[T,U any]()box[[]id[T]]{panic(0)};func F(id[int]){}",
-			new:  "type id[T any] int;type box[T any] struct{v T};func Open[T comparable](box[T])T{panic(0)};func A[T,U any]()box[[]id[T]]{panic(0)};func F(int){}",
-			want: []string{"unknown type.changed F: changed from func(id[int]) to func(int); could not determine whether callers can still obtain the old type"},
-		},
-		"accessor with an argument that Go can't infer": {
-			old: "type id[T any] int;type cell[T any] struct{v T};type box[T any] struct{C cell[T]};func Open[T,U any](box[T])T{panic(0)};func A[T any]()id[T]{return 0};func F(cell[id[int]]){}",
-			new: "type id[T any] int;type cell[T any] struct{v T};type box[T any] struct{C cell[T]};func Open[T,U any](box[T])T{panic(0)};func A[T any]()id[T]{return 0};func F(cell[int]){}",
-		},
-		"holder of a private argument that nothing supplies": {
-			old:  "type id[T any] int;type hidden int;type box[T any] struct{v T};type Holder[T any] struct{B box[T]};func A[U,T any](U)id[T]{return 0};func F(box[id[hidden]]){}",
-			new:  "type id[T any] int;type hidden int;type box[T any] struct{v T};type Holder[T any] struct{B box[T]};func A[U,T any](U)id[T]{return 0};func F(box[int]){}",
-			want: []string{"unknown type.changed F: changed from func(box[id[hidden]]) to func(box[int]); could not determine whether callers can still obtain the old type"},
-		},
-		"holder of a private instance that nothing supplies": {
-			old:  "type id[T any] int;type cell[T any] int;type box[T any] struct{v T};type Holder[T any] struct{B box[T]};func A[U,T any](U)id[T]{return 0};func F(box[id[cell[int]]]){}",
-			new:  "type id[T any] int;type cell[T any] int;type box[T any] struct{v T};type Holder[T any] struct{B box[T]};func A[U,T any](U)id[T]{return 0};func F(box[int]){}",
-			want: []string{"unknown type.changed F: changed from func(box[id[cell[int]]]) to func(box[int]); could not determine whether callers can still obtain the old type"},
-		},
-		"holder of a wrapper that nothing else supplies": {
-			old:  "type id[T any] int;type pair[K,V any] struct{k K;v V};type box[T any] struct{P pair[T,string]};type Holder[T any] struct{P pair[T,string]};func A[T any]()id[T]{return 0};func F(box[box[id[int]]]){}",
-			new:  "type id[T any] int;type pair[K,V any] struct{k K;v V};type box[T any] struct{P pair[T,string]};type Holder[T any] struct{P pair[T,string]};func A[T any]()id[T]{return 0};func F(box[box[int]]){}",
-			want: []string{"unknown type.changed F: changed from func(box[box[id[int]]]) to func(box[box[int]]); could not determine whether callers can still obtain the old type"},
-		},
-		"holder of a private argument": {
-			old:  "type id[T any] int;type hidden int;var H hidden;type box[T any] struct{v T};type Holder[T any] struct{B box[T]};func A[T any](T)id[T]{return 0};func F(box[id[hidden]]){}",
-			new:  "type id[T any] int;type hidden int;var H hidden;type box[T any] struct{v T};type Holder[T any] struct{B box[T]};func A[T any](T)id[T]{return 0};func F(box[int]){}",
-			want: []string{"breaking type.changed F: changed from func(box[id[hidden]]) to func(box[int])"},
-		},
-		"result behind an accessor that Go can't infer": {
-			old: "type id[T any] int;type box[T any] struct{v T};func Open[T,U any](box[T])T{panic(0)};func A[T,U any]()box[id[T]]{panic(0)};func F(id[int]){}",
-			new: "type id[T any] int;type box[T any] struct{v T};func Open[T,U any](box[T])T{panic(0)};func A[T,U any]()box[id[T]]{panic(0)};func F(int){}",
-		},
-		"result behind an accessor": {
-			old:  "type id[T any] int;type box[T any] struct{v T};func Open[U,T any](box[T])T{panic(0)};func A[T,U any]()box[id[T]]{panic(0)};func F(id[int]){}",
-			new:  "type id[T any] int;type box[T any] struct{v T};func Open[U,T any](box[T])T{panic(0)};func A[T,U any]()box[id[T]]{panic(0)};func F(int){}",
-			want: []string{"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		},
-		"accessor with an argument that Go infers from another": {
-			old:  "type id[T any] int;type box[T any] struct{v T};func Open[S ~[]E,E any](box[S])S{panic(0)};func A[T any]()[]id[T]{return nil};func F(box[[]id[int]]){}",
-			new:  "type id[T any] int;type box[T any] struct{v T};func Open[S ~[]E,E any](box[S])S{panic(0)};func A[T any]()[]id[T]{return nil};func F(box[[]int]){}",
-			want: []string{"breaking type.changed F: changed from func(box[[]id[int]]) to func(box[[]int])"},
-		},
-		"instance within the result of a constructor": {
-			old:  "type id[T any] int;type pair[K,V any] struct{k K;v V};type box[T any] struct{P pair[T,string]};func Make[T any](T)box[T]{panic(0)};func A[T any]()pair[id[T],string]{panic(0)};func F()id[int]{return 0}",
-			new:  "type id[T any] int;type pair[K,V any] struct{k K;v V};type box[T any] struct{P pair[T,string]};func Make[T any](T)box[T]{panic(0)};func A[T any]()pair[id[T],string]{panic(0)};func F()int{return 0}",
-			want: []string{"breaking type.changed F: changed from func() id[int] to func() int"},
-		},
-		"accessor of a wrapper that might not fit": {
-			old:  "type id[T any] int;type box[T any] struct{v T};func Open[T ~string](box[T])T{panic(0)};func A[T any]()box[id[T]]{panic(0)};func F(id[int]){}",
-			new:  "type id[T any] int;type box[T any] struct{v T};func Open[T ~string](box[T])T{panic(0)};func A[T any]()box[id[T]]{panic(0)};func F(int){}",
-			want: []string{"unknown type.changed F: changed from func(id[int]) to func(int); could not determine whether callers can still obtain the old type"},
-		},
 		"alias of another type": {
 			old:  "type A int;type B int;type T=A;func F(T){}",
 			new:  "type A int;type B int;type T=B;func F(T){}",
@@ -402,98 +244,6 @@ func TestFindingSubjects(t *testing.T) {
 	}
 }
 
-// Clients can only use a dependency's declarations if they can import it or the
-// selected API passes them on.
-func TestProducersOfDependencies(t *testing.T) {
-	const (
-		source   = "package x;type id[T any] int;type X int;type T struct{};func(T)M(%s){};"
-		function = "func A[P,Q any]()id[P]{return 0};"
-		box      = "type Box[P any] struct{V id[P]};func New[P any]()Box[P]{panic(0)};"
-		opaque   = "type box[P any] struct{v P};func(T)Make()box[id[int]]{panic(0)};"
-		open     = "func Open[P any](box[P])P{panic(0)};"
-	)
-	for _, tc := range []struct{ root, directory, api, x, want string }{
-		{"example.com/api", "x", "", function, "breaking"},
-		{"example.com/api", "internal/x", "", function, "none"},
-		{"example.com/api", "internal/x", "func New[P any]()x.Box[P]{return x.New[P]()}", box, "unknown"},
-		{"example.com/api", "internal/x", "type Box[P any]=x.Box[P]", box, "unknown"},
-		{"example.com/api", "internal/x", "", opaque + open, "none"},
-		{"example.com/api", "internal/x", "", opaque + "type Box[P any]=box[P]", "none"},
-		{"example.com/api", "x", "", opaque + open, "breaking"},
-		// Clients that can import one internal package can import its siblings.
-		{"example.com/api/internal/front", "internal/x", "", function, "breaking"},
-		{"example.com/api/internal/front", "sub/internal/x", "", function, "none"},
-	} {
-		side := func(parameter string) (*types.Package, Exposure) {
-			api := checkSnapshot(t, `import "example.com/api/`+tc.directory+`";func Get()x.T{return x.T{}};`+tc.api, map[string]string{tc.directory: fmt.Sprintf(source, parameter) + tc.x})
-			return api.Imports()[0], Expose([]*types.Package{api}, nil)
-		}
-		old, oldExposure := side("id[int]")
-		new, newExposure := side("int")
-		if got := classification(DependencyChanges(old, new, []string{tc.root}, oldExposure, newExposure, Modules{})); got != tc.want {
-			t.Errorf("%s from %s with %q: got %s, want %s", tc.directory, tc.root, tc.api, got, tc.want)
-		}
-	}
-}
-
-func TestDependencyInterfaceUses(t *testing.T) {
-	const x = `package x;type id[T any] int;func(id[T])seal(){};type Sealed interface{seal()};type X struct{};func(X)Next()%s{return 0}`
-	for _, tc := range []struct{ use, want string }{
-		{"", "none"},
-		{"func Use(x.Sealed){}", "breaking"},
-		{"func Use[T x.Sealed](T){}", "breaking"},
-	} {
-		side := func(result string) (*types.Package, Exposure) {
-			api := checkSnapshot(t, `import "example.com/api/internal/x";func Get()x.X{return x.X{}};`+tc.use,
-				map[string]string{"internal/x": fmt.Sprintf(x, result)})
-			return api.Imports()[0], Expose([]*types.Package{api}, nil)
-		}
-		old, before := side("id[int]")
-		new, after := side("int")
-		events := DependencyChanges(old, new, []string{"example.com/api"}, before, after, Modules{})
-		changed := slices.ContainsFunc(events, func(e Event) bool {
-			return e.RuleID == "type.changed" && e.Symbol == "X" && e.Member == "Next" && e.Compatibility == Breaking
-		})
-		if classification(events) != tc.want || changed != (tc.want == "breaking") {
-			t.Errorf("%q: got %+v, want %s", tc.use, events, tc.want)
-		}
-	}
-}
-
-func TestGenericMethodPaths(t *testing.T) {
-	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
-		t.Skip("methods can have type parameters since Go 1.27")
-	}
-	const depth = maxExpansions + 1
-	wrapped := strings.Repeat("B[", depth) + "late[U]" + strings.Repeat("]", depth)
-	producer := `type id[T any] int;type late[T any] struct{ID id[T]};type B[T any] struct{V T};type S struct{};func(S)A[U any]()` + wrapped + `{panic(0)};`
-	const method = `import "iter";type box[T any] int;func(box[T])M[U ~[]T](){};`
-	for _, tc := range []struct{ old, new, client string }{
-		{producer + `func F(id[int]){}`, producer + `func F(int){}`,
-			`func f(){api.F(api.S{}.A[int]()` + strings.Repeat(".V", depth) + `.ID)}`},
-		{method + `func F()iter.Seq[box[int]]{return nil}`, method + `func F()iter.Seq[box[string]]{return nil}`,
-			`func f(){for x:=range api.F(){x.M[[]int]()}}`},
-	} {
-		old, new := checkVersion(t, "go1.27", tc.old, nil), checkVersion(t, "go1.27", tc.new, nil)
-		if err := checkClient("go1.27", old, tc.client); err != nil {
-			t.Fatal(err)
-		}
-		if checkClient("go1.27", new, tc.client) == nil {
-			t.Fatal("new client still compiles")
-		}
-		if got := ChangesSelected(old, new, only(old, "F"), only(new, "F"), Modules{}); classification(got) != "breaking" {
-			t.Errorf("missed generic method use: %+v", got)
-		}
-	}
-	old := checkVersion(t, "go1.27", producer, nil)
-	new := checkVersion(t, "go1.27", strings.Replace(producer, "ID id[T]", "ID string", 1), nil)
-	if events := Changes(old, new, Modules{}); !slices.ContainsFunc(events, func(e Event) bool {
-		return e.Symbol == "late" && e.Member == "ID" && e.Compatibility == Breaking
-	}) {
-		t.Errorf("missed a field below the method expansion limit: %+v", events)
-	}
-}
-
 func TestGenericMethods(t *testing.T) {
 	if !slices.Contains(build.Default.ReleaseTags, "go1.27") {
 		t.Skip("methods can have type parameters since Go 1.27")
@@ -508,53 +258,6 @@ func TestGenericMethods(t *testing.T) {
 			"breaking type.changed G.M: changed from func[P comparable](R, P) to func[P any](P, R)\ncompatible type.parameter.constraint.widened G.M: The permitted type arguments changed."},
 		{"type G[R any] struct{};func(G[R])M[P any,Q ~[]R](Q){}", "type G[R any] struct{};func(G[R])M[P any,Q ~[]P](Q){}",
 			"breaking type.parameter.constraint.narrowed G.M: The permitted type arguments changed."},
-		{"type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		{"type id[T any] int;type T struct{};func F(id[int]){}", "type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(int){}", "compatible method.added T.M: added"},
-		{"type id[T any] int;type t struct{};func New()t{return t{}};func(t)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type u struct{};func New()u{return u{}};func(u)M[P,Q any]()id[P]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		// Only the type that One returns had M before.
-		{"type id[T any] int;type a struct{};type b struct{};func One()a{return a{}};func Two()b{return b{}};func(a)M[P,Q any]()id[P]{return 0};func F(id[int]){}",
-			"type id[T any] int;type a struct{};type b struct{};func One()a{return a{}};func Two()b{return b{}};func(a)M[P,Q any]()int{return 0};func(b)M[P,Q any]()id[P]{return 0};func F(int){}",
-			"compatible method.added b.M: added"},
-		{"type id[T any] int;type a struct{};func One()a{return a{}};func(a)M[P,Q any]()id[P]{return 0};func F(id[int]){}",
-			"type id[T any] int;type c struct{};type b struct{};func One()c{return c{}};func Two()b{return b{}};func(c)M[P,Q any]()int{return 0};func(b)M[P,Q any]()id[P]{return 0};func F(int){}",
-			"compatible declaration.added Two: added"},
-		// The same selector finds the method, whatever its receiver is called now.
-		{"type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type U struct{};type T=U;func(U)M[P,Q any]()id[P]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)\ncompatible declaration.added U: added"},
-		{"type id[T any] int;type a struct{};type T struct{a};func(a)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type b struct{};type T struct{b};func(b)M[P,Q any]()id[P]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		{"type id[T any] int;type a struct{};var V struct{a};func(a)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type b struct{};var V struct{b};func(b)M[P,Q any]()id[P]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		{"type id[T any] int;type T struct{};func(T)M[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type T struct{b};type b struct{};func(b)M[P,Q any]()id[P]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		{"type id[T any] int;type G[R any] struct{};func(G[R])M[P any]()id[R]{return 0};func F(id[int]){}", "type id[T any] int;type G[R any] struct{};func(G[R])M[P any]()id[R]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		// Each method of a builder replaces one of many type parameters.
-		{"type id[T any] int;type B[T0,T1,T2,T3,T4,T5,T6,T7,T8 any] struct{};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With0[U any]()B[U,T1,T2,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With1[U any]()B[T0,U,T2,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With2[U any]()B[T0,T1,U,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With3[U any]()B[T0,T1,T2,U,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With4[U any]()B[T0,T1,T2,T3,U,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With5[U any]()B[T0,T1,T2,T3,T4,U,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With6[U any]()B[T0,T1,T2,T3,T4,T5,U,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With7[U any]()B[T0,T1,T2,T3,T4,T5,T6,U,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With8[U any]()B[T0,T1,T2,T3,T4,T5,T6,T7,U]{panic(0)};func A[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type B[T0,T1,T2,T3,T4,T5,T6,T7,T8 any] struct{};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With0[U any]()B[U,T1,T2,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With1[U any]()B[T0,U,T2,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With2[U any]()B[T0,T1,U,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With3[U any]()B[T0,T1,T2,U,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With4[U any]()B[T0,T1,T2,T3,U,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With5[U any]()B[T0,T1,T2,T3,T4,U,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With6[U any]()B[T0,T1,T2,T3,T4,T5,U,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With7[U any]()B[T0,T1,T2,T3,T4,T5,T6,U,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With8[U any]()B[T0,T1,T2,T3,T4,T5,T6,T7,U]{panic(0)};func A[P,Q any]()id[P]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		// The limit for one builder doesn't hide a type that it leads to.
-		{"type inner struct{V int};type late[T any] struct{I inner};type B[T0,T1,T2,T3,T4,T5,T6,T7,T8 any] struct{};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With0[U any]()B[U,T1,T2,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With1[U any]()B[T0,U,T2,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With2[U any]()B[T0,T1,U,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With3[U any]()B[T0,T1,T2,U,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With4[U any]()B[T0,T1,T2,T3,U,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With5[U any]()B[T0,T1,T2,T3,T4,U,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With6[U any]()B[T0,T1,T2,T3,T4,T5,U,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With7[U any]()B[T0,T1,T2,T3,T4,T5,T6,U,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With8[U any]()B[T0,T1,T2,T3,T4,T5,T6,T7,U]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])Zero[U any]()late[U]{panic(0)}", "type inner struct{V string};type late[T any] struct{I inner};type B[T0,T1,T2,T3,T4,T5,T6,T7,T8 any] struct{};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With0[U any]()B[U,T1,T2,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With1[U any]()B[T0,U,T2,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With2[U any]()B[T0,T1,U,T3,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With3[U any]()B[T0,T1,T2,U,T4,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With4[U any]()B[T0,T1,T2,T3,U,T5,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With5[U any]()B[T0,T1,T2,T3,T4,U,T6,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With6[U any]()B[T0,T1,T2,T3,T4,T5,U,T7,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With7[U any]()B[T0,T1,T2,T3,T4,T5,T6,U,T8]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])With8[U any]()B[T0,T1,T2,T3,T4,T5,T6,T7,U]{panic(0)};func(B[T0,T1,T2,T3,T4,T5,T6,T7,T8])Zero[U any]()late[U]{panic(0)}",
-			"breaking type.changed inner.V: changed from int to string"},
-		// A caller's own parameter can satisfy the method or receiver constraint.
-		{"type id[T any] int;type G[T any] struct{};func(G[T])M[U interface{~int;~string}]()id[T]{panic(0)};func F(id[int]){}", "type id[T any] int;type G[T any] struct{};func(G[T])M[U interface{~int;~string}]()id[T]{panic(0)};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		{"type id[T any] int;type G[R interface{~int;~string}] struct{};func(G[R])M[P any]()id[P]{panic(0)};func F(id[int]){}", "type id[T any] int;type G[R interface{~int;~string}] struct{};func(G[R])M[P any]()id[P]{panic(0)};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		{"type id[T any] int;type G[T any] struct{};func(G[T])M[U ~string]()id[T]{panic(0)};func F(id[int]){}", "type id[T any] int;type G[T any] struct{};func(G[T])M[U ~string]()id[T]{panic(0)};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		{"type id[T any] int;type G[R ~string] struct{};func(G[R])M[P any]()id[P]{panic(0)};func F(id[int]){}", "type id[T any] int;type G[R ~string] struct{};func(G[R])M[P any]()id[P]{panic(0)};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		{"type id[T any] int;type G[R any] struct{};func(G[R])M[P ~[]R]()id[R]{panic(0)};func F(id[int]){}", "type id[T any] int;type G[R any] struct{};func(G[R])M[P ~[]R]()id[R]{panic(0)};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		// Both results print as box[T], but only B[int]().X supplies id[int].
-		{"type id[T any] int;type box[T any] struct{X id[T]};type S struct{};func(S)A[T ~string]()box[T]{panic(0)};func(S)B[T any]()box[T]{panic(0)};func F(id[int]){}",
-			"type id[T any] int;type box[T any] struct{X id[T]};type S struct{};func(S)A[T ~string]()box[T]{panic(0)};func(S)B[T any]()box[T]{panic(0)};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
-		// Map leads from List[T] to List[U], whose Map leads to another List[U].
-		{"type id[T any] int;type List[T any] struct{Items []T};func(List[T])Map[U any](func(T)U)List[U]{panic(0)};func A[P,Q any]()id[P]{return 0};func F(id[int]){}", "type id[T any] int;type List[T any] struct{Items []T};func(List[T])Map[U any](func(T)U)List[U]{panic(0)};func A[P,Q any]()id[P]{return 0};func F(int){}",
-			"breaking type.changed F: changed from func(id[int]) to func(int)"},
 	} {
 		old, new := checkVersion(t, "go1.27", tc.old, nil), checkVersion(t, "go1.27", tc.new, nil)
 		if got := summarize(Changes(old, new, Modules{})); got != tc.want {
