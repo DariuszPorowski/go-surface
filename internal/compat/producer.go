@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // Callers can hold an id[int] even if they can't name id. When F(id[int])
@@ -24,6 +26,7 @@ import (
 // arguments without end, as in func (R[A]) Next[T ~[]A]() R[T].
 const (
 	maxUses         = 1 << 18
+	maxPairs        = 1 << 20 // Of parts of a type that changed.
 	maxTypeText     = 1 << 12
 	maxGenericCalls = 3 // In a chain such as F[int]().Next[[]int]().
 )
@@ -34,6 +37,19 @@ type use struct{ old, new types.Type }
 
 func (u use) is(v use) bool {
 	return types.Identical(u.old, v.old) && types.Identical(u.new, v.new)
+}
+
+// useSet finds a use without comparing it to all the others.
+type useSet struct{ uses typeutil.Map }
+
+// add reports whether u is new to the set.
+func (s *useSet) add(u use) bool {
+	known, _ := s.uses.At(u.old).([]use)
+	if slices.ContainsFunc(known, u.is) {
+		return false
+	}
+	s.uses.Set(u.old, append(known, u))
+	return true
 }
 
 // reach holds the types that callers might take out of a use in each version.
@@ -53,6 +69,7 @@ type search struct {
 	// with type Public[T any] = wrap[T], and define others from them.
 	written []types.Type
 	defined map[*types.TypeName]bool
+	privacy map[types.Type][]types.Type // The results of private.
 	// The private names that generic code of the API mentions with a type
 	// parameter, such as wrap in func Unwrap[T any](wrap[T]) T, or get in
 	// interface{get() T}. Callers can use that code to get at the argument of a
@@ -81,7 +98,7 @@ type answer struct {
 
 func newSearch(c comparison) *search {
 	c.clientTypes, c.renamed = true, renames(c)
-	s := &search{comparison: c, imports: map[*types.Package]bool{}, importable: map[*types.Package]bool{}, defined: map[*types.TypeName]bool{},
+	s := &search{comparison: c, imports: map[*types.Package]bool{}, importable: map[*types.Package]bool{}, defined: map[*types.TypeName]bool{}, privacy: map[types.Type][]types.Type{},
 		opened: map[string]bool{}, structs: map[*types.TypeName]bool{}, matched: map[string]bool{}, privateMethods: map[types.Type][]*types.Func{}, answers: map[string][]answer{}}
 	for _, pair := range c.modules.Importable {
 		s.importable[pair[0]], s.importable[pair[1]] = true, true
@@ -101,7 +118,7 @@ func newSearch(c comparison) *search {
 					pattern.arguments[params[i]] = others[i]
 				}
 				if next, ok := pattern.counterpart(u.old); ok && len(params) == len(others) && types.Identical(next, u.new) {
-					s.written = append(s.written, u.old, u.new)
+					s.written = append(s.written, a.Type(), b.Type())
 				}
 				for _, t := range []types.Type{u.old, u.new} {
 					if named, ok := t.(*types.Named); ok {
@@ -145,7 +162,7 @@ func (s *search) open(side int, t types.Type) []types.Type {
 	}
 	note := func(member types.Object) {
 		if !member.Exported() && mentions(member.Type(), shown) {
-			s.opened[member.Id()] = true
+			s.opened[key(member)] = true
 		}
 	}
 	var generic func(types.Type)
@@ -155,7 +172,7 @@ func (s *search) open(side int, t types.Type) []types.Type {
 			return
 		}
 		if named, ok := t.(*types.Named); ok && !s.apart(side, named) && mentions(named, shown) {
-			s.opened[named.Obj().Id()] = true
+			s.opened[key(named.Obj())] = true
 		}
 		for _, part := range components(t) {
 			generic(part)
@@ -186,10 +203,21 @@ func (s *search) open(side int, t types.Type) []types.Type {
 	return parts
 }
 
+// key identifies a private type, field or method.
+func key(obj types.Object) string {
+	switch obj.(type) {
+	case *types.TypeName:
+		return "type " + obj.Id()
+	case *types.Func:
+		return obj.Id() + "()"
+	}
+	return obj.Id()
+}
+
 // apart reports whether callers can get at the type arguments of t. They can't
 // write wrap[T] in generic code of their own.
 func (s *search) apart(side int, t *types.Named) bool {
-	return s.everything || t.Obj().Pkg() != s.pkg(side) || s.opened[t.Obj().Id()] || s.nameable(t)
+	return s.everything || t.Obj().Pkg() != s.pkg(side) || s.opened[key(t.Obj())] || s.nameable(t)
 }
 
 // renames finds the private types that got another name. apidiff accepts that if
@@ -207,10 +235,20 @@ func renames(c comparison) map[*types.TypeName]*types.TypeName {
 	}
 	found := map[*types.TypeName]*types.TypeName{}
 	added := private(c.new, c.old)
-	for _, t := range private(c.old, c.new) {
-		alike := slices.DeleteFunc(slices.Clone(added), func(u *types.TypeName) bool {
-			return len(declarationParameters(t.Type())) != len(declarationParameters(u.Type())) || !c.same(t.Type().Underlying(), u.Type().Underlying())
-		})
+	removed := private(c.old, c.new)
+	if len(removed)*len(added) > maxPairs {
+		return nil // Too many to compare, so it is unknown as well.
+	}
+	for _, t := range removed {
+		var alike []*types.TypeName
+		for _, u := range added {
+			if len(declarationParameters(t.Type())) == len(declarationParameters(u.Type())) && c.same(t.Type().Underlying(), u.Type().Underlying()) {
+				alike = append(alike, u)
+			}
+			if len(alike) > 1 {
+				break
+			}
+		}
 		if len(alike) == 1 {
 			found[t] = alike[0]
 		}
@@ -422,6 +460,7 @@ type walker struct {
 	earlier map[string][]use
 	facts   map[types.Type]facts
 	count   int
+	pairs   int
 	full    bool
 }
 
@@ -536,6 +575,12 @@ func (s *search) collect() {
 		}
 		r := add(u.old, u.new, inferred)
 		unchanged := slices.EqualFunc(r.before, r.after, s.same)
+		if !unchanged {
+			if w.pairs += len(r.before) * len(r.after); w.pairs > maxPairs {
+				w.full = true
+				return nil
+			}
+		}
 		// Each part of an unchanged type corresponds to itself. Otherwise the
 		// same code might take out any two parts: a loop can range over a
 		// channel or over an iterator function.
@@ -619,6 +664,7 @@ func components(t types.Type) []types.Type {
 // Go infer a type argument. Generic code can also check t against a constraint.
 func (s *search) parts(side int, t types.Type) []types.Type {
 	var parts []types.Type
+	var seen typeutil.Map
 	var add func(types.Type)
 	field := func(f *types.Var) {
 		if f.Exported() || !f.Embedded() {
@@ -635,7 +681,7 @@ func (s *search) parts(side int, t types.Type) []types.Type {
 	add = func(t types.Type) {
 		t = types.Unalias(t)
 		named, ok := t.(*types.Named)
-		if (ok && s.foreign(side, named)) || slices.ContainsFunc(parts, func(p types.Type) bool { return types.Identical(p, t) }) {
+		if (ok && s.foreign(side, named)) || seen.Set(t, true) != nil {
 			return
 		}
 		parts = append(parts, t)
@@ -658,7 +704,7 @@ func (s *search) parts(side int, t types.Type) []types.Type {
 		case *types.Interface:
 			// A promoted method can return the interface itself.
 			for m := range x.ExplicitMethods() {
-				if m.Exported() || s.everything || s.opened[m.Id()] {
+				if m.Exported() || s.everything || s.opened[key(m)] {
 					add(m.Type())
 				}
 			}
@@ -712,7 +758,7 @@ func (s *search) openedMethods(t types.Type) []*types.Func {
 		}
 		s.privateMethods[t] = methods
 	}
-	return slices.DeleteFunc(slices.Clone(methods), func(m *types.Func) bool { return !s.opened[m.Id()] })
+	return slices.DeleteFunc(slices.Clone(methods), func(m *types.Func) bool { return !s.opened[key(m)] })
 }
 
 // fits reports whether type arguments might turn p into t, both types of the
@@ -754,8 +800,8 @@ func overlap(a, b types.Type, bound map[*types.TypeParam][]types.Type) bool {
 	if !alike(a, b) {
 		return false
 	}
-	if types.IsInterface(a) && a.Underlying() == a {
-		// The methods can be declared or embedded in any order.
+	if x, ok := a.(*types.Interface); ok && x.NumEmbeddeds()+b.(*types.Interface).NumEmbeddeds() > 0 {
+		// An embedded interface can supply any of the methods.
 		return mentionsTypeParam(a) || mentionsTypeParam(b) || types.Identical(a, b)
 	}
 	others := components(b)
@@ -811,21 +857,40 @@ func (s *search) accepts(p *types.TypeParam, arg types.Type) bool {
 	if !mentionsTypeParam(constraint) && !mentionsTypeParam(arg) {
 		return types.Satisfies(arg, constraint)
 	}
-	set := s.typeSet(constraint)
 	if q, ok := arg.(*types.TypeParam); ok {
 		if mentionsTypeParam(constraint) || mentionsTypeParam(q.Constraint()) {
 			return true
 		}
 		comparable := types.Comparable(p) || types.Comparable(q)
-		set = s.intersect(set, s.typeSet(q.Constraint()))
+		set := s.intersect(s.typeSet(constraint), s.typeSet(q.Constraint()))
 		return set.all || slices.ContainsFunc(set.terms, func(t term) bool { return !comparable || types.Comparable(t.typ) })
 	}
-	return set.all || slices.ContainsFunc(set.terms, func(t term) bool {
-		if t.tilde {
-			return overlap(t.typ.Underlying(), arg.Underlying(), map[*types.TypeParam][]types.Type{})
+	return permits(constraint, arg, map[*types.TypeParam][]types.Type{})
+}
+
+// permits reports whether type arguments might make arg satisfy the elements of
+// constraint, and adds them to bound. It checks the elements one by one. An
+// interface{~[]T; ~[]int} is empty only until T is known.
+func permits(constraint *types.Interface, arg types.Type, bound map[*types.TypeParam][]types.Type) bool {
+	permit := func(elem types.Type, tilde bool) bool {
+		if iface, ok := elem.Underlying().(*types.Interface); ok {
+			return permits(iface, arg, bound)
 		}
-		return overlap(t.typ, arg, map[*types.TypeParam][]types.Type{})
-	})
+		if tilde {
+			return overlap(elem.Underlying(), arg.Underlying(), bound)
+		}
+		return overlap(elem, arg, bound)
+	}
+	for elem := range constraint.EmbeddedTypes() {
+		union, ok := types.Unalias(elem).(*types.Union)
+		if !ok {
+			union = types.NewUnion([]*types.Term{types.NewTerm(false, elem)})
+		}
+		if !slices.ContainsFunc(slices.Collect(union.Terms()), func(t *types.Term) bool { return permit(t.Type(), t.Tilde()) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // possible reports whether any use might give callers new, the counterpart of
@@ -975,6 +1040,9 @@ func (s *search) private(t types.Type) []types.Type {
 	if _, ok := t.(*types.TypeParam); ok {
 		return nil
 	}
+	if found, ok := s.privacy[t]; ok {
+		return found
+	}
 	writable, inner := privateMember(t) == nil, components(t)
 	switch x := t.(type) {
 	case *types.Named:
@@ -996,16 +1064,58 @@ func (s *search) private(t types.Type) []types.Type {
 			found = append(found, s.private(part)...)
 		}
 	}
-	if len(found) > 0 && slices.ContainsFunc(s.written, func(alias types.Type) bool {
-		bound, ok := s.fits(0, alias, t)
-		for _, args := range bound {
-			ok = ok && len(s.private(args[0])) == 0
-		}
-		return ok
-	}) {
-		return nil
+	if len(found) > 0 && slices.ContainsFunc(s.written, func(alias types.Type) bool { return s.writes(alias, t) }) {
+		found = nil
 	}
+	s.privacy[t] = found
 	return found
+}
+
+// writes reports whether callers can write t by the name of an alias. If t is
+// open, as in wrap[T], it is enough that they might.
+func (s *search) writes(alias, t types.Type) bool {
+	bound := map[*types.TypeParam][]types.Type{}
+	if !overlap(types.Unalias(alias), t, bound) {
+		return false
+	}
+	params, open := declarationParameters(alias), mentionsTypeParam(t)
+	// The E of a Public[S ~[]E, E any] = wrap[S] follows from S.
+	for range params {
+		for _, p := range params {
+			if given := bound[p]; len(given) > 0 && !open {
+				permits(p.Constraint().Underlying().(*types.Interface), given[0], bound)
+			}
+		}
+	}
+	args := make([]types.Type, len(params))
+	for i, p := range params {
+		// If the alias ignores p, any argument will do.
+		set := s.typeSet(p.Constraint())
+		switch given := bound[p]; {
+		case len(given) > 0:
+			args[i] = given[0]
+		case set.all:
+			args[i] = p.Constraint() // An interface satisfies itself.
+		case len(set.terms) > 0:
+			args[i] = set.terms[0].typ
+		default:
+			return false
+		}
+		if len(s.private(args[i])) > 0 {
+			return false
+		}
+	}
+	if open {
+		return true
+	}
+	if len(params) > 0 {
+		instance, err := types.Instantiate(nil, alias, args, true)
+		if err != nil {
+			return false
+		}
+		alias = instance
+	}
+	return types.Identical(types.Unalias(alias), t)
 }
 
 // gathering walks uses whose types are complete. It lists the private instances
@@ -1142,7 +1252,8 @@ func (s *search) matches(old *types.Named, declared *types.TypeParamList, u use)
 		// Callers have to write the arguments of a generic type, and those of
 		// a function with more parameters. These can also restrict each other.
 		inferred := len(bound) == declared.Len() && p.Index() < declared.Len() && declared.At(p.Index()) == p
-		if (!inferred && len(s.private(args[0])) > 0) || mentionsTypeParam(p.Constraint()) {
+		next, ok := s.counterpart(args[0])
+		if (!inferred && (!ok || len(s.private(args[0]))+len(s.private(next)) > 0)) || mentionsTypeParam(p.Constraint()) {
 			return false
 		}
 		same.arguments[p] = args[0]
@@ -1160,12 +1271,13 @@ func (s *search) aligned(u use, exact bool) []use {
 		similar = alike
 	}
 	var pairs []use
+	var seen useSet
 	var add func(a, b types.Type)
 	add = func(a, b types.Type) {
 		u := use{types.Unalias(a), types.Unalias(b)}
 		x, left := u.old.(*types.Named)
 		y, right := u.new.(*types.Named)
-		if (left && s.foreign(0, x)) || slices.ContainsFunc(pairs, u.is) {
+		if (left && s.foreign(0, x)) || !seen.add(u) {
 			return
 		}
 		pairs = append(pairs, u)

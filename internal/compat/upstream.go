@@ -25,8 +25,7 @@ type comparison struct {
 	renamed   map[*types.TypeName]*types.TypeName
 	// How the selection reaches each declaration on either side.
 	selectedOld, selectedNew map[string]Access
-	// The private instances that search classified.
-	classified *[]types.Type
+	notes                    *notes
 	// While matching like apidiff, collect the strongest overlooked change.
 	missed *Compatibility
 	// Whether apidiff compared the types that missed is about.
@@ -38,6 +37,14 @@ type comparison struct {
 	// comparing lists the unfinished interface comparisons of same. A method
 	// can mention an unnamed interface that embeds the method's own one.
 	comparing *interfacePair
+}
+
+// notes is what comparing the declarations reveals about private types.
+type notes struct {
+	classified []types.Type // The instances that search classified.
+	// The types that a declaration replaced by another private type. apidiff
+	// accepts that, unless another declaration keeps the old one.
+	swapped map[*types.TypeName]bool
 }
 
 type interfacePair struct {

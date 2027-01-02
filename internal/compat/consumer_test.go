@@ -165,6 +165,11 @@ func TestReplacedPrivateType(t *testing.T) {
 		{"no value of a nested argument", hidden + wrap + "func X[T any]()wrap[T]{return 0};", "wrap[hidden]", call, "none"},
 		{"alias names the argument", hidden + "type Public=struct{v hidden};", "[]Public", "func f(){api.F(api.Box[[]api.Public]{}.V)}", "breaking"},
 		{"alias pattern names the argument", box + wrap + "type Public[T any]=wrap[T];", "wrap[int]", "func f(){api.F(api.Box[api.Public[int]]{}.V)}", "breaking"},
+		{"alias ignores a parameter", box + wrap + "type Public[T any,U ~string]=wrap[T];", "wrap[int]", "func f(){api.F(api.Box[api.Public[int,string]]{}.V)}", "breaking"},
+		{"alias of a slice type", box + wrap + "type Public[S ~[]E,E any]=wrap[S];", "wrap[[]string]", "func f(){api.F(api.Box[api.Public[[]string,string]]{}.V)}", "breaking"},
+		{"alias of a pointer with a method", box + wrap + "type Public[P interface{*E;M()},E any]=wrap[P];type T struct{};func(*T)M(){};", "wrap[*T]", "func f(){api.F(api.Box[api.Public[*api.T,api.T]]{}.V)}", "breaking"},
+		{"alias names another interface", box + "type Public[T any]=interface{m()T};", "interface{m(string)}", call, "none"},
+		{"alias of nested arguments", hidden + "type Public[T any]=[]T;", strings.Repeat("[]", 64) + "hidden", call, "none"},
 		{"argument embeds a private interface", box + "type hidden interface{M()};", "interface{hidden}", "func f(){api.F(api.Box[interface{M()}]{}.V)}", "breaking"},
 		{"alias names the type", "type hidden int;type Public[T any]=id[T];", "hidden", "func h[T any](func(api.Public[T])){};func f(){h(api.F)}", "unknown"},
 		{"alias of a wrapper", wrap + "type Public[T any]=wrap[T];func A[T any]()wrap[id[T]]{return 0};", "int", unwrap, "unknown"},
@@ -190,6 +195,7 @@ func TestReplacedPrivateType(t *testing.T) {
 			"func f(){api.F(api.Read(&api.Ints{}))}", "unknown"},
 		{"nothing reads the private method", "type Ints struct{};func(Ints)next()id[int]{return 0};func A()interface{next()id[int]}{return nil};", "int", call, "none"},
 		{"nothing reads the private field", "type S struct{v id[int]};func A()struct{v id[int]}{panic(0)};func B[T any]()struct{v id[T]}{panic(0)};", "int", call, "none"},
+		{"function reads a method with the name of the field", "func Read[T any](interface{v()T})T{panic(0)};func A()struct{v id[int]}{panic(0)};", "int", call, "none"},
 		{"struct type reads an unnamed struct", "type S[T any] struct{v T};func A()struct{v id[int]}{panic(0)};", "int",
 			"func read[T any](api.S[T])(v T){return};func f(){api.F(read(api.A()))}", "unknown"},
 		{"function reads an unnamed struct", "type s[T any] struct{v T};func Read[T any](s[T])T{panic(0)};func A()struct{v id[int]}{panic(0)};", "int",
@@ -210,6 +216,7 @@ func TestReplacedPrivateType(t *testing.T) {
 		{"no argument for the last parameter", "type Box[T," + unused + "_ any,U interface{M()}] struct{V id[T]};", "int",
 			"type Token int;func(Token)M(){};func f(){api.F(api.Box[int," + strings.Repeat("int,", 31) + "Token]{}.V)}", "unknown"},
 		{"alias names a sealed argument", seal + "func A[T any,U interface{~int;seal()}]()id[T]{return 0};type Public=hidden;", "int", "func f(){api.F(api.A[int,api.Public]())}", "breaking"},
+		{"constraint is empty without the other argument", "func A[T any,U interface{~[]T;~[]int}]()id[U]{return 0};", "[]int", "func f(){api.F(api.A[int,[]int]())}", "breaking"},
 		{"dependent argument", "type Box[T any,U ~[]T] struct{V id[T]};", "int", "func f(){api.F(api.Box[int,[]int]{}.V)}", "breaking"},
 		{"constraint lists the type", "type Only interface{id[int]|string};", "int", "func g[T api.Only](func(T)){};func f(){g(api.F)}", "unknown"},
 		{"constraint of a function", "func A[T id[int]|string](T){};", "int", "func h[T any](func(T),func(T)){};func f(){h(api.A,api.F)}", "unknown"},
@@ -236,6 +243,7 @@ func TestReplacedPrivateType(t *testing.T) {
 	// only for a function that has no other type parameters.
 	for _, tc := range []struct{ api, before, after string }{
 		{"type Box[T any,U hidden] struct{V id[T]};", "func F(id[int]){}", "func F(int){}"},
+		{"type wrap[T any] int;type Public[T ~string,U ~[]T]=wrap[U];type Box[T any] struct{V id[T]};", "func F(id[wrap[[]int]]){}", "func F(int){}"},
 		{"func X()id[hidden]{return 0};", "type F[T ~int] struct{V id[T]}", "type F[T ~int] struct{V int}"},
 		{"func X()id[hidden]{return 0};", "func F[T,U any](id[T]){}", "func F[T,U any](int){}"},
 		{"func X()id[interface{M(int)}]{return 0};", "func F[T any](id[interface{M()T}]){}", "func F[T any](int){}"},
@@ -333,6 +341,21 @@ func TestReplacedTypeAmongOtherChanges(t *testing.T) {
 				t.Errorf("want %s, got %+v", tc.want, events)
 			}
 		})
+	}
+}
+
+// The search gives up on a change that is too large to compare.
+func TestReplacedTypeInLargeChange(t *testing.T) {
+	check := func(elem, parameter string) *types.Package {
+		var layers strings.Builder
+		for i := range 300 {
+			fmt.Fprintf(&layers, "type L%d []L%d;", i, i+1)
+		}
+		return checkAPI(t, "type id[T any] int;"+layers.String()+"type L300 []"+elem+";func F("+parameter+"){}")
+	}
+	old, current := check("int", "id[int]"), check("string", "int")
+	if events := ChangesSelected(old, current, only(old, "F"), only(current, "F"), Modules{}); classification(events) != "unknown" {
+		t.Errorf("want unknown, got %+v", events)
 	}
 }
 

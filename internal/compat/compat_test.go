@@ -278,6 +278,16 @@ func TestFindingSubjects(t *testing.T) {
 			new:  "type a struct{X int};type b struct{X int};func F()b{panic(0)};func G()a{panic(0)}",
 			want: []string{"breaking type.changed G: changed from func() a to func() a, which now names a different type"},
 		},
+		"unchanged user of a swapped type around a replaced one": {
+			old:  "type id[T any] int;type a[T any] struct{X int};type b[T any] struct{X int};func F(id[int])a[id[int]]{panic(0)};func G()a[id[int]]{panic(0)}",
+			new:  "type id[T any] int;type a[T any] struct{X int};type b[T any] struct{X int};func F(int)b[id[int]]{panic(0)};func G()a[id[int]]{panic(0)}",
+			want: []string{"breaking type.changed F: changed from func(id[int]) a[id[int]] to func(int) b[id[int]]", "breaking type.changed G: changed from func() a[id[int]] to func() a[id[int]], which now names a different type"},
+		},
+		"unchanged user with an unrelated private type": {
+			old:  "type id[T any] int;type c struct{X int};func F(id[int]){};func G()(id[int],c){panic(0)}",
+			new:  "type id[T any] int;type c struct{X int};func F(int){};func G()(id[int],c){panic(0)}",
+			want: []string{"breaking type.changed F: changed from func(id[int]) to func(int)"},
+		},
 		"unchanged user of both": {
 			old:  "type id[T any] int;type a struct{X int};type b struct{X int};func F(id[int])a{panic(0)};func G()(id[int],a){panic(0)}",
 			new:  "type id[T any] int;type a struct{X int};type b struct{X int};func F(int)b{panic(0)};func G()(id[int],a){panic(0)}",

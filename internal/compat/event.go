@@ -131,7 +131,7 @@ func changes(old, new *types.Package, oldExposure, newExposure Exposure, scope c
 	if own := [2]*types.Package{old, new}; scope != exposedDependency && !slices.Contains(modules.Importable, own) {
 		modules.Importable = append(slices.Clip(modules.Importable), own)
 	}
-	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), classified: &[]types.Type{}, selectedNew: newExposure[new.Path()]}
+	c := comparison{old: old, new: new, modules: modules, public: public(old), newPublic: public(new), notes: &notes{swapped: map[*types.TypeName]bool{}}, selectedNew: newExposure[new.Path()]}
 	c.search = sync.OnceValue(func() *search { return newSearch(c) })
 	access := map[string]Access{}
 	maps.Copy(access, oldExposure[old.Path()])

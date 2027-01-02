@@ -135,9 +135,6 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 		}
 	})
 	blamed := func(object types.Object) bool {
-		if c.blamed(object) {
-			return true
-		}
 		classifyRest()
 		return c.blamed(object)
 	}
@@ -192,33 +189,30 @@ func (c comparison) supplement(reported []Event, selected map[string]bool) []Eve
 // blamed reports whether apidiff complains about an unchanged object only
 // because another declaration replaced a private instance. It expects each type
 // to have one counterpart: if F(id[int]) becomes F(int), it also complains about
-// G() id[int]. search has classified the change to F.
+// G() id[int]. search has classified the change to F. If another declaration
+// swapped one of its types for another private type, only the complaint shows it.
 func (c comparison) blamed(object types.Object) bool {
 	t := object.Type()
 	if name, ok := object.(*types.TypeName); ok && !name.IsAlias() {
 		t = t.Underlying()
 	}
-	found, other := false, false
-	var explained func(types.Type) bool
-	explained = func(t types.Type) bool {
+	classified, swapped := false, false
+	var visit func(types.Type)
+	visit = func(t types.Type) {
 		t = types.Unalias(t)
 		if _, ok := t.(*types.TypeParam); ok {
-			return false
+			return
 		}
-		if slices.ContainsFunc(*c.classified, func(x types.Type) bool { return types.Identical(x, t) }) {
-			found = true
-			return true
+		if named, ok := t.(*types.Named); ok {
+			swapped = swapped || c.notes.swapped[named.Obj()]
 		}
-		known := false
+		classified = classified || slices.ContainsFunc(c.notes.classified, func(x types.Type) bool { return types.Identical(x, t) })
 		for _, part := range components(t) {
-			known = explained(part) || known
+			visit(part)
 		}
-		named, ok := t.(*types.Named)
-		other = other || (ok && !known && named.Obj().Pkg() == c.old && !named.Obj().Exported())
-		return known
 	}
-	explained(t)
-	return found && !other
+	visit(t)
+	return classified && !swapped
 }
 
 // unchanged reports whether the objects of event have the same type, or the
@@ -510,7 +504,7 @@ func (c comparison) same(a, b types.Type) bool {
 			// methods itself.
 			if !x.Obj().Exported() && (c.compared || (types.Identical(x.Underlying(), b) && len(selectors(x)) == 0)) {
 				class = c.search().replaced(x, b, c.declared[0])
-				*c.classified = append(*c.classified, x)
+				c.notes.classified = append(c.notes.classified, x)
 			}
 			c.miss(class)
 			return true
@@ -518,6 +512,9 @@ func (c comparison) same(a, b types.Type) bool {
 		renamed := c.missed != nil && c.compared && !x.Obj().Exported() && x.Obj().Pkg() == c.old
 		if (x.Obj().Name() != y.Obj().Name() && !renamed) || !c.samePackage(x.Obj().Pkg(), y.Obj().Pkg()) {
 			return false
+		}
+		if c.search != nil && x.Obj().Name() != y.Obj().Name() {
+			c.notes.swapped[x.Obj()] = true
 		}
 		if c.missed == nil {
 			return c.sameList(x.TypeArgs(), y.TypeArgs())
@@ -626,7 +623,7 @@ func (c comparison) sameArguments(x, y *types.Named) bool {
 			class = Compatible // noticed classifies it.
 		case c.search != nil && !c.search().nameable(x):
 			class = c.search().noticed(x, y, c.declared[0])
-			*c.classified = append(*c.classified, x)
+			c.notes.classified = append(c.notes.classified, x)
 		}
 	}
 	c.miss(class)
